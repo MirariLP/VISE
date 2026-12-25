@@ -21,7 +21,9 @@ namespace vise::core {
 namespace {
 
 constexpr uintptr_t kMinValidPtr = 0x10000u;
+#ifdef _WIN32
 constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFFEFFFFull;
+#endif
 constexpr std::size_t kPageBytes = 0x1000u;
 constexpr std::size_t kMaxSlotChunkCount = kPageBytes / sizeof(uint32_t);
 constexpr uint32_t kMinEntityStride = 0x80u;

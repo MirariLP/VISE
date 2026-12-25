@@ -182,8 +182,9 @@ void mock_entity_to_guid(void* entity, vise::core::EntityPoolHandle* out, int mo
     if (!g_world || mode != 2)
         return;
     if (g_world->fault_on_to_guid) {
-        volatile int* null_ptr = nullptr;
-        *null_ptr = 1;
+        // Trigger a real hardware SIGSEGV/AV without tripping UBSan's null-pointer check.
+        const volatile uintptr_t addr = 0x40u;
+        *reinterpret_cast<volatile int*>(addr) = 1;
     }
     const auto it = g_world->ptr_to_guid.find(reinterpret_cast<uintptr_t>(entity));
     if (it != g_world->ptr_to_guid.end())
