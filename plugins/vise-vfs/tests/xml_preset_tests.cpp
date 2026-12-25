@@ -226,6 +226,78 @@ void test_rejections() {
     }
 }
 
+void test_package_extra_roots_and_on_demand_state() {
+    const auto base = std::filesystem::temp_directory_path() / "vise_vfs_preset_pkg_roots_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+
+    // mods_root intentionally does NOT exist yet!
+    const auto mods_root = base / "mods";
+    const auto pkg_a_patches = base / "packages" / "pkg_a" / "patches";
+    const auto pkg_b_patches = base / "packages" / "pkg_b" / "patches";
+
+    // Layout A: preset.json directly inside packages/pkg_a/patches/
+    write_file(pkg_a_patches / "preset.json", R"({
+        "schema":"vise.xml_preset.v1",
+        "id":"pkg-a-direct",
+        "title":"Pkg A Direct",
+        "group":"handling-tier",
+        "patches":["drive.vpatch.json"]
+    })");
+    write_file(pkg_a_patches / "drive.vpatch.json", "{}");
+
+    // Layout B: preset.json in subdirectory inside packages/pkg_b/patches/sport/
+    write_file(pkg_b_patches / "sport" / "preset.json", R"({
+        "schema":"vise.xml_preset.v1",
+        "id":"pkg-b-sport",
+        "title":"Pkg B Sport",
+        "group":"handling-tier",
+        "default_enabled":false,
+        "patches":["sport.vpatch.json"]
+    })");
+    write_file(pkg_b_patches / "sport" / "sport.vpatch.json", "{}");
+
+    // Dot directory inside package patches must be ignored.
+    write_file(pkg_b_patches / ".disabled" / "preset.json", R"({
+        "schema":"vise.xml_preset.v1",
+        "id":"pkg-b-hidden",
+        "title":"Hidden",
+        "patches":["h.vpatch.json"]
+    })");
+
+    const std::vector<vise_vfs::xml_presets::PresetRoot> extras{
+        {"@pkg/pkg_a/patches", pkg_a_patches},
+        {"@pkg/pkg_b/patches", pkg_b_patches},
+    };
+
+    vise_vfs::xml_presets::PresetRegistry registry;
+    check(registry.scan(mods_root, extras), "scan succeeds with package extra_roots when mods_root is absent");
+    check(registry.presets().size() == 2u, "two package presets discovered (.disabled skipped)");
+    check(find_preset(registry, "pkg-b-hidden") == nullptr, ".disabled preset ignored");
+    check(registry.is_patch_file_enabled("@pkg/pkg_a/patches/drive.vpatch.json"), "direct pkg preset enabled");
+    check(!registry.is_patch_file_enabled("@pkg/pkg_b/patches/sport/sport.vpatch.json"), "nested pkg preset off by default");
+    check(registry.is_patch_file_enabled("@pkg/pkg_a/patches/unlisted.vpatch.json"), "unlisted pkg patch stays enabled");
+
+    // Toggle radio group to pkg-b-sport and save_state: creates mods_root on demand, never writes into packages/.
+    check(registry.toggle_preset("pkg-b-sport", true), "toggle pkg-b-sport on");
+    check(registry.is_patch_file_enabled("@pkg/pkg_b/patches/sport/sport.vpatch.json"), "pkg-b-sport now enabled");
+    check(!registry.is_patch_file_enabled("@pkg/pkg_a/patches/drive.vpatch.json"), "radio group disabled pkg-a-direct");
+    check(registry.save_state(mods_root), "save_state creates mods_root on demand");
+    check(std::filesystem::is_regular_file(mods_root / ".vise_presets.json"), "state written under mods_root");
+    check(!std::filesystem::exists(pkg_a_patches / ".vise_presets.json"), "no state written in pkg_a");
+    check(!std::filesystem::exists(pkg_b_patches / ".vise_presets.json"), "no state written in pkg_b");
+
+    // Reload from disk preserves radio selection across package roots.
+    vise_vfs::xml_presets::PresetRegistry reloaded;
+    check(reloaded.scan(mods_root, extras), "reload with persisted mods/.vise_presets.json");
+    const auto* a = find_preset(reloaded, "pkg-a-direct");
+    const auto* b = find_preset(reloaded, "pkg-b-sport");
+    check(a != nullptr && !a->enabled && b != nullptr && b->enabled,
+          "reloaded package presets honor persisted radio state");
+
+    std::filesystem::remove_all(base, ec);
+}
+
 } // namespace
 
 int main() {
@@ -234,6 +306,7 @@ int main() {
     test_radio_group();
     test_standalone_patch();
     test_rejections();
+    test_package_extra_roots_and_on_demand_state();
     std::printf("xml_preset_tests: %d passed, %d failed\n", g_passes, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

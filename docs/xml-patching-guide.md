@@ -15,13 +15,14 @@ The image does not keep plaintext copies of those documents in `common.rpf` or `
 ```text
 <runner>/mods/patches/<mod_name>/<anything>.vpatch.json
 <runner>/mods/<mod_name>/patches/<anything>.vpatch.json
+<runner>/packages/<id>/patches/<anything>.vpatch.json
 ```
 
-Both trees are read. `<mod_name>` is the folder name. Patch files are not loose overrides: `vise-vfs` does not publish them as `patches:/…` or `<mod_name>:/patches/…`.
+All three locations are read (both startup and live Rescan). `<mod_name>` is the loose folder name; `<id>` is an active one-folder package with `vise.mod.json` (its patches are tracked as `@pkg/<id>/patches/...`). Patch files are not loose overrides: `vise-vfs` does not publish them as `patches:/…` or `<mod_name>:/patches/…`.
 
-Generated files go to `mods/.vise_cache/<hash>.meta`. Leave that folder alone. It is rebuilt on rescan. Paths longer than **250 bytes** are skipped, same rule as Layer 1. Keep the runner path short (`D:\GTA6\Larp\bin\` is plenty).
+Generated files go to `mods/.vise_cache/<hash>.meta` and preset toggle state goes to `mods/.vise_presets.json` (created on demand even in package-only installs so package folders stay read-only). Leave `.vise_cache/` alone; it is rebuilt on rescan. Paths longer than **250 bytes** are skipped, same rule as Layer 1. Keep the runner path short (`D:\GTA6\Larp\bin\` is plenty).
 
-Turn a mod off by moving its folder to `mods/patches/.disabled/<mod_name>/`, or by setting `"enabled": false` in the file. Then rescan.
+Turn a loose patch mod off by moving its folder to `mods/patches/.disabled/<mod_name>/`, a unified package off by moving `packages/<id>/` to `packages/.disabled/<id>/`, or a single file off by setting `"enabled": false`. Then rescan.
 
 ## Rescan
 
@@ -205,41 +206,30 @@ The row shows up in two places:
 
 `blurb` is the Extensions description. Turning the preset off drops its ops and rebuilds the cache. The `.vpatch.json` stays where it is.
 
-## Shipping it in a mod package
+## Shipping it in a unified one-folder package
 
-Layer 1 data, patches, and an optional Luau package can share one zip. Players extract it into the runner folder. `mods.json` is the launcher manifest (`vise.mod_package.v1`, see [luau-cookbook.md](luau-cookbook.md)). `packages/<id>/vise.mod.json` is the runtime package (`vise.mod.v1`, see [modding-guide.md](modding-guide.md)). Patches are not listed as `plugins` and they are not the Luau `entry`.
+A patch mod (optionally paired with scripts, native plugins, `stream/`, `textures/`, or `overrides/`) can ship as one self-contained `packages/<id>/` directory with zero duplication into `mods/`. In `vise.mod.v1` (`packages/<id>/vise.mod.json`), `entry` is optional — omit it for a patch-only or asset-only package:
 
 ```text
-QuietWitnesses.zip
-├── mods.json
-├── mods/
-│   └── patches/
-│       └── quiet-witnesses/
-│           └── wanted.vpatch.json
-└── packages/
-    └── quiet_witnesses/
-        ├── vise.mod.json
-        └── scripts/
-            └── main.luau
+packages/quiet_witnesses/
+├── vise.mod.json
+├── patches/
+│   ├── preset.json          # optional vise.xml_preset.v1 toggle manifest
+│   └── wanted.vpatch.json   # loaded directly by vise-vfs as @pkg/quiet_witnesses/patches/...
+└── scripts/
+    └── main.luau            # optional; omit "entry" in vise.mod.json if unused
 ```
 
 ```json
 {
-  "schema": "vise.mod_package.v1",
-  "id": "quiet-witnesses",
+  "schema": "vise.mod.v1",
+  "id": "quiet_witnesses",
   "name": "Quiet Witnesses",
-  "version": "1.0.0",
-  "author": "YourName",
-  "description": "Clears ambient witness flags through a .vpatch.json preset.",
-  "type": "vfs-patch",
-  "target_build": "1.0.2.1",
-  "files": [
-    "mods/patches/quiet-witnesses/wanted.vpatch.json"
-  ]
+  "version": "1.0.0"
 }
 ```
 
-The package `id` and the patch folder name can match. They do different jobs. The Luau entry can call `GameUI.pause.row` if you want a script-side row. The `preset` block is the row `vise-vfs` registers for you, and it does not require a script.
+Disable or uninstall the entire mod atomically by moving `packages/quiet_witnesses/` to `packages/.disabled/quiet_witnesses/` (or deleting that one folder). Preset toggle state (`mods/.vise_presets.json`) and merged XML output (`mods/.vise_cache/`) remain under `mods/` so the package directory stays clean and read-only.
 
 Do not ship `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, or anything from `mods/.vise_cache`.
 

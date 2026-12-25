@@ -224,6 +224,16 @@ bool contained_under(const std::filesystem::path& root, const std::filesystem::p
     return true;
 }
 
+bool is_asset_subsystem_relative(std::string_view relative) noexcept
+{
+    if (relative.empty())
+        return false;
+    const auto slash = relative.find('/');
+    const std::string_view top =
+        slash == std::string_view::npos ? relative : relative.substr(0u, slash);
+    return vise::mod_package::is_asset_subsystem_dir(top);
+}
+
 std::optional<PackageInfo> package_info_from(const vise::mod_package::PackageManifest& manifest,
                                              const std::filesystem::path& package_root,
                                              std::string& error)
@@ -534,6 +544,10 @@ std::optional<PackageInfo> load_package_manifest(const std::filesystem::path& pa
                                       : result.detail;
         return std::nullopt;
     }
+    if (result.manifest.entry.empty()) {
+        error = "package '" + result.manifest.id + "' has no Luau entry";
+        return std::nullopt;
+    }
     return package_info_from(result.manifest, package_root, error);
 }
 
@@ -562,6 +576,8 @@ std::vector<PackageInfo> discover_packages(const std::filesystem::path& packages
 
     found.reserve(scan.active.size());
     for (const auto& entry : scan.active) {
+        if (entry.manifest.entry.empty())
+            continue;
         std::string error;
         auto package = package_info_from(entry.manifest, entry.root, error);
         if (!package) {
@@ -723,7 +739,8 @@ void PackageWatch::rescan_caps(const PackageInfo& package, PackageRead& read)
     ++last_tree_scans_;
     std::string cap_error;
     std::vector<std::pair<std::filesystem::path, std::filesystem::file_time_type>> dirs;
-    const bool ok = vise::mod_package::package_within_caps(package.root, cap_error, &dirs);
+    const bool ok = vise::mod_package::package_within_caps(
+        package.root, cap_error, &dirs, /*include_asset_dirs=*/false);
     read.caps_evaluated = true;
     read.over_caps = !ok;
     read.cap_error = ok ? std::string{} : std::move(cap_error);
@@ -901,8 +918,8 @@ void PackageWatch::scan_package(const PackageInfo& package, PackageRead& read)
     if (read.complete && read.state.item) {
         ++last_tree_scans_;
         std::vector<std::pair<std::filesystem::path, std::filesystem::file_time_type>> dirs;
-        const bool ok =
-            vise::mod_package::package_within_caps(package.root, fresh.cap_error, &dirs);
+        const bool ok = vise::mod_package::package_within_caps(
+            package.root, fresh.cap_error, &dirs, /*include_asset_dirs=*/false);
         fresh.over_caps = !ok;
         if (ok)
             fresh.cap_error.clear();
@@ -938,6 +955,8 @@ void PackageWatch::fill_package(const PackageInfo& package, PackageRead& read)
             bool caps = false;
             for (const auto& notice : state_->notices) {
                 if (!same_text(notice.package_id, package.id))
+                    continue;
+                if (is_asset_subsystem_relative(notice.relative))
                     continue;
                 any = true;
 #ifdef _WIN32
@@ -1122,7 +1141,7 @@ const PackageSnapshot* PackageWatch::poll(double seconds, bool include_unchanged
 
         if (read.state.item.has_value() && !read.caps_evaluated) {
             std::string cap_error;
-            if (!vise::mod_package::package_within_caps(read.root, cap_error)) {
+            if (!vise::mod_package::package_within_caps(read.root, cap_error, nullptr, false)) {
                 read.over_caps = true;
                 read.cap_error = std::move(cap_error);
             }

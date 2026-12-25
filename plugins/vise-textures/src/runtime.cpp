@@ -16,6 +16,8 @@
 
 #include "game_root.hpp"
 
+#include <vise/mod_package.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -829,6 +831,7 @@ std::filesystem::path exe_path() {
 struct FoundFile {
     std::filesystem::path path;
     std::uint64_t size{};
+    std::string display_name;
 };
 
 bool read_small_file(const std::filesystem::path& path, std::uint64_t size, std::vector<std::uint8_t>& out) {
@@ -848,41 +851,143 @@ bool read_small_file(const std::filesystem::path& path, std::uint64_t size, std:
 
 std::vector<FoundFile> find_dgtex(const std::filesystem::path& base_dir) {
     namespace fs = std::filesystem;
+    namespace mp = vise::mod_package;
+    constexpr std::size_t kMaxDgtexFiles = 4096u;
+    const fs::path packages_dir = base_dir / L"packages";
     const fs::path textures_dir = base_dir / L"mods" / L"textures";
     std::vector<FoundFile> paths;
+
+    auto is_dgtex_ext = [](const fs::path& p) {
+        std::wstring ext = p.extension().wstring();
+        for (wchar_t& c : ext) {
+            if (c >= L'A' && c <= L'Z') {
+                c = static_cast<wchar_t>(c - L'A' + L'a');
+            }
+        }
+        return ext == L".dgtex";
+    };
+
+    // 1. Scan active packages/<id>/textures/**/*.dgtex in (load_order, id) order
+    //    BEFORE loose mods/textures/*.dgtex so loose files win in plan_all (which keeps later entries).
+    std::size_t package_count = 0u;
+    const auto pkg_scan = mp::scan_packages(packages_dir);
+    if (!pkg_scan.root_error.empty()) {
+        log_line(pkg_scan.root_error);
+    } else {
+        for (const auto& entry : pkg_scan.active) {
+            if (paths.size() >= kMaxDgtexFiles) {
+                break;
+            }
+            const fs::path pkg_tex_dir = mp::package_subdir_if_valid(entry, "textures");
+            if (pkg_tex_dir.empty()) {
+                continue;
+            }
+            std::vector<FoundFile> pkg_files;
+            std::error_code ec;
+            fs::recursive_directory_iterator it(pkg_tex_dir, fs::directory_options::skip_permission_denied, ec);
+            const fs::recursive_directory_iterator end;
+            for (; !ec && it != end && (paths.size() + pkg_files.size()) < kMaxDgtexFiles; it.increment(ec)) {
+                const fs::path item_path = it->path();
+                if (mp::is_link_or_reparse_point(item_path)) {
+                    std::error_code follow_ec;
+                    if (fs::is_directory(it->status(follow_ec)) && !follow_ec) {
+                        it.disable_recursion_pending();
+                    }
+                    continue;
+                }
+                std::error_code fec;
+                const auto st = it->symlink_status(fec);
+                if (fec || fs::is_symlink(st)) {
+                    continue;
+                }
+                if (fs::is_directory(st)) {
+                    const std::wstring dir_name = item_path.filename().wstring();
+                    if (dir_name.empty() || dir_name.front() == L'.' ||
+                        _wcsicmp(dir_name.c_str(), L".disabled") == 0) {
+                        it.disable_recursion_pending();
+                    }
+                    continue;
+                }
+                if (!fs::is_regular_file(st) || !is_dgtex_ext(item_path)) {
+                    continue;
+                }
+                std::string reason;
+                if (!mp::contained_regular_file(item_path, entry.root, reason)) {
+                    continue;
+                }
+                const auto size = it->file_size(fec);
+                pkg_files.push_back({
+                    item_path,
+                    fec ? 0u : static_cast<std::uint64_t>(size),
+                    entry.id + "/" + narrow(item_path.filename().wstring()),
+                });
+            }
+            std::sort(pkg_files.begin(), pkg_files.end(),
+                      [](const FoundFile& a, const FoundFile& b) { return a.path < b.path; });
+            package_count += pkg_files.size();
+            for (FoundFile& f : pkg_files) {
+                paths.push_back(std::move(f));
+            }
+        }
+    }
+
+    // 2. Scan loose mods/textures/**/*.dgtex last so loose files override packages.
+    std::vector<FoundFile> loose_files;
     std::error_code ec;
-    if (fs::is_directory(textures_dir, ec)) {
+    if (fs::is_directory(textures_dir, ec) && !ec && !mp::is_link_or_reparse_point(textures_dir)) {
         fs::recursive_directory_iterator it(textures_dir, fs::directory_options::skip_permission_denied, ec);
         const fs::recursive_directory_iterator end;
-        for (; !ec && it != end && paths.size() < 4096u; it.increment(ec)) {
-            std::error_code fec;
-            if (it->is_directory(fec) && !fec) {
-                const std::wstring dir_name = it->path().filename().wstring();
-                if (_wcsicmp(dir_name.c_str(), L".disabled") == 0) {
+        for (; !ec && it != end && (paths.size() + loose_files.size()) < kMaxDgtexFiles; it.increment(ec)) {
+            const fs::path item_path = it->path();
+            if (mp::is_link_or_reparse_point(item_path)) {
+                std::error_code follow_ec;
+                if (fs::is_directory(it->status(follow_ec)) && !follow_ec) {
                     it.disable_recursion_pending();
                 }
                 continue;
             }
-            if (!it->is_regular_file(fec)) {
+            std::error_code fec;
+            const auto st = it->symlink_status(fec);
+            if (fec || fs::is_symlink(st)) {
                 continue;
             }
-            std::wstring ext = it->path().extension().wstring();
-            for (wchar_t& c : ext) {
-                if (c >= L'A' && c <= L'Z') {
-                    c = static_cast<wchar_t>(c - L'A' + L'a');
+            if (fs::is_directory(st)) {
+                const std::wstring dir_name = item_path.filename().wstring();
+                if (dir_name.empty() || dir_name.front() == L'.' ||
+                    _wcsicmp(dir_name.c_str(), L".disabled") == 0) {
+                    it.disable_recursion_pending();
                 }
+                continue;
             }
-            if (ext == L".dgtex") {
-                // The entry holds the size from the listing. 0 when it is not known.
-                const auto size = it->file_size(fec);
-                paths.push_back({it->path(), fec ? 0u : static_cast<std::uint64_t>(size)});
+            if (!fs::is_regular_file(st) || !is_dgtex_ext(item_path)) {
+                continue;
             }
+            // The entry holds the size from the listing. 0 when it is not known.
+            const auto size = it->file_size(fec);
+            loose_files.push_back({
+                item_path,
+                fec ? 0u : static_cast<std::uint64_t>(size),
+                narrow(item_path.filename().wstring()),
+            });
         }
     }
-    std::sort(paths.begin(), paths.end(), [](const FoundFile& a, const FoundFile& b) { return a.path < b.path; });
-    log_line("textures folder: " + narrow(textures_dir.wstring()) + " (" + std::to_string(paths.size()) + " .dgtex file(s))");
+    std::sort(loose_files.begin(), loose_files.end(),
+              [](const FoundFile& a, const FoundFile& b) { return a.path < b.path; });
+    const std::size_t loose_count = loose_files.size();
+    for (FoundFile& f : loose_files) {
+        paths.push_back(std::move(f));
+    }
+
+    if (package_count > 0u) {
+        log_line("textures folder: " + narrow(textures_dir.wstring()) + " (" +
+                 std::to_string(loose_count) + " loose, " + std::to_string(package_count) +
+                 " package .dgtex file(s))");
+    } else {
+        log_line("textures folder: " + narrow(textures_dir.wstring()) + " (" +
+                 std::to_string(paths.size()) + " .dgtex file(s))");
+    }
     if (paths.empty()) {
-        log_line("standby: no .dgtex texture files in mods/textures (nothing hooked)");
+        log_line("standby: no .dgtex texture files in mods/textures or packages (nothing hooked)");
     }
     return paths;
 }
@@ -899,13 +1004,14 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
     std::vector<std::string> over_budget;
     std::vector<std::string> skipped;
     for (const FoundFile& file : paths) {
+        const std::string& label = file.display_name.empty() ? narrow(file.path.filename().wstring()) : file.display_name;
         if (file.size == 0 || file.size > kMaxDgtexBytes) {
-            skipped.push_back(narrow(file.path.filename().wstring()) + ": empty, unreadable or too large; skipped");
+            skipped.push_back(label + ": empty, unreadable or too large; skipped");
             continue;
         }
         if (!fits_dgtex_budget(total_bytes, file.size)) {
             over_budget_bytes += file.size;
-            over_budget.push_back(narrow(file.path.filename().wstring()));
+            over_budget.push_back(label);
             continue;
         }
         total_bytes += file.size;
@@ -920,7 +1026,9 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
     for_each_index(take.size(), readers, [&](std::size_t i) {
         Loaded& one = loaded[i];
         try {
-            one.entry.file = narrow(take[i]->path.filename().wstring());
+            one.entry.file = take[i]->display_name.empty()
+                                 ? narrow(take[i]->path.filename().wstring())
+                                 : take[i]->display_name;
             std::vector<std::uint8_t> bytes;
             one.why = read_small_file(take[i]->path, take[i]->size, bytes) ? parse_dgtex(bytes, one.entry.file, one.entry.item)
                                                                            : std::string("cannot read it");

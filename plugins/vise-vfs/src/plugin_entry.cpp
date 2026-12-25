@@ -10,6 +10,7 @@
 #include "xml_preset_registry.hpp"
 
 #include <vise.hpp>
+#include <vise/mod_package.hpp>
 #include <vise_startup_vfs.h>
 #include <vise_vfs_anim.h>
 
@@ -251,6 +252,9 @@ struct VfsRuntime {
     std::filesystem::path base_dir;
     std::filesystem::path mods_dir;
     std::filesystem::path stream_dir;
+    std::filesystem::path packages_dir;
+    std::vector<std::filesystem::path> pkg_stream_roots{};
+    std::vector<vise_vfs::xml_presets::PresetRoot> pkg_patch_roots{};
     vise_vfs::VfsConfig config{};
     vise_vfs::VfsIndex index{};
     vise_vfs::XmlPatchStore patch_store{};
@@ -719,7 +723,42 @@ void log_patch_scan(VfsRuntime& rt, const vise_vfs::PatchScanStats& st) {
     }
 }
 
-void scan_xml_patches(VfsRuntime& rt) {
+struct PackageVfsRoots {
+    std::vector<std::filesystem::path> overrides;
+    std::vector<std::filesystem::path> stream;
+    std::vector<vise_vfs::xml_presets::PresetRoot> patches;
+};
+
+PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
+    PackageVfsRoots roots{};
+    if (!rt.config.enable_package_assets || rt.packages_dir.empty()) {
+        return roots;
+    }
+    const auto scan = vise::mod_package::scan_packages(rt.packages_dir);
+    if (!scan.root_error.empty()) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] " + scan.root_error);
+        return roots;
+    }
+    for (const auto& entry : scan.active) {
+        if (!entry.valid || entry.disabled) {
+            continue;
+        }
+        if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "overrides"); !dir.empty()) {
+            roots.overrides.push_back(std::move(dir));
+        }
+        if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "stream"); !dir.empty()) {
+            roots.stream.push_back(std::move(dir));
+        }
+        if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "patches"); !dir.empty()) {
+            roots.patches.push_back(vise_vfs::xml_presets::PresetRoot{
+                "@pkg/" + entry.id + "/patches", std::move(dir)});
+        }
+    }
+    return roots;
+}
+
+void scan_xml_patches(VfsRuntime& rt,
+                      const std::vector<vise_vfs::xml_presets::PresetRoot>& extra_roots) {
     rt.patch_store.set_log(&on_patch_log, &rt);
     rt.patch_store.set_log_conflicts(rt.config.log_patch_conflicts);
     if (!rt.config.enable_xml_patches) {
@@ -728,7 +767,7 @@ void scan_xml_patches(VfsRuntime& rt) {
         log_msg(rt.host, VISE_LOG_INFO, "[vise-vfs] xml patches disabled");
         return;
     }
-    const auto st = rt.patch_store.scan(rt.mods_dir);
+    const auto st = rt.patch_store.scan(rt.mods_dir, extra_roots);
     rt.hook.set_patch_store(&rt.patch_store);
     log_patch_scan(rt, st);
 }
@@ -878,7 +917,7 @@ void register_preset_menu_toggles(VfsRuntime& rt) {
         return;
     }
     clear_preset_menu_toggles(rt);
-    if (!rt.preset_registry.scan(rt.mods_dir)) {
+    if (!rt.preset_registry.scan(rt.mods_dir, rt.pkg_patch_roots)) {
         const std::string& error = rt.preset_registry.last_error();
         log_msg(rt.host, VISE_LOG_WARN,
                 std::string("[vise-vfs] preset discovery skipped") +
@@ -1473,10 +1512,13 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             std::lock_guard lock(rt->logged_hits_mutex);
             rt->logged_first_hits.clear();
         }
+        const auto pkg_roots = collect_package_vfs_roots(*rt);
+        rt->pkg_patch_roots = pkg_roots.patches;
+        rt->pkg_stream_roots = pkg_roots.stream;
         const auto st = rt->index.scan(
-            rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
+            rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, pkg_roots.overrides);
         format_scan_summary(*rt, st, "hot-rescan");
-        scan_xml_patches(*rt);
+        scan_xml_patches(*rt, rt->pkg_patch_roots);
         register_preset_menu_toggles(*rt);
         if (device_hook_wanted(*rt) && !rt->hook.installed() &&
             !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
@@ -1494,7 +1536,8 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         const auto sync = rt->stream_index.try_sync();
         if (sync) {
             g_anim_catalog.reset();
-            const auto stream_st = rt->stream_index.scan(rt->stream_dir, rt->config.max_files);
+            const auto stream_st = rt->stream_index.scan(
+                rt->stream_dir, rt->config.max_files, rt->pkg_stream_roots);
             format_stream_scan_summary(*rt, stream_st, "hot-rescan stream");
             if (stream_st.file_count > 0u && !rt->stream_hook.installed() &&
                 !rt->stream_hook_permanently_failed.load(std::memory_order_acquire) &&
@@ -1610,6 +1653,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         const std::filesystem::path stream_rel = utf8_to_path(rt->config.stream_dir);
         rt->stream_dir = stream_rel.is_absolute() ? stream_rel : (rt->base_dir / stream_rel);
 
+        const std::filesystem::path packages_rel = utf8_to_path(rt->config.packages_dir);
+        rt->packages_dir = packages_rel.is_absolute() ? packages_rel : (rt->base_dir / packages_rel);
+
         rt->index.set_enabled(rt->config.enabled);
         rt->stream_index.set_enabled(rt->config.enable_stream_overrides);
         rt->verbose_log.store(rt->config.log_redirects, std::memory_order_relaxed);
@@ -1621,12 +1667,17 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                     "[vise-vfs] tuning-path tracer on; unique virtual paths -> vise-vfs-paths.txt");
         }
 
-        const auto scan_stats = rt->index.scan(
-            rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
-        format_scan_summary(*rt, scan_stats, "initial scan");
-        scan_xml_patches(*rt);
+        const auto pkg_roots = collect_package_vfs_roots(*rt);
+        rt->pkg_patch_roots = pkg_roots.patches;
+        rt->pkg_stream_roots = pkg_roots.stream;
 
-        const auto stream_stats = rt->stream_index.scan(rt->stream_dir, rt->config.max_files);
+        const auto scan_stats = rt->index.scan(
+            rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, pkg_roots.overrides);
+        format_scan_summary(*rt, scan_stats, "initial scan");
+        scan_xml_patches(*rt, rt->pkg_patch_roots);
+
+        const auto stream_stats = rt->stream_index.scan(
+            rt->stream_dir, rt->config.max_files, rt->pkg_stream_roots);
         format_stream_scan_summary(*rt, stream_stats, "initial stream scan");
 
         bool wait_device = false;

@@ -34,6 +34,11 @@ inline constexpr std::uintmax_t kMaxManifestBytes = 64u * 1024u;
 inline constexpr std::size_t kMaxDepth = 8u;
 inline constexpr const char* kStateFileName = ".vise_presets.json";
 
+struct PresetRoot {
+    std::string prefix;
+    std::filesystem::path dir;
+};
+
 struct PresetManifest {
     std::string id;
     std::string title;
@@ -462,6 +467,32 @@ struct JsonParser {
     return out;
 }
 
+[[nodiscard]] inline std::string normalize_prefix(std::string_view prefix) {
+    std::string out = normalize_rel(prefix);
+    while (!out.empty() && out.back() == '/') {
+        out.pop_back();
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string join_prefix(std::string_view prefix, std::string_view rel) {
+    if (rel == ".") {
+        rel = {};
+    }
+    if (prefix.empty()) {
+        return std::string(rel);
+    }
+    if (rel.empty()) {
+        return std::string(prefix);
+    }
+    std::string out;
+    out.reserve(prefix.size() + 1u + rel.size());
+    out.append(prefix);
+    out.push_back('/');
+    out.append(rel);
+    return out;
+}
+
 [[nodiscard]] inline bool rel_has_dotdot_or_control(std::string_view rel) noexcept {
     if (rel.empty() || contains_control(rel)) {
         return true;
@@ -734,73 +765,114 @@ inline void enforce_radio_groups(std::vector<PresetManifest>& presets,
 
 class PresetRegistry {
 public:
-    // Discover preset.json under mods_root and overlay mods/.vise_presets.json.
-    // A bad manifest is skipped. Returns false only when mods_root is not a directory.
-    bool scan(const std::filesystem::path& mods_root) {
+    // Discover preset.json under mods_root and optional extra_roots (e.g.
+    // `@pkg/<id>/patches`), then overlay mods/.vise_presets.json.
+    // A bad manifest is skipped. Returns false only when mods_root is a symlink
+    // or neither mods_root nor any extra_root exists as a directory.
+    bool scan(const std::filesystem::path& mods_root,
+              const std::vector<PresetRoot>& extra_roots = {}) {
         presets_.clear();
         last_error_.clear();
         std::error_code ec;
-        if (!std::filesystem::is_directory(mods_root, ec) || ec) {
-            last_error_ = "mods root is not a directory";
-            return false;
-        }
         if (std::filesystem::is_symlink(mods_root, ec) && !ec) {
             last_error_ = "mods root symlink rejected";
             return false;
         }
+        ec.clear();
+        const bool mods_is_dir = std::filesystem::is_directory(mods_root, ec) && !ec;
+        if (!mods_is_dir && extra_roots.empty()) {
+            last_error_ = "mods root is not a directory";
+            return false;
+        }
 
-        std::vector<std::filesystem::path> files;
-        detail::collect_manifests(mods_root, files, 0u);
-        std::sort(files.begin(), files.end());
+        auto scan_root_dir = [&](const std::filesystem::path& root_dir, const std::string& prefix) {
+            std::vector<std::filesystem::path> files;
+            detail::collect_manifests(root_dir, files, 0u);
+            std::sort(files.begin(), files.end());
 
-        for (const std::filesystem::path& path : files) {
-            std::error_code rel_ec;
-            const std::filesystem::path rel = std::filesystem::relative(path, mods_root, rel_ec);
-            if (rel_ec) {
-                last_error_ = "relative path failed";
-                continue;
-            }
-            const std::string rel_utf8 = detail::path_to_utf8(rel);
-            if (detail::rel_has_dotdot_or_control(rel_utf8)) {
-                last_error_ = "rejected manifest path";
-                continue;
-            }
-            const std::filesystem::path parent = rel.parent_path();
-            const std::string mod_relative = detail::path_to_utf8(parent);
-
-            std::string raw;
-            std::string error;
-            if (!detail::read_limited(path, raw, error)) {
-                last_error_ = error;
-                continue;
-            }
-            detail::JsonValue root;
-            if (!detail::parse_json(raw, root, error)) {
-                last_error_ = error.empty() ? "malformed JSON" : error;
-                continue;
-            }
-            PresetManifest preset;
-            if (!detail::manifest_from_json(root, mod_relative, preset, error)) {
-                last_error_ = error;
-                continue;
-            }
-            bool duplicate = false;
-            for (const PresetManifest& existing : presets_) {
-                if (existing.id == preset.id) {
-                    duplicate = true;
-                    break;
+            for (const std::filesystem::path& path : files) {
+                std::error_code rel_ec;
+                const std::filesystem::path rel = std::filesystem::relative(path, root_dir, rel_ec);
+                if (rel_ec) {
+                    last_error_ = "relative path failed";
+                    continue;
                 }
+                const std::string rel_utf8 = detail::path_to_utf8(rel);
+                if (detail::rel_has_dotdot_or_control(rel_utf8)) {
+                    last_error_ = "rejected manifest path";
+                    continue;
+                }
+                const std::filesystem::path parent = rel.parent_path();
+                const std::string parent_utf8 = detail::path_to_utf8(parent);
+                const std::string mod_relative = detail::join_prefix(prefix, parent_utf8);
+
+                std::string raw;
+                std::string error;
+                if (!detail::read_limited(path, raw, error)) {
+                    last_error_ = error;
+                    continue;
+                }
+                detail::JsonValue root;
+                if (!detail::parse_json(raw, root, error)) {
+                    last_error_ = error.empty() ? "malformed JSON" : error;
+                    continue;
+                }
+                PresetManifest preset;
+                if (!detail::manifest_from_json(root, mod_relative, preset, error)) {
+                    last_error_ = error;
+                    continue;
+                }
+                bool duplicate = false;
+                for (const PresetManifest& existing : presets_) {
+                    if (existing.id == preset.id) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) {
+                    last_error_ = "duplicate preset id";
+                    continue;
+                }
+                presets_.push_back(std::move(preset));
             }
-            if (duplicate) {
-                last_error_ = "duplicate preset id";
+        };
+
+        bool any_root = false;
+        if (mods_is_dir) {
+            any_root = true;
+            scan_root_dir(mods_root, {});
+        }
+        for (const PresetRoot& extra : extra_roots) {
+            std::error_code extra_ec;
+            if (extra.dir.empty()) {
                 continue;
             }
-            presets_.push_back(std::move(preset));
+            if (std::filesystem::is_symlink(extra.dir, extra_ec) && !extra_ec) {
+                last_error_ = "extra preset root symlink rejected";
+                continue;
+            }
+            extra_ec.clear();
+            if (!std::filesystem::is_directory(extra.dir, extra_ec) || extra_ec) {
+                continue;
+            }
+            const std::string norm_prefix = detail::normalize_prefix(extra.prefix);
+            if (!norm_prefix.empty() && detail::rel_has_dotdot_or_control(norm_prefix)) {
+                last_error_ = "rejected preset prefix";
+                continue;
+            }
+            any_root = true;
+            scan_root_dir(extra.dir, norm_prefix);
+        }
+        if (!any_root) {
+            last_error_ = "mods root is not a directory";
+            return false;
         }
 
         std::map<std::string, bool> overrides;
         std::map<std::string, bool> explicit_on;
-        load_state(mods_root, overrides);
+        if (mods_is_dir) {
+            load_state(mods_root, overrides);
+        }
         for (PresetManifest& preset : presets_) {
             const auto it = overrides.find(preset.id);
             if (it != overrides.end()) {
@@ -870,8 +942,24 @@ public:
     }
 
     // Write mods/.vise_presets.json via a sibling .tmp file and replace.
+    // Creates `mods_root` on demand so package-only installs can persist preset toggles.
     bool save_state(const std::filesystem::path& mods_root) const {
+        if (mods_root.empty()) {
+            return false;
+        }
         std::error_code ec;
+        if (std::filesystem::is_symlink(mods_root, ec) && !ec) {
+            return false;
+        }
+        ec.clear();
+        if (!std::filesystem::exists(mods_root, ec) || ec) {
+            ec.clear();
+            std::filesystem::create_directories(mods_root, ec);
+            if (ec) {
+                return false;
+            }
+        }
+        ec.clear();
         if (!std::filesystem::is_directory(mods_root, ec) || ec) {
             return false;
         }

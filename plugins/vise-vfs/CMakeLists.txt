@@ -114,6 +114,7 @@ if(BUILD_TESTING)
         tests/xml_preset_tests.cpp
     )
     target_include_directories(vise_vfs_xml_preset_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/core/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
     target_compile_features(vise_vfs_xml_preset_tests PRIVATE cxx_std_20)

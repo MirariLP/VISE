@@ -49,15 +49,15 @@ python scripts/stream-ped/ped_rig_pack.py `
   --out <runner>\packages
 ```
 
-This emits a complete package under `<runner>\packages\roblox_jason\`:
+This emits a self-contained one-folder package under `<runner>\packages\roblox_jason\`:
 
-- `vise.mod.json` (standard `vise.mod.v1` package metadata)
+- `vise.mod.json` (standard `vise.mod.v1` manifest; `entry` is optional for asset-only packs)
 - `ped_rig.json` (bone pivot map, bounds, part names)
 - `scripts/main.luau` (short Luau entrypoint calling `require("body_rig")`)
-- `stream/addon/roblox_jason_<part>.zdr` & `.ztyp` (ready for `vise-vfs`)
-- `textures/roblox_jason_atlas.png` (optional reference atlas for `.dgtex` baking via [Custom Textures](custom-textures.md))
+- `stream/addon/roblox_jason_<part>.zdr` & `.ztyp` (loaded directly by `vise-vfs` — zero copying into `mods/stream/`)
+- `textures/*.dgtex` (loaded directly by `vise-textures`; reference atlas PNGs can be baked via [Custom Textures](custom-textures.md))
 
-Copy or symlink `stream/addon/*` into `<runner>\mods\stream\addon\` (or install the package zip through **VISE Manager**).
+No file duplication is needed: `vise-vfs` and `vise-textures` discover active `packages/<id>/stream/` (preserving `addon/` early add-on detection) and `packages/<id>/textures/` automatically. Enable or disable the entire rig atomically by moving the folder between `<runner>\packages\roblox_jason\` and `<runner>\packages\.disabled\roblox_jason\`.
 
 ### 3. Minimal Luau Script (`BodyRig`)
 

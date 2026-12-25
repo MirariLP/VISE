@@ -29,6 +29,8 @@ namespace vise_vfs {
 inline constexpr std::size_t kMaxPatchFileBytes = 1024u * 1024u;
 inline constexpr std::size_t kMaxXmlBytes = xml_patch::kMaxDocumentBytes;
 
+using PresetRoot = xml_presets::PresetRoot;
+
 using PatchLogFn = void (*)(void* user, bool warning, const char* line);
 
 enum class PatchPublishStatus : std::uint8_t {
@@ -99,6 +101,26 @@ inline constexpr std::uint64_t kFnvPrime = 1099511628211ull;
 [[nodiscard]] inline std::string path_to_utf8(const std::filesystem::path& path) {
     const auto u8 = path.u8string();
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+[[nodiscard]] inline std::string path_to_generic_utf8(const std::filesystem::path& path) {
+    const auto u8 = path.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+[[nodiscard]] inline std::string normalize_prefix(std::string_view prefix) {
+    std::string out;
+    out.reserve(prefix.size());
+    for (const char ch : prefix) {
+        out.push_back(ch == '\\' ? '/' : ch);
+    }
+    while (!out.empty() && out.front() == '/') {
+        out.erase(out.begin());
+    }
+    while (!out.empty() && out.back() == '/') {
+        out.pop_back();
+    }
+    return out;
 }
 
 [[nodiscard]] inline bool contains_control(std::string_view text) noexcept {
@@ -386,7 +408,8 @@ public:
         }
     }
 
-    [[nodiscard]] PatchScanStats scan(const std::filesystem::path& mods_root) {
+    [[nodiscard]] PatchScanStats scan(const std::filesystem::path& mods_root,
+                                      const std::vector<xml_presets::PresetRoot>& extra_roots = {}) {
         PatchScanStats stats{};
         struct StoredPatch {
             xml_patch::PatchDocument doc;
@@ -400,11 +423,13 @@ public:
         ec.clear();
 
         xml_presets::PresetRegistry presets;
-        const bool presets_ready = presets.scan(scan_root);
+        const bool presets_ready = presets.scan(scan_root, extra_roots);
 
-        if (std::filesystem::is_directory(scan_root, ec) && !ec) {
-            std::vector<std::pair<std::string, std::filesystem::path>> found;
-            collect_tree(scan_root, scan_root / "patches", found, stats);
+        std::vector<std::pair<std::string, std::filesystem::path>> found;
+        const bool mods_is_dir = std::filesystem::is_directory(scan_root, ec) && !ec &&
+                                 !(std::filesystem::is_symlink(mods_root, ec) && !ec);
+        if (mods_is_dir) {
+            collect_tree(scan_root, scan_root / "patches", {}, found, stats);
             ec.clear();
             std::filesystem::directory_iterator top(scan_root, std::filesystem::directory_options::skip_permission_denied, ec);
             const std::filesystem::directory_iterator end{};
@@ -416,12 +441,42 @@ public:
                 }
                 const std::string name = patch_store_detail::ascii_lower_copy(
                     patch_store_detail::path_to_utf8(entry.path().filename()));
-                if (name.empty() || name == "patches" || name == "stream" || name == ".vise_cache" ||
-                    name == "." || name == "..") {
+                if (name.empty() || name.front() == '.' || name == "patches" || name == "stream" ||
+                    name == "textures") {
                     continue;
                 }
-                collect_tree(scan_root, entry.path() / "patches", found, stats);
+                collect_tree(scan_root, entry.path() / "patches", {}, found, stats);
             }
+        }
+
+        for (const xml_presets::PresetRoot& extra : extra_roots) {
+            if (extra.dir.empty()) {
+                continue;
+            }
+            std::error_code extra_ec;
+            if (std::filesystem::is_symlink(extra.dir, extra_ec) && !extra_ec) {
+                ++stats.skipped;
+                continue;
+            }
+            extra_ec.clear();
+            if (!std::filesystem::is_directory(extra.dir, extra_ec) || extra_ec) {
+                continue;
+            }
+            const std::filesystem::path canon_extra = std::filesystem::weakly_canonical(extra.dir, extra_ec);
+            const std::filesystem::path extra_root = extra_ec ? extra.dir : canon_extra;
+            const std::string norm_prefix = patch_store_detail::normalize_prefix(extra.prefix);
+            if (!norm_prefix.empty() &&
+                (patch_store_detail::contains_control(norm_prefix) ||
+                 patch_store_detail::has_dotdot(norm_prefix))) {
+                ++stats.skipped;
+                ++stats.warnings;
+                push_message(stats, "rejected extra patch root prefix");
+                continue;
+            }
+            collect_tree(extra_root, extra_root, norm_prefix, found, stats);
+        }
+
+        if (!found.empty()) {
             std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
             found.erase(std::unique(found.begin(), found.end(),
                                     [](const auto& a, const auto& b) { return a.first == b.first; }),
@@ -685,6 +740,13 @@ public:
         }
 
         std::error_code ec;
+        if (std::filesystem::is_symlink(mods_root, ec) && !ec) {
+            result.diagnostic = "[vise-vfs] xml patch failed " + key + ": cache root symlink rejected";
+            remember(key, gen, true);
+            log_line(true, result.diagnostic);
+            return result;
+        }
+        ec.clear();
         std::filesystem::create_directories(cache_dir, ec);
         if (ec) {
             result.diagnostic = "[vise-vfs] xml patch failed " + key + ": cache directory";
@@ -837,6 +899,7 @@ private:
 
     static void collect_tree(const std::filesystem::path& root,
                              const std::filesystem::path& dir,
+                             const std::string& prefix,
                              std::vector<std::pair<std::string, std::filesystem::path>>& found,
                              PatchScanStats& stats,
                              std::size_t depth = 0u) {
@@ -862,8 +925,13 @@ private:
                 continue;
             }
             if (entry.is_directory(entry_ec) && !entry_ec) {
+                const std::string dir_name = patch_store_detail::ascii_lower_copy(
+                    patch_store_detail::path_to_utf8(entry.path().filename()));
+                if (dir_name.empty() || dir_name.front() == '.' || dir_name == ".disabled") {
+                    continue;
+                }
                 if (patch_store_detail::within_root(entry.path(), root)) {
-                    collect_tree(root, entry.path(), found, stats, depth + 1u);
+                    collect_tree(root, entry.path(), prefix, found, stats, depth + 1u);
                 }
                 continue;
             }
@@ -892,7 +960,9 @@ private:
                 ++stats.skipped;
                 continue;
             }
-            const std::string rel_utf8 = patch_store_detail::path_to_utf8(rel);
+            std::string rel_utf8 = prefix.empty()
+                ? patch_store_detail::path_to_utf8(rel)
+                : (prefix + "/" + patch_store_detail::path_to_generic_utf8(rel));
             if (rel_utf8.empty() || patch_store_detail::contains_control(rel_utf8) ||
                 patch_store_detail::has_dotdot(rel_utf8)) {
                 ++stats.skipped;
@@ -900,7 +970,7 @@ private:
                 push_message(stats, "rejected patch path");
                 continue;
             }
-            found.emplace_back(rel_utf8, entry.path());
+            found.emplace_back(std::move(rel_utf8), entry.path());
         }
     }
 

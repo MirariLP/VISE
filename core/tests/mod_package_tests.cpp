@@ -185,7 +185,7 @@ void test_parse_errors()
         {R"({"schema":"vise.mod.v2","id":"x","entry":"main.luau"})",
          mp::ManifestIssue::unsupported_schema},
         {R"({"schema":"vise.mod.v1","entry":"main.luau"})", mp::ManifestIssue::missing_id},
-        {R"({"schema":"vise.mod.v1","id":"x"})", mp::ManifestIssue::missing_entry},
+        {R"({"schema":"vise.mod.v1","id":"x","entry":""})", mp::ManifestIssue::invalid_entry},
         {R"({"schema":"vise.mod.v1","id":1,"entry":"main.luau"})",
          mp::ManifestIssue::invalid_field_type},
         {R"({"schema":"vise.mod.v1","id":"x","name":1,"entry":"main.luau"})",
@@ -816,6 +816,155 @@ void test_manager_dedupes_package_plugins_and_never_shadows()
     CHECK(!std::filesystem::exists(packages / "bb_dup" / "plugins" / ".vise-hot"));
 }
 
+void test_optional_entry_and_package_kinds()
+{
+    // Omitted entry is valid in vise.mod.v1 (asset-only or native-plugin-only packages).
+    const auto omitted = mp::parse_manifest(R"({"schema":"vise.mod.v1","id":"asset_only"})");
+    CHECK(omitted.valid);
+    CHECK(omitted.issue == mp::ManifestIssue::none);
+    CHECK(omitted.manifest.id == "asset_only");
+    CHECK(omitted.manifest.name == "asset_only");
+    CHECK(omitted.manifest.entry.empty());
+
+    // Explicit empty string or non-string entry must still fail.
+    const auto empty_entry =
+        mp::parse_manifest(R"({"schema":"vise.mod.v1","id":"asset_only","entry":""})");
+    CHECK(!empty_entry.valid);
+    CHECK(empty_entry.issue == mp::ManifestIssue::invalid_entry);
+
+    const auto null_entry =
+        mp::parse_manifest(R"({"schema":"vise.mod.v1","id":"asset_only","entry":null})");
+    CHECK(!null_entry.valid);
+    CHECK(null_entry.issue == mp::ManifestIssue::invalid_field_type);
+
+    // Keep ManifestIssue::missing_entry enum value intact for callers.
+    CHECK(std::string_view(mp::manifest_issue_name(mp::ManifestIssue::missing_entry)) ==
+          "missing_entry");
+
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-kinds"));
+    const auto packages = temp.path() / "packages";
+
+    // Asset-only package (no entry, no plugins, only stream/textures/patches/overrides).
+    const auto asset_root = packages / "asset_pack";
+    CHECK(write_file(asset_root / mp::manifest_filename,
+                     R"({"schema":"vise.mod.v1","id":"asset_pack","name":"Asset Pack"})"));
+    CHECK(write_file(asset_root / "stream" / "addon" / "prop.zdr", "zdr"));
+    CHECK(write_file(asset_root / "textures" / "skin.dgtex", "dgtex"));
+    CHECK(write_file(asset_root / "patches" / "tune.vpatch.json", "{}"));
+    CHECK(write_file(asset_root / "overrides" / "common" / "data" / "a.meta", "<A/>"));
+
+    // Plugin-only package (no entry, declared native plugin).
+    const auto plugin_root = packages / "plugin_pack";
+    CHECK(write_file(plugin_root / mp::manifest_filename,
+                     R"({"schema":"vise.mod.v1","id":"plugin_pack","plugins":["plugins/p.asi"]})"));
+    CHECK(write_file(plugin_root / "plugins" / "p.asi", "native"));
+
+    // Hybrid package (entry + plugins + game-asset dirs).
+    const auto hybrid_root = packages / "hybrid_pack";
+    CHECK(make_package(hybrid_root, "hybrid_pack", "scripts/main.luau", {"plugins/h.asi"}, 1));
+    CHECK(write_file(hybrid_root / "stream" / "car.zft", "zft"));
+
+    const auto scan = mp::scan_packages(packages);
+    CHECK(scan.active.size() == 3u);
+    CHECK(scan.invalid.empty());
+
+    const auto find_active = [&](std::string_view id) -> const mp::PackageEntry* {
+        for (const auto& entry : scan.active) {
+            if (entry.id == id)
+                return &entry;
+        }
+        return nullptr;
+    };
+
+    const auto* asset_entry = find_active("asset_pack");
+    const auto* plugin_entry = find_active("plugin_pack");
+    const auto* hybrid_entry = find_active("hybrid_pack");
+    CHECK(asset_entry != nullptr && asset_entry->manifest.entry.empty());
+    CHECK(plugin_entry != nullptr && plugin_entry->manifest.entry.empty());
+    CHECK(hybrid_entry != nullptr && hybrid_entry->manifest.entry == "scripts/main.luau");
+
+    if (asset_entry != nullptr) {
+        CHECK(!mp::package_subdir_if_valid(*asset_entry, "stream").empty());
+        CHECK(!mp::package_subdir_if_valid(*asset_entry, "textures").empty());
+        CHECK(!mp::package_subdir_if_valid(*asset_entry, "patches").empty());
+        CHECK(!mp::package_subdir_if_valid(*asset_entry, "overrides").empty());
+        CHECK(mp::package_subdir_if_valid(*asset_entry, "missing").empty());
+        CHECK(mp::package_subdir_if_valid(*asset_entry, "../asset_pack").empty());
+        CHECK(mp::package_subdir_if_valid(*asset_entry, ".disabled").empty());
+
+        mp::PackageEntry disabled_copy = *asset_entry;
+        disabled_copy.disabled = true;
+        CHECK(mp::package_subdir_if_valid(disabled_copy, "stream").empty());
+    }
+
+    const auto active_plugins = mp::package_plugin_load_list(scan);
+    CHECK(active_plugins.size() == 2u);
+}
+
+void test_two_tier_asset_caps()
+{
+    CHECK(mp::is_asset_subsystem_dir("stream"));
+    CHECK(mp::is_asset_subsystem_dir("STREAM"));
+    CHECK(mp::is_asset_subsystem_dir("textures"));
+    CHECK(mp::is_asset_subsystem_dir("Patches"));
+    CHECK(mp::is_asset_subsystem_dir("overrides"));
+    CHECK(!mp::is_asset_subsystem_dir("assets"));
+    CHECK(!mp::is_asset_subsystem_dir("scripts"));
+    CHECK(!mp::is_asset_subsystem_dir("bulk"));
+
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-asset-caps"));
+    const auto packages = temp.path() / "packages";
+    const auto root = packages / "vise_models";
+    CHECK(make_package(root, "vise_models", "scripts/main.luau", {}));
+
+    // 300 files across asset subsystem dirs exceed core max_package_files (256)
+    // but fit well within max_package_asset_files (4096).
+    for (int i = 0; i < 150; ++i) {
+        CHECK(write_file(root / "stream" / "addon" / ("m" + std::to_string(i) + ".zdr"), "z"));
+    }
+    for (int i = 0; i < 150; ++i) {
+        CHECK(write_file(root / "textures" / ("t" + std::to_string(i) + ".dgtex"), "t"));
+    }
+
+    const auto loaded = mp::load_package_manifest(root);
+    CHECK(loaded.valid);
+
+    // include_asset_dirs=false omits stream/textures/patches/overrides from watched dir stamps.
+    std::string reason;
+    std::vector<std::pair<std::filesystem::path, std::filesystem::file_time_type>> all_dirs;
+    std::vector<std::pair<std::filesystem::path, std::filesystem::file_time_type>> core_dirs;
+    CHECK(mp::package_within_caps(root, reason, &all_dirs, true));
+    CHECK(mp::package_within_caps(root, reason, &core_dirs, false));
+
+    const auto has_dir_named = [](const auto& dirs, std::string_view name) {
+        for (const auto& [dir, mtime] : dirs) {
+            (void)mtime;
+            if (utf8(dir.filename()) == name)
+                return true;
+        }
+        return false;
+    };
+    CHECK(has_dir_named(all_dirs, "stream"));
+    CHECK(has_dir_named(all_dirs, "addon"));
+    CHECK(has_dir_named(all_dirs, "textures"));
+    CHECK(has_dir_named(all_dirs, "scripts"));
+    CHECK(!has_dir_named(core_dirs, "stream"));
+    CHECK(!has_dir_named(core_dirs, "addon"));
+    CHECK(!has_dir_named(core_dirs, "textures"));
+    CHECK(has_dir_named(core_dirs, "scripts"));
+
+    // Core payload still fails at >256 files even with asset dirs present.
+    for (int i = 0; i < 258; ++i) {
+        CHECK(write_file(root / "assets" / ("a" + std::to_string(i) + ".bin"), "x"));
+    }
+    const auto core_over = mp::load_package_manifest(root);
+    CHECK(!core_over.valid);
+    CHECK(core_over.issue == mp::ManifestIssue::package_too_large);
+    CHECK(core_over.detail.find("256") != std::string::npos);
+}
+
 void test_manager_rejects_nested_bridge()
 {
     ScopedTempDir temp;
@@ -859,6 +1008,8 @@ int main()
     test_packages_root_link_rejected();
     test_manifest_bom_and_trailing_root_separator();
     test_package_caps_are_shared();
+    test_optional_entry_and_package_kinds();
+    test_two_tier_asset_caps();
     test_declared_plugin_escape_rejected();
     test_plugin_ordering();
     test_package_asset_paths();

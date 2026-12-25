@@ -7441,9 +7441,95 @@ bool package_watch_fast_poll_tests()
     return true;
 }
 
+bool package_watch_asset_subsystem_unit_tests()
+{
+    TempDir root("package-watch-asset-unit");
+    CHECK(!root.path.empty());
+    const auto packages = root.path / "packages";
+
+    // Asset-only package (omitted entry): valid in core, rejected by load_package_manifest,
+    // silently skipped by discover_packages with zero warnings.
+    const auto asset_pkg = packages / "car_pack";
+    CHECK(write_text_file(asset_pkg / "vise.mod.json", R"({
+        "schema": "vise.mod.v1",
+        "id": "car_pack",
+        "name": "Car Pack"
+    })"));
+    CHECK(write_text_file(asset_pkg / "stream/addon/car.zft", "zft"));
+    CHECK(write_text_file(asset_pkg / "textures/car.dgtex", "dgtex"));
+
+    std::string err;
+    CHECK(!vise::luau::load_package_manifest(asset_pkg, err).has_value());
+    CHECK(err.find("entry") != std::string::npos);
+
+    // Plugin-only package (omitted entry): silently skipped by discover_packages.
+    const auto plugin_pkg = packages / "native_only";
+    CHECK(write_text_file(plugin_pkg / "vise.mod.json", R"({
+        "schema": "vise.mod.v1",
+        "id": "native_only",
+        "plugins": ["plugins/helper.asi"]
+    })"));
+    CHECK(write_text_file(plugin_pkg / "plugins/helper.asi", "native"));
+
+    // Hybrid package with Luau entry + all four game-asset subsystem dirs.
+    const auto hybrid_pkg = packages / "hybrid_pkg";
+    CHECK(write_text_file(hybrid_pkg / "vise.mod.json", R"({
+        "schema": "vise.mod.v1",
+        "id": "hybrid_pkg",
+        "entry": "scripts/main.luau"
+    })"));
+    CHECK(write_text_file(hybrid_pkg / "scripts/main.luau", "return 1\n"));
+    CHECK(write_text_file(hybrid_pkg / "stream/addon/a.zdr", "v1"));
+    CHECK(write_text_file(hybrid_pkg / "textures/a.dgtex", "v1"));
+    CHECK(write_text_file(hybrid_pkg / "patches/a.vpatch.json", "{}"));
+    CHECK(write_text_file(hybrid_pkg / "overrides/common/data/a.meta", "<A/>"));
+    CHECK(age_file(hybrid_pkg / "scripts/main.luau", std::chrono::seconds(30)));
+
+    std::vector<std::string> disc_logs;
+    const auto found = vise::luau::discover_packages(
+        packages, [&disc_logs](std::string_view line) { disc_logs.emplace_back(line); });
+    CHECK(found.size() == 1u);
+    CHECK(found[0].id == "hybrid_pkg");
+    CHECK(disc_logs.empty());
+
+    // PackageWatch ignores edits/additions under stream/, textures/, patches/, overrides/.
+    vise::luau::PackageWatch watch(packages, vise::luau::default_max_source_bytes);
+    CHECK(watch.poll(0.25, true) != nullptr);
+    const auto* settled = watch.poll(0.25, true);
+    CHECK(settled != nullptr && settled->scripts.size() == 1u);
+    CHECK(settled->scripts[0].source == "return 1\n");
+    CHECK(watch.poll(0.25, true) == settled);
+    CHECK(watch.last_content_reads() == 0u);
+    CHECK(watch.last_tree_scans() == 0u);
+
+    CHECK(write_text_file(hybrid_pkg / "stream/addon/a.zdr", "v2-modified"));
+    CHECK(write_text_file(hybrid_pkg / "stream/addon/b.zdr", "added"));
+    CHECK(write_text_file(hybrid_pkg / "textures/a.dgtex", "v2-modified"));
+    CHECK(write_text_file(hybrid_pkg / "patches/a.vpatch.json", "{\"changed\":true}"));
+    CHECK(write_text_file(hybrid_pkg / "overrides/common/data/a.meta", "<B/>"));
+    for (int i = 0; i < 3; ++i) {
+        CHECK(watch.poll(0.25) == nullptr);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(watch.last_tree_scans() == 0u);
+    }
+
+    // Over-256 files in stream/ still stay within asset-tier cap and allow normal script reload.
+    for (int i = 0; i < 270; ++i) {
+        CHECK(write_text_file(hybrid_pkg / "stream/addon" / ("part_" + std::to_string(i) + ".zdr"), "z"));
+    }
+    CHECK(write_text_file(hybrid_pkg / "scripts/main.luau", "return 2\n"));
+    CHECK(watch.poll(0.25, true) != nullptr);
+    const auto* updated = watch.poll(0.25, true);
+    CHECK(updated != nullptr && updated->scripts.size() == 1u);
+    CHECK(updated->scripts[0].source == "return 2\n");
+    CHECK(updated->cap_rejected.empty());
+    return true;
+}
+
 bool packages_tests()
 {
     CHECK(package_watch_fast_poll_tests());
+    CHECK(package_watch_asset_subsystem_unit_tests());
     // 1. Manifest validation, id rules, entry containment and discovery.
     {
         TempDir dir("packages-manifest");
@@ -8446,6 +8532,106 @@ bool packages_tests()
         CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(has_info("rej loaded 2 b1"));
         host.plugin.stop();
+    }
+
+    // 12. Asset-only and plugin-only packages (omitted entry) are skipped cleanly
+    //     by Luau discovery (0 warnings, 0 script slots, never shadow flat scripts),
+    //     and PackageWatch ignores edits under stream/, textures/, patches/, overrides/.
+    {
+        TempDir root("packages-asset-only-and-watch-ignore");
+        CHECK(!root.path.empty());
+        const auto scripts = root.path / "scripts";
+        const auto packages = root.path / "packages";
+
+        // Flat script shares its stem with an asset-only package: must NOT be shadowed.
+        CHECK(write_text_file(scripts / "car_pack.luau", "vise.log('flat car_pack ok')\n"));
+
+        const auto asset_pkg = packages / "car_pack";
+        CHECK(write_text_file(asset_pkg / "vise.mod.json", R"({
+            "schema": "vise.mod.v1",
+            "id": "car_pack",
+            "name": "Car Pack"
+        })"));
+        CHECK(write_text_file(asset_pkg / "stream/addon/car.zft", "zft"));
+        CHECK(write_text_file(asset_pkg / "textures/car.dgtex", "dgtex"));
+
+        const auto plugin_pkg = packages / "native_only";
+        CHECK(write_text_file(plugin_pkg / "vise.mod.json", R"({
+            "schema": "vise.mod.v1",
+            "id": "native_only",
+            "plugins": ["plugins/helper.asi"]
+        })"));
+        CHECK(write_text_file(plugin_pkg / "plugins/helper.asi", "native"));
+
+        const auto hybrid_pkg = packages / "hybrid_pkg";
+        CHECK(write_text_file(hybrid_pkg / "vise.mod.json", R"({
+            "schema": "vise.mod.v1",
+            "id": "hybrid_pkg",
+            "entry": "scripts/main.luau"
+        })"));
+        CHECK(write_text_file(hybrid_pkg / "scripts/main.luau", "return 1\n"));
+        CHECK(write_text_file(hybrid_pkg / "stream/addon/a.zdr", "v1"));
+        CHECK(write_text_file(hybrid_pkg / "textures/a.dgtex", "v1"));
+        CHECK(write_text_file(hybrid_pkg / "patches/a.vpatch.json", "{}"));
+        CHECK(write_text_file(hybrid_pkg / "overrides/common/data/a.meta", "<A/>"));
+        CHECK(age_file(hybrid_pkg / "scripts/main.luau", std::chrono::seconds(30)));
+
+        // discover_packages returns ONLY hybrid_pkg and emits zero warnings for asset/plugin-only packages.
+        std::vector<std::string> disc_logs;
+        const auto found = vise::luau::discover_packages(
+            packages, [&disc_logs](std::string_view line) { disc_logs.emplace_back(line); });
+        CHECK(found.size() == 1u);
+        CHECK(found[0].id == "hybrid_pkg");
+        CHECK(disc_logs.empty());
+
+        // Host loads flat car_pack.luau cleanly without shadowing or warnings.
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        const auto has_info = [&host](std::string_view needle) {
+            return std::any_of(host.logs.infos.begin(), host.logs.infos.end(),
+                               [needle](const std::string& line) {
+                                   return line.find(needle) != std::string::npos;
+                               });
+        };
+        CHECK(has_info("flat car_pack ok"));
+        CHECK(std::none_of(host.logs.warns.begin(), host.logs.warns.end(), [](const std::string& w) {
+            return w.find("car_pack") != std::string::npos || w.find("native_only") != std::string::npos;
+        }));
+        host.plugin.stop();
+
+        // PackageWatch ignores edits/additions under stream/, textures/, patches/, overrides/.
+        vise::luau::PackageWatch watch(packages, vise::luau::default_max_source_bytes);
+        CHECK(watch.poll(0.25, true) != nullptr);
+        const auto* settled = watch.poll(0.25, true);
+        CHECK(settled != nullptr && settled->scripts.size() == 1u);
+        CHECK(settled->scripts[0].source == "return 1\n");
+        CHECK(watch.poll(0.25, true) == settled);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(watch.last_tree_scans() == 0u);
+
+        CHECK(write_text_file(hybrid_pkg / "stream/addon/a.zdr", "v2-modified"));
+        CHECK(write_text_file(hybrid_pkg / "stream/addon/b.zdr", "added"));
+        CHECK(write_text_file(hybrid_pkg / "textures/a.dgtex", "v2-modified"));
+        CHECK(write_text_file(hybrid_pkg / "patches/a.vpatch.json", "{\"changed\":true}"));
+        CHECK(write_text_file(hybrid_pkg / "overrides/common/data/a.meta", "<B/>"));
+        for (int i = 0; i < 3; ++i) {
+            CHECK(watch.poll(0.25) == nullptr);
+            CHECK(watch.last_content_reads() == 0u);
+            CHECK(watch.last_tree_scans() == 0u);
+        }
+
+        // Over-256 files in stream/ still stay within asset-tier cap and allow normal script reload.
+        for (int i = 0; i < 270; ++i) {
+            CHECK(write_text_file(hybrid_pkg / "stream/addon" / ("part_" + std::to_string(i) + ".zdr"), "z"));
+        }
+        CHECK(write_text_file(hybrid_pkg / "scripts/main.luau", "return 2\n"));
+        CHECK(watch.poll(0.25, true) != nullptr);
+        const auto* updated = watch.poll(0.25, true);
+        CHECK(updated != nullptr && updated->scripts.size() == 1u);
+        CHECK(updated->scripts[0].source == "return 2\n");
+        CHECK(updated->cap_rejected.empty());
     }
 
     return true;
@@ -20571,7 +20757,10 @@ int main(int argc, char** argv)
     if (scenario == "story")
         return story_tests() ? 0 : 1;
     if (scenario == "unit")
-        return unit_storage_and_input() ? 0 : 1;
+        return (unit_storage_and_input() && package_watch_fast_poll_tests() &&
+                package_watch_asset_subsystem_unit_tests())
+                   ? 0
+                   : 1;
     if (scenario == "events")
         return (events_pubsub_and_hot_reload() && native_to_luau_event_channel()) ? 0 : 1;
     if (scenario == "storage")

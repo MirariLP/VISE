@@ -301,15 +301,15 @@ inline bool relative_disk_path_to_vfs_key(const std::filesystem::path& rel_path,
     return true;
 }
 
-// Top-level `.vise_cache`, `.disabled`, `patches`, `stream`, `textures`, and any
-// directory named `patches` are not Layer 1 mounts. Names such as
+// Top-level `.vise_cache`, `stream`, `textures`, and any directory named
+// `patches` or `.disabled` at any depth are not Layer 1 mounts. Names such as
 // `patchday.meta` or `my_patches_list.xml` are ordinary files and are not skipped here.
 [[nodiscard]] inline bool layer1_skip_directory(std::string_view dir_name_lower, int depth) noexcept {
-    if (dir_name_lower == "patches") {
+    if (dir_name_lower == "patches" || dir_name_lower == ".disabled") {
         return true;
     }
     if (depth == 0 && (dir_name_lower == "stream" || dir_name_lower == "textures" ||
-                       dir_name_lower == ".disabled" || dir_name_lower == ".vise_cache")) {
+                       dir_name_lower == ".vise_cache")) {
         return true;
     }
     return false;
@@ -356,151 +356,179 @@ public:
         device_calls_rewritten_.store(0u, std::memory_order_relaxed);
     }
 
-    // Scans `mods_root` recursively and atomically swaps the live override map.
+    // Scans `mods_root` (loose overrides win) followed by `extra_roots`
+    // (e.g. active `packages/<id>/overrides/` in `(load_order, id)` order),
+    // and atomically swaps the live override map.
     // Safe to call concurrently with game I/O threads (hot-rescan).
     ScanStats scan(const std::filesystem::path& mods_root,
                    std::size_t max_files = 65536u,
-                   bool allow_rpf_overrides = true) {
+                   bool allow_rpf_overrides = true,
+                   const std::vector<std::filesystem::path>& extra_roots = {}) {
         ScanStats stats{};
         struct ScannedFile {
             std::string key;
             std::string mount;
             std::string utf8_local;
             std::uintmax_t file_size = 0u;
+            std::size_t root_order = 0u;
         };
         std::vector<ScannedFile> candidates;
         std::unordered_map<std::string, std::string> next_map;
         std::unordered_map<std::string, std::string> loose_next;
         std::set<std::string> mount_set;
 
-        std::error_code ec;
-        const std::filesystem::path abs_root = std::filesystem::weakly_canonical(mods_root, ec);
-        const std::filesystem::path scan_root = ec ? mods_root : abs_root;
+        std::error_code primary_ec;
+        const std::filesystem::path abs_primary = std::filesystem::weakly_canonical(mods_root, primary_ec);
+        const std::filesystem::path primary_root = primary_ec ? mods_root : abs_primary;
 
-        ec.clear();
-        if (!std::filesystem::exists(scan_root, ec) || ec ||
-            !std::filesystem::is_directory(scan_root, ec) || ec) {
+        auto scan_one_root = [&](const std::filesystem::path& raw_root, std::size_t root_order, bool is_extra) {
+            std::error_code ec;
+            if (is_extra && std::filesystem::is_symlink(raw_root, ec) && !ec) {
+                ++stats.skipped_symlinks;
+                return;
+            }
+            ec.clear();
+            const std::filesystem::path abs_root = std::filesystem::weakly_canonical(raw_root, ec);
+            const std::filesystem::path scan_root = ec ? raw_root : abs_root;
+            ec.clear();
+            if (!std::filesystem::exists(scan_root, ec) || ec ||
+                !std::filesystem::is_directory(scan_root, ec) || ec) {
+                return;
+            }
+            stats.root_exists = true;
+
+            std::filesystem::recursive_directory_iterator it(
+                scan_root,
+                std::filesystem::directory_options::skip_permission_denied,
+                ec);
+            const std::filesystem::recursive_directory_iterator end{};
+
+            while (!ec && it != end) {
+                const auto& entry = *it;
+                std::error_code entry_ec;
+
+                if (entry.is_symlink(entry_ec) && !entry_ec) {
+                    ++stats.skipped_symlinks;
+                    it.disable_recursion_pending();
+                    it.increment(ec);
+                    continue;
+                }
+
+                if (entry.is_directory(entry_ec) && !entry_ec) {
+                    const auto u8_name = entry.path().filename().u8string();
+                    std::string dir_name(
+                        reinterpret_cast<const char*>(u8_name.data()), u8_name.size());
+                    for (char& ch : dir_name) {
+                        ch = vfs_detail::to_lower_ascii_char(ch);
+                    }
+                    if (layer1_skip_directory(dir_name, it.depth())) {
+                        it.disable_recursion_pending();
+                        it.increment(ec);
+                        continue;
+                    }
+                }
+
+                if (entry.is_regular_file(entry_ec) && !entry_ec) {
+                    if (candidates.size() >= max_files) {
+                        stats.hit_file_limit = true;
+                        break;
+                    }
+
+                    const std::filesystem::path full_path = entry.path();
+                    if (!vfs_detail::is_path_within_root(full_path, scan_root)) {
+                        ++stats.skipped_symlinks;
+                        it.increment(ec);
+                        continue;
+                    }
+                    std::error_code rel_ec;
+                    const std::filesystem::path rel = std::filesystem::relative(full_path, scan_root, rel_ec);
+                    if (rel_ec || rel.empty()) {
+                        ++stats.skipped_invalid_paths;
+                        it.increment(ec);
+                        continue;
+                    }
+
+                    std::string key;
+                    std::string mount;
+                    if (!relative_disk_path_to_vfs_key(rel, key, &mount)) {
+                        // Files directly in root (like README.txt) are skipped silently
+                        it.increment(ec);
+                        continue;
+                    }
+
+                    if (mount == "stream") {
+                        // Reserved exclusively for Layer 2 StreamIndex (mods/stream/*).
+                        it.increment(ec);
+                        continue;
+                    }
+
+                    if (!allow_rpf_overrides && is_rpf_extension(key)) {
+                        ++stats.skipped_rpf_files;
+                        it.increment(ec);
+                        continue;
+                    }
+
+                    const auto u8_name = full_path.filename().u8string();
+                    const std::string_view file_name(
+                        reinterpret_cast<const char*>(u8_name.data()), u8_name.size());
+                    if (layer1_filename_is_patch(file_name)) {
+                        it.increment(ec);
+                        continue;
+                    }
+
+                    const auto u8_full = full_path.u8string();
+                    std::string utf8_local(
+                        reinterpret_cast<const char*>(u8_full.data()), u8_full.size());
+
+                    if (utf8_local.size() > kRageLocalMaxPathBytes) {
+                        ++stats.skipped_long_paths;
+                        it.increment(ec);
+                        continue;
+                    }
+
+                    std::error_code size_ec;
+                    const auto fsize = entry.file_size(size_ec);
+                    const std::uintmax_t valid_size = size_ec ? 0u : fsize;
+
+                    candidates.push_back(ScannedFile{
+                        std::move(key),
+                        std::move(mount),
+                        std::move(utf8_local),
+                        valid_size,
+                        root_order,
+                    });
+                }
+
+                it.increment(ec);
+                if (ec) {
+                    ec.clear();
+                    break;
+                }
+            }
+        };
+
+        scan_one_root(mods_root, 0u, false);
+        for (std::size_t i = 0u; i < extra_roots.size() && !stats.hit_file_limit; ++i) {
+            scan_one_root(extra_roots[i], i + 1u, true);
+        }
+
+        if (!stats.root_exists) {
             std::unique_lock lock(mutex_);
             overrides_.clear();
             loose_bases_.clear();
             has_overrides_.store(false, std::memory_order_release);
             last_stats_ = stats;
-            mods_root_ = scan_root;
+            mods_root_ = primary_root;
             return stats;
         }
-        stats.root_exists = true;
 
-        std::filesystem::recursive_directory_iterator it(
-            scan_root,
-            std::filesystem::directory_options::skip_permission_denied,
-            ec);
-        const std::filesystem::recursive_directory_iterator end{};
-
-        while (!ec && it != end) {
-            const auto& entry = *it;
-            std::error_code entry_ec;
-
-            if (entry.is_symlink(entry_ec) && !entry_ec) {
-                ++stats.skipped_symlinks;
-                it.disable_recursion_pending();
-                it.increment(ec);
-                continue;
-            }
-
-            if (entry.is_directory(entry_ec) && !entry_ec) {
-                const auto u8_name = entry.path().filename().u8string();
-                std::string dir_name(
-                    reinterpret_cast<const char*>(u8_name.data()), u8_name.size());
-                for (char& ch : dir_name) {
-                    ch = vfs_detail::to_lower_ascii_char(ch);
-                }
-                if (layer1_skip_directory(dir_name, it.depth())) {
-                    it.disable_recursion_pending();
-                    it.increment(ec);
-                    continue;
-                }
-            }
-
-            if (entry.is_regular_file(entry_ec) && !entry_ec) {
-                if (candidates.size() >= max_files) {
-                    stats.hit_file_limit = true;
-                    break;
-                }
-
-                const std::filesystem::path full_path = entry.path();
-                if (!vfs_detail::is_path_within_root(full_path, scan_root)) {
-                    ++stats.skipped_symlinks;
-                    it.increment(ec);
-                    continue;
-                }
-                std::error_code rel_ec;
-                const std::filesystem::path rel = std::filesystem::relative(full_path, scan_root, rel_ec);
-                if (rel_ec || rel.empty()) {
-                    ++stats.skipped_invalid_paths;
-                    it.increment(ec);
-                    continue;
-                }
-
-                std::string key;
-                std::string mount;
-                if (!relative_disk_path_to_vfs_key(rel, key, &mount)) {
-                    // Files directly in mods/ (like README.txt) are skipped silently
-                    it.increment(ec);
-                    continue;
-                }
-
-                if (mount == "stream") {
-                    // Reserved exclusively for Layer 2 StreamIndex (mods/stream/*).
-                    it.increment(ec);
-                    continue;
-                }
-
-                if (!allow_rpf_overrides && is_rpf_extension(key)) {
-                    ++stats.skipped_rpf_files;
-                    it.increment(ec);
-                    continue;
-                }
-
-                const auto u8_name = full_path.filename().u8string();
-                const std::string_view file_name(
-                    reinterpret_cast<const char*>(u8_name.data()), u8_name.size());
-                if (layer1_filename_is_patch(file_name)) {
-                    it.increment(ec);
-                    continue;
-                }
-
-                const auto u8_full = full_path.u8string();
-                std::string utf8_local(
-                    reinterpret_cast<const char*>(u8_full.data()), u8_full.size());
-
-                if (utf8_local.size() > kRageLocalMaxPathBytes) {
-                    ++stats.skipped_long_paths;
-                    it.increment(ec);
-                    continue;
-                }
-
-                std::error_code size_ec;
-                const auto fsize = entry.file_size(size_ec);
-                const std::uintmax_t valid_size = size_ec ? 0u : fsize;
-
-                candidates.push_back(ScannedFile{
-                    std::move(key),
-                    std::move(mount),
-                    std::move(utf8_local),
-                    valid_size,
-                });
-            }
-
-            it.increment(ec);
-            if (ec) {
-                ec.clear();
-                break;
-            }
-        }
-
-        // Deterministic ordering when case-sensitive filesystems contain colliding keys.
+        // Deterministic ordering: loose `mods/` wins over packages, earlier packages
+        // win over later packages, and lexicographically first path breaks ties inside a root.
         std::sort(candidates.begin(), candidates.end(),
                   [](const ScannedFile& a, const ScannedFile& b) {
+                      if (a.root_order != b.root_order) {
+                          return a.root_order < b.root_order;
+                      }
                       return a.utf8_local < b.utf8_local;
                   });
 
@@ -544,7 +572,7 @@ public:
             loose_bases_ = std::move(loose_next);
             has_overrides_.store(!overrides_.empty(), std::memory_order_release);
             last_stats_ = stats;
-            mods_root_ = scan_root;
+            mods_root_ = primary_root;
         }
         return stats;
     }

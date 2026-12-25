@@ -46,9 +46,10 @@ std::optional<PackageInfo> load_package_manifest(const std::filesystem::path& pa
                                                  std::string& error);
 
 // Scans immediate `<packages_dir>/*/vise.mod.json` directories through
-// `vise::mod_package::scan_packages`, skipping `packages/.disabled`, dot directories
-// and symlinks. Every invalid active package produces exactly one `log` line; the
-// rest still load. The result is sorted by `(load_order, id)`.
+// `vise::mod_package::scan_packages`, skipping `packages/.disabled`, dot directories,
+// symlinks, and valid packages without a Luau `entry` (asset-only / native-only).
+// Every invalid active package produces exactly one `log` line; the rest still load.
+// The result is sorted by `(load_order, id)`.
 std::vector<PackageInfo> discover_packages(
     const std::filesystem::path& packages_dir,
     const std::function<void(std::string_view)>& log = {});

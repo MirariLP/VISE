@@ -20,6 +20,9 @@ if(WIN32)
     )
     vise_attach_win32_version(vise_textures_asi DESCRIPTION "VISE texture plugin")
 
+    target_include_directories(vise_textures_asi PRIVATE
+        "${PROJECT_SOURCE_DIR}/core/include"
+    )
     target_link_libraries(vise_textures_asi PRIVATE vise::sdk)
     target_compile_definitions(vise_textures_asi PRIVATE
         UNICODE
@@ -44,7 +47,10 @@ if(BUILD_TESTING)
     if(WIN32)
         add_executable(vise_textures_standby_tests
             tests/standby_tests.cpp src/runtime.cpp src/dgtex.cpp src/planner.cpp src/pool_io.cpp)
-        target_include_directories(vise_textures_standby_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_include_directories(vise_textures_standby_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${PROJECT_SOURCE_DIR}/core/include"
+        )
         target_compile_features(vise_textures_standby_tests PRIVATE cxx_std_20)
         if(MSVC)
             target_compile_options(vise_textures_standby_tests PRIVATE /W4 /WX /permissive- /utf-8)

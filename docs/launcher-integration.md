@@ -137,11 +137,15 @@ VISE attaches on Windows through the runner directory's `xinput1_4.dll` proxy. A
 ├── packages/                       # User mod root: one folder per package (see Package Root)
 │   ├── <id>/
 │   │   ├── vise.mod.json           # Manifest; a folder without it is not a package
-│   │   ├── scripts/main.luau       # The one entry script
-│   │   ├── scripts/lib/*.luau      # Package-local modules
-│   │   ├── assets/*                # Package assets (@/assets/...)
-│   │   └── plugins/*.asi           # Declared native files only
-│   └── .disabled/<id>/             # Disabled package (whole-directory toggle)
+│   │   ├── scripts/main.luau       # Optional Luau entry script
+│   │   ├── scripts/lib/*.luau      # Package-local Luau modules
+│   │   ├── assets/*                # Luau/UI/audio package assets (@/assets/...)
+│   │   ├── plugins/*.asi           # Declared native files only
+│   │   ├── stream/                 # Layer 2 streaming assets (incl. stream/addon/)
+│   │   ├── textures/               # DirectStorage .dgtex textures
+│   │   ├── patches/                # Layered .vpatch.json (+ optional preset.json)
+│   │   └── overrides/              # Layer 1 loose mount overrides (common/, platform/, ...)
+│   └── .disabled/<id>/             # Disabled package (atomic whole-directory toggle)
 └── mods/
     ├── README.txt
     ├── stream/                     # Layer 2 streaming overrides & add-ons (user files preserved)
@@ -159,14 +163,17 @@ A mod is exactly one directory:
 ```text
 packages/<id>/
   vise.mod.json          # required; a folder without it is not a package
-  scripts/main.luau      # the one loaded entry (entry path from the manifest)
+  scripts/main.luau      # optional Luau entry (entry path from the manifest)
   scripts/lib/*.luau     # package-local modules, never separate scripts
-  assets/*               # package assets
+  assets/*               # Luau/UI/audio package assets (@/assets/...)
   plugins/*.asi          # declared native files only (*.so on Linux)
-  mods/*                 # optional game-asset overrides; needs VFS package roots (not loaded yet)
+  stream/*               # Layer 2 streaming assets (loaded by vise-vfs; addon/ preserved)
+  textures/*             # DirectStorage .dgtex textures (loaded by vise-textures)
+  patches/*              # layered .vpatch.json + optional preset.json (loaded by vise-vfs)
+  overrides/*            # Layer 1 loose mount overrides (loaded by vise-vfs)
 ```
 
-`packages/.disabled/<id>/` is the disabled form: disable and enable a mod by renaming one directory, not by moving individual files.
+`packages/.disabled/<id>/` is the disabled form: disable and enable a mod atomically by renaming one directory, with zero file duplication into `mods/`, `scripts/`, or `plugins/`.
 
 The manifest is JSON (`schema` always `"vise.mod.v1"`):
 
@@ -186,7 +193,7 @@ The manifest is JSON (`schema` always `"vise.mod.v1"`):
 | --- | --- | --- |
 | `schema` | yes | Must be `"vise.mod.v1"`. |
 | `id` | yes | Must equal the folder name; `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; not `lib`, `examples`, `.data`, `.disabled`, or a Windows reserved device name; must not end with `.` or contain `..` (`vise.storage` stem rules). |
-| `entry` | yes | Relative regular `.luau` file inside the package, `/` separators, no escapes or symlinks. |
+| `entry` | no | Optional relative regular `.luau` file inside the package, `/` separators, no escapes or symlinks. Omit for asset-only or plugin-only packages (explicit `""` is rejected). |
 | `name` | no | Display name; defaults to `id`. |
 | `version` | no | Free-form version string. |
 | `plugins` | no | Relative `.asi`/`.so` files inside the package. Only listed files load; bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, and their `lib`-prefixed `.so` equivalents) are rejected. Declared filenames are globally unique across packages (a later duplicate is skipped with one log line), and an absent declared file is skipped with one warning without invalidating the package. |
@@ -194,13 +201,14 @@ The manifest is JSON (`schema` always `"vise.mod.v1"`):
 
 Runtime rules a launcher can rely on:
 
-- **One entry script per package.** Every other `.luau` in the package is a module. `require("@/core")` resolves `<package>/scripts/lib/core.luau`; bare `require("name")` still resolves the shared `scripts/lib`.
+- **One optional entry script per package.** Every other `.luau` in the package is a module. `require("@/core")` resolves `<package>/scripts/lib/core.luau`; bare `require("name")` still resolves the shared `scripts/lib`. Packages that omit `entry` are skipped silently by Luau (0 script slots, 0 warnings, never shadow flat `scripts/<id>.luau`).
 - **Identity and storage.** Logs and tracebacks use `<id>/<entry>`; `vise.storage` uses `scripts/.data/<id>.json`, not the entry stem. Scripts see a read-only `vise.mod = { id, name, version, entry }`.
+- **Direct game-asset loading (zero duplication).** `vise-vfs` loads active `packages/<id>/{overrides,stream,patches}` directly (startup and live Rescan), and `vise-textures` loads active `packages/<id>/textures/**/*.dgtex`. Loose files in `mods/` (`mods/<mount>/`, `mods/stream/`, `mods/textures/`) always take precedence over packages, while packages resolve by `(load_order, id)`. Patch caches (`.vise_cache/`) and preset state (`.vise_presets.json`) are created on demand strictly under `mods/` so packages stay read-only.
 - **Load order.** Flat `plugins/*.asi` load first, exactly as today. Declared package natives then load sorted by `(load_order, id, package-relative path)`. A flat file with the same filename as a declared package native is skipped and the package wins (one log line). Luau entries load after flat scripts.
-- **Disabled and invalid packages.** `packages/.disabled/` is never loaded. If both `packages/<id>/` and `packages/.disabled/<id>/` are valid, the active copy loads and the disabled copy is logged as shadowed. A bad manifest, symlinked package directory, or over-cap package is skipped with one log line and does not affect other packages.
-- **Slots.** One package counts as one `max_scripts` slot. The Luau adapter caps a package at 256 files and 32 MiB.
-- **Hot reload.** The entry plus `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot, last-good rules as flat scripts. Discovery is a startup snapshot: adding or enabling a package folder (and discovering or unloading its native plugins) needs a restart (or a new watch session in an offline host). Removing a running package folder or moving it to `packages/.disabled/` unloads its Luau entry after two matching snapshots without a restart; already-loaded package natives stay loaded until restart.
-- **Coexistence.** Flat `scripts/` and `plugins/` behavior is unchanged. Packages are manifest-gated, so old runtimes that do not scan `packages/` simply ignore them. A package-only install may omit the flat `scripts/` folder when the sibling package root exists; an existing `scripts` path that is not a directory is still rejected.
+- **Disabled and invalid packages.** `packages/.disabled/` is never loaded by core, Luau, `vise-vfs`, or `vise-textures`. If both `packages/<id>/` and `packages/.disabled/<id>/` are valid, the active copy loads and the disabled copy is logged as shadowed. A bad manifest, symlinked package directory, or over-cap package is skipped with one log line and does not affect other packages.
+- **Slots & two-tier caps.** A package with a Luau `entry` counts as one `max_scripts` slot (asset-only/native-only packages use zero). Core payload (`scripts/`, `assets/`, `plugins/`, root) is capped at 256 files / 32 MiB; game-asset subsystem dirs (`stream/`, `textures/`, `patches/`, `overrides/`) allow up to 4,096 files / 2 GiB.
+- **Hot reload.** The entry plus `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot, last-good rules as flat scripts; edits under `stream/`, `textures/`, `patches/`, or `overrides/` are ignored by Luau hot-reload polling. Discovery is a startup snapshot for Luau/natives/textures: adding or enabling a package folder needs a restart (or a new watch session in an offline host), while `vise-vfs` refreshes package VFS/stream/patch roots on live Rescan. Removing a running package folder or moving it to `packages/.disabled/` unloads its Luau entry after two matching snapshots without a restart; already-loaded package natives stay loaded until restart.
+- **Coexistence.** Flat `scripts/`, `plugins/`, and `mods/` behavior is unchanged. Packages are manifest-gated, so old runtimes that do not scan `packages/` simply ignore them. A package-only install may omit flat `scripts/` and `mods/` when `packages/` exists; an existing `scripts` path that is not a directory is still rejected.
 
 ### Launcher Trust Note: Packages Can Contain Native Code
 

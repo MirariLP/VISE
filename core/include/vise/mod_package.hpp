@@ -19,10 +19,13 @@
 //     "load_order": 0
 //   }
 //
-// Required: schema, id, entry. Unknown fields are ignored for forward
-// compatibility. Only files listed in `plugins` load; discovery validates that
-// the entry and every listed plugin exist as regular, non-symlink files inside
-// the package directory.
+// Required: schema, id. `entry` is optional (omit for asset-only or native-only
+// packages). Unknown fields are ignored for forward compatibility. Only files
+// listed in `plugins` load; discovery validates that any declared entry and
+// every listed plugin exist as regular, non-symlink files inside the package
+// directory. Game-asset subsystem directories (`stream/`, `textures/`,
+// `patches/`, `overrides/`) are discovered by vise-vfs and vise-textures under
+// a separate asset-tier cap.
 
 #include <algorithm>
 #include <cctype>
@@ -61,9 +64,16 @@ inline constexpr std::size_t max_relative_path_bytes = 512u;
 // Per-package caps shared by core and the Luau adapter. A package over either
 // limit is invalid as a whole: core must not load natives from a package that
 // Luau refuses (or the reverse), and an over-cap package never half-loads.
+// Core payload (`scripts/`, `assets/`, `plugins/`, root, other dirs) uses the
+// strict tier below; game-asset subsystem dirs (`stream/`, `textures/`,
+// `patches/`, `overrides/`) use the asset tier so 3D models, textures and patch
+// suites fit cleanly in a single package folder.
 inline constexpr std::size_t max_package_files = 256u;
 inline constexpr std::uintmax_t max_package_bytes = 32ull * 1024ull * 1024ull;
 inline constexpr std::size_t max_package_scan_entries = 1024u;
+inline constexpr std::size_t max_package_asset_files = 4096u;
+inline constexpr std::uintmax_t max_package_asset_bytes = 2ull * 1024ull * 1024ull * 1024ull;
+inline constexpr std::size_t max_package_asset_scan_entries = 16384u;
 
 struct PackageManifest {
     std::string schema;
@@ -812,14 +822,26 @@ inline bool contained_declared_file(const std::filesystem::path& path,
     return true;
 }
 
-// Enforces max_package_files/max_package_bytes for one package. Symlinks and
-// reparse points are never followed or counted. `directories`, when set, receives
-// the package root and every real directory the walk visited, with the mtime
-// already known from that walk.
+inline bool is_asset_subsystem_dir(std::string_view name) noexcept
+{
+    return detail::equals_ignore_ascii_case(name, "stream") ||
+           detail::equals_ignore_ascii_case(name, "textures") ||
+           detail::equals_ignore_ascii_case(name, "patches") ||
+           detail::equals_ignore_ascii_case(name, "overrides");
+}
+
+// Enforces two-tier caps for one package: strict caps on core payload
+// (`scripts/`, `assets/`, `plugins/`, root, other dirs) and higher caps on
+// top-level game-asset subsystem directories (`stream/`, `textures/`,
+// `patches/`, `overrides/`). Symlinks and reparse points are never followed or
+// counted. `directories`, when set, receives the package root and every real
+// directory the walk visited (omitting asset subsystem directories when
+// `include_asset_dirs` is false), with the mtime already known from that walk.
 inline bool package_within_caps(
     const std::filesystem::path& package_root, std::string& reason,
     std::vector<std::pair<std::filesystem::path, std::filesystem::file_time_type>>* directories =
-        nullptr)
+        nullptr,
+    bool include_asset_dirs = true)
 {
     if (directories)
         directories->clear();
@@ -836,19 +858,20 @@ inline bool package_within_caps(
         reason = "the package directory cannot be read: " + ec.message();
         return false;
     }
-    std::size_t files = 0u;
-    std::uintmax_t bytes = 0u;
-    std::size_t scanned = 0u;
+    std::size_t core_files = 0u;
+    std::uintmax_t core_bytes = 0u;
+    std::size_t core_scanned = 0u;
+    std::size_t asset_files = 0u;
+    std::uintmax_t asset_bytes = 0u;
+    std::size_t asset_scanned = 0u;
+    bool in_asset_dir = false;
     for (; it != end; it.increment(ec)) {
         if (ec) {
             reason = "the package directory cannot be read: " + ec.message();
             return false;
         }
-        if (++scanned > max_package_scan_entries) {
-            reason = "the package has more than " + std::to_string(max_package_scan_entries) +
-                     " entries";
-            return false;
-        }
+        if (it.depth() == 0)
+            in_asset_dir = false;
         std::error_code status_ec;
         const auto status = it->symlink_status(status_ec);
         if (status_ec) {
@@ -869,13 +892,31 @@ inline bool package_within_caps(
                       (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         }
 #endif
+        if (it.depth() == 0 && !reparse && std::filesystem::is_directory(status) &&
+            is_asset_subsystem_dir(detail::path_to_utf8(it->path().filename()))) {
+            in_asset_dir = true;
+        }
+        if (in_asset_dir) {
+            if (++asset_scanned > max_package_asset_scan_entries) {
+                reason = "the package asset directories have more than " +
+                         std::to_string(max_package_asset_scan_entries) + " entries";
+                return false;
+            }
+        } else {
+            if (++core_scanned > max_package_scan_entries) {
+                reason = "the package has more than " + std::to_string(max_package_scan_entries) +
+                         " entries";
+                return false;
+            }
+        }
         if (reparse) {
             std::error_code follow_ec;
             if (std::filesystem::is_directory(it->status(follow_ec)) && !follow_ec)
                 it.disable_recursion_pending();
             continue;
         }
-        if (directories && std::filesystem::is_directory(status)) {
+        if (directories && std::filesystem::is_directory(status) &&
+            (include_asset_dirs || !in_asset_dir)) {
             std::error_code time_ec;
             const auto mtime = it->last_write_time(time_ec);
             if (!time_ec)
@@ -883,19 +924,33 @@ inline bool package_within_caps(
         }
         if (!std::filesystem::is_regular_file(status))
             continue;
-        if (++files > max_package_files) {
-            reason = "the package has more than " + std::to_string(max_package_files) + " files";
-            return false;
-        }
         const std::uintmax_t size = it->file_size(status_ec);
         if (status_ec) {
             reason = "a package file's size cannot be read: " + status_ec.message();
             return false;
         }
-        bytes += size;
-        if (bytes > max_package_bytes) {
-            reason = "the package is over " + std::to_string(max_package_bytes) + " bytes";
-            return false;
+        if (in_asset_dir) {
+            if (++asset_files > max_package_asset_files) {
+                reason = "the package asset directories have more than " +
+                         std::to_string(max_package_asset_files) + " files";
+                return false;
+            }
+            if (size > max_package_asset_bytes - asset_bytes) {
+                reason = "the package asset directories are over " +
+                         std::to_string(max_package_asset_bytes) + " bytes";
+                return false;
+            }
+            asset_bytes += size;
+        } else {
+            if (++core_files > max_package_files) {
+                reason = "the package has more than " + std::to_string(max_package_files) + " files";
+                return false;
+            }
+            if (size > max_package_bytes - core_bytes) {
+                reason = "the package is over " + std::to_string(max_package_bytes) + " bytes";
+                return false;
+            }
+            core_bytes += size;
         }
     }
     // A failed increment can still land on `end`, so the loop condition alone
@@ -980,15 +1035,12 @@ inline ManifestResult parse_manifest(std::string_view json)
             return make_issue(ManifestIssue::invalid_field_type, "entry must be a string",
                               manifest);
         manifest.entry = entry->text;
-    } else {
-        return make_issue(ManifestIssue::missing_entry, "manifest is missing 'entry'",
-                          manifest);
-    }
-    std::string entry_reason;
-    if (!valid_entry_path(manifest.entry, &entry_reason)) {
-        return make_issue(ManifestIssue::invalid_entry,
-                          "entry '" + manifest.entry + "' is invalid: " + entry_reason,
-                          manifest);
+        std::string entry_reason;
+        if (!valid_entry_path(manifest.entry, &entry_reason)) {
+            return make_issue(ManifestIssue::invalid_entry,
+                              "entry '" + manifest.entry + "' is invalid: " + entry_reason,
+                              manifest);
+        }
     }
 
     if (const auto* plugins = detail::member(root, "plugins"); plugins != nullptr) {
@@ -1149,12 +1201,14 @@ inline ManifestResult load_package_manifest(const std::filesystem::path& package
     }
 
     std::string file_reason;
-    const auto entry_path = root / detail::path_from_utf8(result.manifest.entry);
-    if (!contained_regular_file(entry_path, root, file_reason)) {
-        return make_issue(ManifestIssue::invalid_entry,
-                          "package '" + folder_name + "': entry '" +
-                              result.manifest.entry + "' is invalid: " + file_reason,
-                          std::move(result.manifest));
+    if (!result.manifest.entry.empty()) {
+        const auto entry_path = root / detail::path_from_utf8(result.manifest.entry);
+        if (!contained_regular_file(entry_path, root, file_reason)) {
+            return make_issue(ManifestIssue::invalid_entry,
+                              "package '" + folder_name + "': entry '" +
+                                  result.manifest.entry + "' is invalid: " + file_reason,
+                              std::move(result.manifest));
+        }
     }
     for (const auto& plugin : result.manifest.plugins) {
         const auto plugin_path = root / detail::path_from_utf8(plugin);
@@ -1183,6 +1237,39 @@ struct PackageEntry {
     PackageManifest manifest;
     std::string error;
 };
+
+// Returns `<entry.root>/<subdir>` when `entry` is a valid active package and
+// `subdir` is a real, non-symlink/reparse-point directory contained within
+// `entry.root`; otherwise returns an empty path.
+inline std::filesystem::path package_subdir_if_valid(const PackageEntry& entry,
+                                                     std::string_view subdir)
+{
+    if (!entry.valid || entry.disabled || entry.root.empty() || subdir.empty())
+        return {};
+    if (!detail::valid_utf8(subdir) || subdir.front() == '.' ||
+        subdir.find('/') != std::string_view::npos ||
+        subdir.find('\\') != std::string_view::npos ||
+        subdir.find(':') != std::string_view::npos ||
+        subdir.find('\0') != std::string_view::npos) {
+        return {};
+    }
+    if (is_link_or_reparse_point(entry.root))
+        return {};
+    const auto candidate = entry.root / detail::path_from_utf8(subdir);
+    if (is_link_or_reparse_point(candidate))
+        return {};
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(candidate, ec);
+    if (ec || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status))
+        return {};
+    const auto canonical_root = std::filesystem::weakly_canonical(entry.root, ec);
+    if (ec || canonical_root.empty())
+        return {};
+    const auto canonical_candidate = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec || canonical_candidate.empty() || !path_is_within(canonical_candidate, canonical_root))
+        return {};
+    return candidate;
+}
 
 struct PackageScan {
     // Valid active packages, sorted by (load_order, id, path).

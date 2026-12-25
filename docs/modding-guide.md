@@ -212,15 +212,19 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 
 ### One-Folder Packages (`packages/<id>/`)
 
-A mod can also be one self-contained directory under `packages/`, beside the flat `scripts/` tree (a package-only install may omit `scripts/` when the package root exists). The package root is the sibling of the configured scripts directory, so the default is `<runner>/packages/` and `scripts_dir=custom/scripts` uses `<runner>/custom/packages/`. The runtime discovers a folder only when it contains `vise.mod.json`; without the manifest the folder is ignored.
+A mod can live in one self-contained directory under `packages/` with zero duplication into `scripts/`, `plugins/`, or `mods/` (a package-only install may omit flat `scripts/` and `mods/`). The package root is the sibling of the configured scripts directory (`<runner>/packages/` by default; `scripts_dir=custom/scripts` uses `<runner>/custom/packages/`). A folder is discovered only when it contains `vise.mod.json`; without the manifest it is ignored.
 
 ```text
 packages/vise_trailer/
   vise.mod.json
-  scripts/main.luau          # the one entry script that runs
-  scripts/lib/core.luau      # package-local modules
-  assets/icon.png            # package assets
+  scripts/main.luau               # optional Luau entry script (one per package)
+  scripts/lib/core.luau           # package-local Luau modules
+  assets/icon.png                 # Luau/UI/audio package assets (@/assets/...)
   plugins/vise-trailer-cash.asi   # declared native files only
+  stream/                         # Layer 2 streaming assets (incl. stream/addon/)
+  textures/                       # DirectStorage .dgtex texture overrides/add-ons
+  patches/                        # layered .vpatch.json (+ optional preset.json)
+  overrides/                      # Layer 1 loose mount overrides (common/, platform/, ...)
 ```
 
 ```json
@@ -235,9 +239,10 @@ packages/vise_trailer/
 }
 ```
 
-- `schema`, `id`, and `entry` are required. `id` must equal the folder name and match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; it may not be `lib`, `examples`, `.data`, `.disabled`, or a Windows reserved device name, and it may not end with `.` or contain `..` (the same rules `vise.storage` applies). `name` defaults to `id`; `version` is free-form.
-- `entry` is a relative `.luau` file inside the package. It is the only script that loads; every other `.luau` in the package is a module.
+- `schema` and `id` are required. `id` must equal the folder name and match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; it may not be `lib`, `examples`, `.data`, `.disabled`, or a Windows reserved device name, and it may not end with `.` or contain `..` (the same rules `vise.storage` applies). `name` defaults to `id`; `version` is free-form.
+- `entry` is optional. Omit it for asset-only (`stream/`, `textures/`, `patches/`, `overrides/`) or native-plugin-only packages; such packages consume zero Luau `max_scripts` slots, log no warnings, and never shadow flat `scripts/<id>.luau`. When present, `entry` must be a non-empty relative `.luau` path inside the package and is the only Luau script that runs (all other `.luau` files are modules).
 - `plugins` lists relative `.asi`/`.so` files inside the package. Only listed files load, and bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, and their `lib`-prefixed `.so` equivalents) are rejected. A package may not replace a bridge or `xinput1_4.dll`. Declared filenames are globally unique across packages: a later duplicate is skipped and logged. An absent declared file is likewise skipped with one warning; the package entry still loads.
+- Game-asset directories (`stream/`, `textures/`, `patches/`, `overrides/`) are discovered directly by `vise-vfs` and `vise-textures` with no copying into `mods/`: loose files under `mods/` always win over packages, and packages resolve in `(load_order, id)` order. Patch cache (`.vise_cache/`) and preset toggles (`.vise_presets.json`) remain under `mods/` so package directories stay read-only.
 - `load_order` (integer, default `0`) orders packages among themselves only. Flat `plugins/*.asi` still load first; package natives then load by `(load_order, id, path)`, and package Luau entries load after flat scripts.
 
 Inside a package entry:
@@ -247,9 +252,9 @@ Inside a package entry:
 - `vise.storage` writes `<scripts_dir>/.data/<id>.json`, never the entry stem. Keep old data by naming the folder after the old script stem.
 - `"@/assets/icon.png"` resolves inside the package (`assets/` is required) for `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font`, and `vise.audio.play*`. For a `@/assets/...` path, a `picture_load` default name is the package id plus the path below `assets/` (`@/assets/icon.png` -> `<id>/icon`, `@/assets/ui/icon.png` -> `<id>/ui/icon`). A PNG drops its extension; another supported format keeps its lower-case extension (`@/assets/icon.jpg` -> `<id>/icon.jpg`), so `icon.png` and `icon.jpg` can coexist. Any other path inside a package uses `<id>/<file stem>` (package `demo` loading its own `icon.png` gets `demo/icon`) or `<id>/<stem>.<ext>` for non-PNG formats. A generated name over the bridge's 255-byte limit becomes `<id>/<16-hex FNV-1a hash of the name>`. An explicit name is used unchanged as the dictionary key (an empty string counts as no name and falls back to the stem without the package prefix).
 
-Reload and lifecycle: the entry plus all `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot and last-good rules as flat scripts; assets are never re-read by the poll. Discovery runs once per watch session, so adding or enabling a package folder - and discovering or unloading its native plugins - takes a restart. Removing a running package folder or moving it to `packages/.disabled/<id>/` unloads its Luau entry after two matching snapshots without a restart; its already-loaded natives stay loaded until restart. One package consumes one `max_scripts` slot and is capped at 256 files / 32 MiB; a bad or over-cap package is skipped with one log line.
+Reload, caps, and lifecycle: the Luau entry plus all `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot and last-good rules as flat scripts; edits under `stream/`, `textures/`, `patches/`, or `overrides/` are ignored by Luau hot-reload polling and never trigger spurious script reloads. Package caps are two-tier: core payload (`scripts/`, `assets/`, `plugins/`, root) is capped at 256 files / 32 MiB, while game-asset directories (`stream/`, `textures/`, `patches/`, `overrides/`) allow up to 4,096 files / 2 GiB. A bad or over-cap package is skipped with one log line. Adding or enabling a package folder (or changing its native plugins/textures) takes a restart; `vise-vfs` picks up `overrides/`, `stream/`, and `patches/` on live Rescan as well as startup, and moving a running package folder to `packages/.disabled/<id>/` unloads its Luau entry after two matching snapshots.
 
-Disable a package by renaming the folder to `packages/.disabled/<id>/`; do not move its files individually. The runtime loads the active copy and logs the disabled copy as shadowed if both exist.
+Disable or enable a package atomically by renaming the single folder between `packages/<id>/` and `packages/.disabled/<id>/`; do not split or copy its files individually. The runtime loads the active copy and logs the disabled copy as shadowed if both exist.
 
 **Trust:** a package is executable content. Its declared `plugins` load as native code through the same boundary as any `plugins/*.asi`, and VISE has no signature or per-plugin prompt today. The manifest controls direct loading only: on Linux, a declared plugin's missing dependencies are preloaded from the package `plugins/` folder, so treat every native file in the package as potentially loaded (an ELF dependency without a `DT_SONAME` or `$ORIGIN` search path may still fail to resolve). Install packages only from sources you trust, read `vise.mod.json -> plugins` first, and treat a non-empty list as a native install. See [`launcher-integration.md`](launcher-integration.md) for the launcher-side contract.
 

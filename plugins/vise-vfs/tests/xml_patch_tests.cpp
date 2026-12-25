@@ -385,6 +385,53 @@ void test_index_and_second_remove_conflict() {
     check(!removed.report.conflicts.empty(), "second remove of the same node conflicts");
 }
 
+void test_package_prefixed_patch_sort_and_merge() {
+    const char* xml = "<Root><A value=\"10\" /><B>stock</B></Root>";
+    const char* pkg_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"pkg_tune","priority":5,
+        "target":"common:/data/handling.meta",
+        "ops":[
+            {"op":"scale_attr","path":"Root/A","attr":"value","factor":2.0},
+            {"op":"set_text","path":"Root/B","value":"pkg"}
+        ]
+    })";
+    const char* same_mod_loose = R"({
+        "schema":"vise.xml_patch.v1","mod":"pkg_tune","priority":5,
+        "target":"common:/data/handling.meta",
+        "ops":[]
+    })";
+    const char* loose_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"loose_tune","priority":6,
+        "target":"common:/data/handling.meta",
+        "ops":[
+            {"op":"set_text","path":"Root/B","value":"loose"}
+        ]
+    })";
+    std::string error;
+    vise_vfs::xml_patch::PatchDocument pkg_doc;
+    vise_vfs::xml_patch::PatchDocument tie_doc;
+    vise_vfs::xml_patch::PatchDocument loose_doc;
+    check(parse_doc(pkg_patch, "@pkg/my_pack/patches/tune.vpatch.json", pkg_doc, error),
+          "parse @pkg-prefixed patch");
+    check(parse_doc(same_mod_loose, "patches/local/tie.vpatch.json", tie_doc, error),
+          "parse same-mod tie patch");
+    check(parse_doc(loose_patch, "patches/local/tune.vpatch.json", loose_doc, error),
+          "parse loose patch");
+    std::vector<vise_vfs::xml_patch::PatchDocument> docs{loose_doc, tie_doc, pkg_doc};
+    vise_vfs::xml_patch::sort_patches(docs);
+    check(docs.size() == 3u && docs[0].source_path == "@pkg/my_pack/patches/tune.vpatch.json" &&
+              docs[1].source_path == "patches/local/tie.vpatch.json",
+          "@pkg source_path sorts deterministically before loose patches on tie");
+    const auto applied = vise_vfs::xml_patch::apply_patches(xml, docs);
+    check(applied.ok, "package + loose patch stack ok");
+    check(applied.xml.find("value=\"20\"") != std::string::npos, "package scale_attr applied");
+    check(applied.xml.find("<B>loose</B>") != std::string::npos, "later loose patch won text overwrite");
+    check(applied.report.conflicts.size() == 1u &&
+              applied.report.conflicts[0].mod_a == "pkg_tune" &&
+              applied.report.conflicts[0].mod_b == "loose_tune",
+          "cross-mod text overwrite recorded as conflict");
+}
+
 }  // namespace
 
 int main() {
@@ -395,6 +442,7 @@ int main() {
     test_append_remove_upsert();
     test_rejections();
     test_index_and_second_remove_conflict();
+    test_package_prefixed_patch_sort_and_merge();
     std::printf("xml_patch_tests: %d passed, %d failed\n", g_passes, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

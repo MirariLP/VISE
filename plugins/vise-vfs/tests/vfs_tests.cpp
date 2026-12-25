@@ -10,6 +10,8 @@
 #include "vfs_index.hpp"
 #include "xml_patch_store.hpp"
 
+#include <vise/mod_package.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -149,6 +151,8 @@ void test_config_parser() {
     check(defaults.enable_stream_overrides, "default cfg.enable_stream_overrides == true");
     check(defaults.mods_dir == "mods", "default cfg.mods_dir == mods");
     check(defaults.stream_dir == "mods/stream", "default cfg.stream_dir == mods/stream");
+    check(defaults.enable_package_assets, "default cfg.enable_package_assets == true");
+    check(defaults.packages_dir == "packages", "default cfg.packages_dir == packages");
 
     const char* sample = R"(
 # VISE VFS config
@@ -177,10 +181,13 @@ max_files = 1024
     check(!cfg.log_meta_paths, "log_meta_paths stays off when omitted");
 
     const auto toggled = vise_vfs::parse_config_text(
-        "[vfs]\nenable_xml_patches = off\nlog_patch_conflicts = 0\nlog_meta_paths = true\n");
+        "[vfs]\nenable_xml_patches = off\nlog_patch_conflicts = 0\nlog_meta_paths = true\n"
+        "enable_package_assets = false\npackages_dir = \"custom/packages\"\n");
     check(!toggled.enable_xml_patches, "enable_xml_patches parses off");
     check(!toggled.log_patch_conflicts, "log_patch_conflicts parses 0");
     check(toggled.log_meta_paths, "log_meta_paths parses true");
+    check(!toggled.enable_package_assets, "enable_package_assets parses false");
+    check(toggled.packages_dir == "custom/packages", "packages_dir parses with quotes stripped");
 
     const auto meta_off = vise_vfs::parse_config_text("[other]\nlog_meta_paths = true\n[vfs]\nlog_meta_paths = false\n");
     check(!meta_off.log_meta_paths, "log_meta_paths parses false and ignores other sections");
@@ -4197,6 +4204,170 @@ void test_xml_patch_store_skips_disabled_presets() {
     std::filesystem::remove_all(tmp, ec);
 }
 
+void test_package_assets_overrides_stream_and_patches() {
+    namespace fs = std::filesystem;
+    namespace mp = vise::mod_package;
+    const auto tmp = fs::temp_directory_path() / "vise_vfs_package_assets_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    const auto mods_dir = tmp / "mods";       // intentionally absent for first pass
+    const auto stream_dir = mods_dir / "stream";
+    const auto packages_dir = tmp / "packages";
+
+    auto write_text = [](const fs::path& p, std::string_view text) {
+        std::error_code mk_ec;
+        fs::create_directories(p.parent_path(), mk_ec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    // Package A (load_order = -1): overrides, stream (+ addon + nested .disabled), patches (+ preset + .disabled)
+    const auto pkg_a = packages_dir / "pkg_a";
+    write_text(pkg_a / "vise.mod.json",
+               R"({"schema":"vise.mod.v1","id":"pkg_a","name":"Pkg A","load_order":-1})");
+    write_text(pkg_a / "overrides" / "common" / "data" / "shared.meta", "<PkgA/>");
+    write_text(pkg_a / "overrides" / "common" / "data" / "only_a.meta", "<OnlyA/>");
+    write_text(pkg_a / "overrides" / "common" / "data" / ".disabled" / "skip_deep.meta", "<Skip/>");
+    write_text(pkg_a / "stream" / "addon" / "prop_a.zdr", "RSC8_A");
+    write_text(pkg_a / "stream" / "shared_car.zft", "CAR_A");
+    write_text(pkg_a / "stream" / ".disabled" / "off_stream.zdr", "OFF");
+    write_text(pkg_a / "patches" / "preset.json", R"({
+        "schema":"vise.xml_preset.v1",
+        "id":"pkg-a-preset",
+        "title":"Pkg A Preset",
+        "patches":["tuned.vpatch.json"]
+    })");
+    write_text(pkg_a / "patches" / "tuned.vpatch.json", R"({
+        "schema":"vise.xml_patch.v1","mod":"pkg_a","priority":1,
+        "target":"common:/data/pkg_target.meta",
+        "ops":[{"op":"set_text","path":"Root/Val","value":"from_pkg_a"}]
+    })");
+    write_text(pkg_a / "patches" / ".disabled" / "ignored.vpatch.json", R"({
+        "schema":"vise.xml_patch.v1","mod":"pkg_a_off","priority":99,
+        "target":"common:/data/pkg_target.meta",
+        "ops":[{"op":"set_text","path":"Root/Val","value":"should_not_apply"}]
+    })");
+
+    // Package B (load_order = 5): collides with Package A on shared.meta and shared_car.zft
+    const auto pkg_b = packages_dir / "pkg_b";
+    write_text(pkg_b / "vise.mod.json",
+               R"({"schema":"vise.mod.v1","id":"pkg_b","name":"Pkg B","load_order":5})");
+    write_text(pkg_b / "overrides" / "common" / "data" / "shared.meta", "<PkgB/>");
+    write_text(pkg_b / "overrides" / "platform" / "data" / "only_b.meta", "<OnlyB/>");
+    write_text(pkg_b / "stream" / "shared_car.zft", "CAR_B");
+    write_text(pkg_b / "stream" / "only_b.zdr", "ZDR_B");
+    write_text(pkg_b / "patches" / "sub" / "preset.json", R"({
+        "schema":"vise.xml_preset.v1",
+        "id":"pkg-b-off",
+        "title":"Pkg B Off",
+        "default_enabled":false,
+        "patches":["off.vpatch.json"]
+    })");
+    write_text(pkg_b / "patches" / "sub" / "off.vpatch.json", R"({
+        "schema":"vise.xml_patch.v1","mod":"pkg_b_off","priority":10,
+        "target":"common:/data/off_target.meta",
+        "ops":[{"op":"set_text","path":"Root/Val","value":"off"}]
+    })");
+
+    // Disabled package in packages/.disabled/ must never contribute roots.
+    const auto pkg_dis = packages_dir / ".disabled" / "pkg_disabled";
+    write_text(pkg_dis / "vise.mod.json",
+               R"({"schema":"vise.mod.v1","id":"pkg_disabled"})");
+    write_text(pkg_dis / "overrides" / "common" / "data" / "disabled.meta", "<Dis/>");
+    write_text(pkg_dis / "stream" / "disabled.zdr", "DIS");
+
+    const auto scan = mp::scan_packages(packages_dir);
+    check(scan.active.size() == 2u && scan.active[0].id == "pkg_a" && scan.active[1].id == "pkg_b",
+          "package scan ordered pkg_a before pkg_b");
+
+    std::vector<fs::path> override_roots;
+    std::vector<fs::path> stream_roots;
+    std::vector<vise_vfs::PresetRoot> patch_roots;
+    for (const auto& entry : scan.active) {
+        if (auto d = mp::package_subdir_if_valid(entry, "overrides"); !d.empty())
+            override_roots.push_back(std::move(d));
+        if (auto d = mp::package_subdir_if_valid(entry, "stream"); !d.empty())
+            stream_roots.push_back(std::move(d));
+        if (auto d = mp::package_subdir_if_valid(entry, "patches"); !d.empty())
+            patch_roots.push_back({"@pkg/" + entry.id + "/patches", std::move(d)});
+    }
+
+    // 1. Package-only install (mods/ does not exist yet!)
+    vise_vfs::VfsIndex vfs;
+    const auto vfs_stats = vfs.scan(mods_dir, 1024u, true, override_roots);
+    check(vfs_stats.root_exists, "VfsIndex reports root_exists when only package overrides exist");
+    check(vfs_stats.file_count == 3u, "VfsIndex found 3 unique package overrides (skipping deep .disabled)");
+    check(vfs_stats.skipped_case_collisions == 1u, "package override collision counted");
+    check(!vfs.has_override("common:/data/.disabled/skip_deep.meta"), "deep .disabled skipped in package overrides");
+    check(!vfs.has_override("common:/data/disabled.meta"), "disabled package overrides excluded");
+    std::string resolved;
+    check(vfs.resolve("common:/data/shared.meta", resolved) && resolved.find("pkg_a") != std::string::npos,
+          "lower load_order package (pkg_a) wins override tie over pkg_b");
+    check(vfs.has_override("platform:/data/only_b.meta"), "pkg_b unique override loaded");
+
+    vise_vfs::StreamIndex stream;
+    const auto stream_stats = stream.scan(stream_dir, 1024u, stream_roots);
+    check(stream_stats.root_exists, "StreamIndex reports root_exists when only package stream exists");
+    check(stream_stats.file_count == 3u, "StreamIndex found 3 unique stream assets");
+    check(stream_stats.skipped_stem_collisions == 1u, "package stream collision counted");
+    const auto entries = stream.snapshot_entries();
+    bool saw_addon = false;
+    bool saw_shared_a = false;
+    for (const auto& e : entries) {
+        if (e.stem == "prop_a" && e.ext == "zdr") {
+            saw_addon = vise_vfs::is_early_addon_path(e.local_utf8_path);
+        }
+        if (e.stem == "shared_car" && e.ext == "zft") {
+            saw_shared_a = e.local_utf8_path.find("pkg_a") != std::string::npos;
+        }
+    }
+    check(saw_addon, "packages/<id>/stream/addon/ preserves early addon detection");
+    check(saw_shared_a, "lower load_order package (pkg_a) wins stream tie over pkg_b");
+
+    // XmlPatchStore scans package patches even before mods/ exists, and writes cache under mods/.vise_cache/
+    vise_vfs::XmlPatchStore patch_store;
+    const auto patch_stats = patch_store.scan(mods_dir, patch_roots);
+    check(patch_stats.files_ok == 1u, "enabled package patch loaded; disabled preset & .disabled skipped");
+    check(patch_store.has_pending_target("common:/data/pkg_target.meta"), "pkg_a patch target pending");
+    check(!patch_store.has_pending_target("common:/data/off_target.meta"), "pkg_b disabled preset skipped");
+    std::vector<vise_vfs::xml_patch::PatchDocument> docs;
+    std::vector<std::string> raws;
+    std::uint64_t gen = 0u;
+    check(patch_store.copy_patches("common:/data/pkg_target.meta", docs, raws, gen) && docs.size() == 1u &&
+              docs[0].source_path == "@pkg/pkg_a/patches/tuned.vpatch.json",
+          "package patch source_path uses @pkg/<id>/patches/... prefix");
+    const auto pub = patch_store.publish_merged(
+        mods_dir, vfs, "common:/data/pkg_target.meta", "<Root><Val>stock</Val></Root>", "stock");
+    check(pub.status == vise_vfs::PatchPublishStatus::Published, "package patch published creating mods/.vise_cache");
+    check(fs::is_directory(mods_dir / ".vise_cache"), "mods/.vise_cache created on demand");
+    check(!fs::exists(pkg_a / ".vise_cache"), "no cache written inside package folder");
+
+    // 2. Loose mods/ overrides & mods/stream/ win over packages!
+    write_text(mods_dir / "common" / "data" / "shared.meta", "<LooseWin/>");
+    write_text(stream_dir / "shared_car.zft", "CAR_LOOSE");
+
+    const auto vfs_loose = vfs.scan(mods_dir, 1024u, true, override_roots);
+    check(vfs_loose.skipped_case_collisions == 2u, "loose override shadowed both packages");
+    check(vfs.resolve("common:/data/shared.meta", resolved) &&
+              resolved.find("pkg_a") == std::string::npos &&
+              resolved.find("pkg_b") == std::string::npos,
+          "loose mods/ override wins over all packages");
+
+    const auto stream_loose = stream.scan(stream_dir, 1024u, stream_roots);
+    check(stream_loose.skipped_stem_collisions == 2u, "loose stream shadowed both packages");
+    bool loose_won_stream = false;
+    for (const auto& e : stream.snapshot_entries()) {
+        if (e.stem == "shared_car" && e.ext == "zft") {
+            loose_won_stream = e.local_utf8_path.find("pkg_a") == std::string::npos &&
+                               e.local_utf8_path.find("pkg_b") == std::string::npos;
+        }
+    }
+    check(loose_won_stream, "loose mods/stream/ wins over all packages");
+
+    fs::remove_all(tmp, ec);
+}
+
 #if defined(_WIN32)
 void test_current_process_module_enum() {
     constexpr std::size_t kStackModules = 1024u;
@@ -4232,6 +4403,7 @@ int main() {
     test_meta_trace_path_filter();
     test_xml_patch_store_and_layer1_skips();
     test_xml_patch_store_skips_disabled_presets();
+    test_package_assets_overrides_stream_and_patches();
     test_psin_publish_merged();
     test_directory_scan_and_hot_rescan();
     test_loose_device_vtable_routing();

@@ -175,6 +175,87 @@ int main(int argc, char** argv)
         }
     }
 
+    // One-folder package texture discovery: active packages/<id>/textures/**/*.dgtex
+    // works even with no mods/textures/ folder, while packages/.disabled/, dot dirs,
+    // and symlinked files/dirs stay in standby.
+    {
+        const fs::path pkg_runner = root / "PkgRunner" / "bin";
+        fs::create_directories(pkg_runner / "packages" / ".disabled" / "off_pkg" / "textures");
+        std::ofstream(pkg_runner.parent_path() / "game-dir.txt") << (root / "game").generic_string();
+        std::ofstream(pkg_runner / "packages" / ".disabled" / "off_pkg" / "vise.mod.json")
+            << R"({"schema":"vise.mod.v1","id":"off_pkg"})";
+        std::ofstream(pkg_runner / "packages" / ".disabled" / "off_pkg" / "textures" / "off.dgtex")
+            << "invalid";
+
+        // Disabled package only -> standby without touching game folder.
+        vise_textures::start(pkg_runner, target);
+        vise_textures::stop();
+        std::vector<std::string> logs;
+        vise_textures::drain_logs(logs);
+        bool saw_standby = false;
+        bool saw_game = false;
+        for (const auto& l : logs) {
+            if (l.find("standby: no .dgtex") != std::string::npos) saw_standby = true;
+            if (l.find("game folder:") != std::string::npos) saw_game = true;
+        }
+        if (!saw_standby || saw_game || factory_calls != 0) {
+            std::fprintf(stderr, "disabled package texture standby check failed\n");
+            ++failures;
+        }
+
+        // Active package with only .disabled/ and .hidden/ subfolders under textures/ -> still standby.
+        const fs::path pkg_active = pkg_runner / "packages" / "skin_pack";
+        fs::create_directories(pkg_active / "textures" / ".disabled");
+        fs::create_directories(pkg_active / "textures" / ".hidden");
+        std::ofstream(pkg_active / "vise.mod.json") << R"({"schema":"vise.mod.v1","id":"skin_pack"})";
+        std::ofstream(pkg_active / "textures" / ".disabled" / "off.dgtex") << "invalid";
+        std::ofstream(pkg_active / "textures" / ".hidden" / "dot.dgtex") << "invalid";
+
+        // Attempt symlinked .dgtex escaping outside the package (if host permits symlinks).
+        const fs::path outside_tex = root / "outside_escape.dgtex";
+        std::ofstream(outside_tex) << "invalid";
+        std::error_code sym_ec;
+        fs::create_symlink(outside_tex, pkg_active / "textures" / "linked.dgtex", sym_ec);
+
+        logs.clear();
+        vise_textures::start(pkg_runner, target);
+        vise_textures::stop();
+        vise_textures::drain_logs(logs);
+        saw_standby = false;
+        saw_game = false;
+        for (const auto& l : logs) {
+            if (l.find("standby: no .dgtex") != std::string::npos) saw_standby = true;
+            if (l.find("game folder:") != std::string::npos) saw_game = true;
+        }
+        if (!saw_standby || saw_game || factory_calls != 0) {
+            std::fprintf(stderr, "dot-dir/symlink package texture standby check failed\n");
+            ++failures;
+        }
+
+        // Real regular .dgtex inside active package (still no mods/textures/ dir) -> leaves standby
+        // and tags display_name as "skin_pack/jacket.dgtex".
+        fs::create_directories(pkg_active / "textures" / "nested");
+        std::ofstream(pkg_active / "textures" / "nested" / "jacket.dgtex") << "invalid";
+        logs.clear();
+        vise_textures::start(pkg_runner, target);
+        vise_textures::stop();
+        vise_textures::drain_logs(logs);
+        saw_game = false;
+        bool saw_pkg_label = false;
+        bool saw_pkg_count = false;
+        for (const auto& l : logs) {
+            if (l.find("game folder:") != std::string::npos) saw_game = true;
+            if (l.find("skin_pack/jacket.dgtex") != std::string::npos) saw_pkg_label = true;
+            if (l.find("1 package .dgtex") != std::string::npos) saw_pkg_count = true;
+        }
+        if (!saw_game || !saw_pkg_label || !saw_pkg_count || factory_calls != 0) {
+            std::fprintf(stderr, "active package texture check failed (game=%d label=%d count=%d):\n",
+                         saw_game, saw_pkg_label, saw_pkg_count);
+            for (const auto& l : logs) std::fprintf(stderr, "  %s\n", l.c_str());
+            ++failures;
+        }
+    }
+
     VirtualFree(image, 0, MEM_RELEASE);
     fs::remove_all(root);
     if (failures != 0)

@@ -18,10 +18,12 @@ struct VfsConfig {
     bool allow_rpf_overrides = true;
     bool enable_xml_patches = true;
     bool log_patch_conflicts = true;
+    bool enable_package_assets = true;
     // Opt-in. When false the fiDevice detour does a single relaxed atomic load.
     bool log_meta_paths = false;
     std::string mods_dir = "mods";
     std::string stream_dir = "mods/stream";
+    std::string packages_dir = "packages";
     std::size_t max_files = 65536u;
 };
 
@@ -256,6 +258,8 @@ inline VfsConfig parse_config_text(std::string_view text) {
             cfg.enable_xml_patches = detail::parse_bool(val, cfg.enable_xml_patches);
         } else if (key == "log_patch_conflicts") {
             cfg.log_patch_conflicts = detail::parse_bool(val, cfg.log_patch_conflicts);
+        } else if (key == "enable_package_assets") {
+            cfg.enable_package_assets = detail::parse_bool(val, cfg.enable_package_assets);
         } else if (key == "log_meta_paths") {
             cfg.log_meta_paths = detail::parse_bool(val, cfg.log_meta_paths);
         } else if (key == "mods_dir") {
@@ -267,6 +271,11 @@ inline VfsConfig parse_config_text(std::string_view text) {
             const std::string_view cleaned = detail::unquote_path(val);
             if (!cleaned.empty()) {
                 cfg.stream_dir.assign(cleaned);
+            }
+        } else if (key == "packages_dir") {
+            const std::string_view cleaned = detail::unquote_path(val);
+            if (!cleaned.empty()) {
+                cfg.packages_dir.assign(cleaned);
             }
         } else if (key == "max_files") {
             cfg.max_files = detail::parse_size(val, cfg.max_files, 16u, 524288u);
