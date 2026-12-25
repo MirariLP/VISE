@@ -31,6 +31,51 @@ export type VehicleHealth = {
     body_pct: number,
 }
 
+export type VehicleParamInfo = {
+    hash: number,
+    tag: number,
+}
+
+export type StandoutVehicleVariant = {
+    model: string,
+    display: string,
+    category: string,
+    preset_hash: number,
+    spec: string,
+}
+
+-- Parameter value tags returned by VISE::_GET_VEHICLE_PARAM_AT (#452).
+VehicleHelpers.PartParamTag = {
+    UNKNOWN = 0,
+    BOOL = 1,
+    F32 = 2,
+    U32 = 3,
+    I32 = 4,
+}
+
+-- Verified GTA VI 1.0.2.1 standout vehicle variants (model + 32-bit factory preset hash, #454).
+VehicleHelpers.STANDOUT_VARIANTS = {
+    { model = "coquette4", display = "Invetero Coquette D10 (Wrapped 1)", category = "veh_cat_sports", preset_hash = 0x5D4BA9DE, spec = "coquette4:0x5D4BA9DE" },
+    { model = "coquette4", display = "Invetero Coquette D10 (Wrapped 2)", category = "veh_cat_sports", preset_hash = 0x2ADF61F5, spec = "coquette4:0x2ADF61F5" },
+    { model = "tempesta", display = "Pegassi Tempesta (Wrapped 1)", category = "veh_cat_super", preset_hash = 0x015C91B5, spec = "tempesta:0x015C91B5" },
+    { model = "tempesta", display = "Pegassi Tempesta (Wrapped 2)", category = "veh_cat_super", preset_hash = 0x62E1CF09, spec = "tempesta:0x62E1CF09" },
+    { model = "tempesta", display = "Pegassi Tempesta (Black)", category = "veh_cat_super", preset_hash = 0x691E2C3B, spec = "tempesta:0x691E2C3B" },
+    { model = "stockade", display = "Gruppe Sechs Stockade", category = "veh_cat_commercial", preset_hash = 0x526BC3A0, spec = "stockade:0x526BC3A0" },
+    { model = "scorcher", display = "Del Perro Scorcher (Version 2)", category = "veh_cat_bicycles", preset_hash = 0x07A85E2C, spec = "scorcher:0x07A85E2C" },
+    { model = "apc", display = "Police APC", category = "veh_cat_emergency", preset_hash = 0xC1445B20, spec = "apc:0xC1445B20" },
+    { model = "buffalo6", display = "Police Buffalo 1", category = "veh_cat_emergency", preset_hash = 0x845C4327, spec = "buffalo6:0x845C4327" },
+    { model = "coquette4", display = "Police Coquette", category = "veh_cat_emergency", preset_hash = 0x5E3E0034, spec = "coquette4:0x5E3E0034" },
+    { model = "gauntlet4", display = "Police Gauntlet 1", category = "veh_cat_emergency", preset_hash = 0x087D0BC4, spec = "gauntlet4:0x087D0BC4" },
+    { model = "polmav", display = "Police Maverick 1", category = "veh_cat_emergency", preset_hash = 0xEEC56AEB, spec = "polmav:0xEEC56AEB" },
+    { model = "riot", display = "Police Riot 1", category = "veh_cat_emergency", preset_hash = 0x0948AC66, spec = "riot:0x0948AC66" },
+    { model = "stanierg2", display = "Police Stanier G2 1", category = "veh_cat_emergency", preset_hash = 0x8BDE041C, spec = "stanierg2:0x8BDE041C" },
+    { model = "tempesta", display = "Police Tempesta", category = "veh_cat_emergency", preset_hash = 0xAA5C6802, spec = "tempesta:0xAA5C6802" },
+    { model = "patriot3", display = "Military Patriot 1", category = "veh_cat_military", preset_hash = 0x17F1455E, spec = "patriot3:0x17F1455E" },
+    { model = "minivan", display = "Sojourn Taxi", category = "veh_cat_service", preset_hash = 0x1E3584FF, spec = "minivan:0x1E3584FF" },
+    { model = "stanierg2", display = "Stanier G2 Taxi 1", category = "veh_cat_service", preset_hash = 0x56C55834, spec = "stanierg2:0x56C55834" },
+    { model = "verus", display = "Lifeguard Verus", category = "veh_cat_service", preset_hash = 0xD7248959, spec = "verus:0xD7248959" },
+} :: { StandoutVehicleVariant }
+
 local CARDINALS: { string } = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
 local RAD_TO_DEG = 180.0 / math.pi
 
@@ -347,6 +392,441 @@ function VehicleHelpers.flip_upright(veh: string): boolean
         true
     )
     return ok and placed == true
+end
+
+-- ---------------------------------------------------------------------------
+-- 3. Typed Vehicle Part Parameters & Introspection (GTA VI 1.0.2.1, #452)
+-- ---------------------------------------------------------------------------
+
+local function resolve_u32_key(key: number | string): number?
+    if type(key) == "number" then
+        if key ~= key or key < 0 or key > 0xFFFFFFFF then
+            return nil
+        end
+        return math.floor(key)
+    end
+    if type(key) == "string" and #key > 0 then
+        local hex = string.match(key, "^0[xX]([0-9a-fA-F]+)$")
+        if hex and #hex <= 8 then
+            local parsed = tonumber(hex, 16)
+            if parsed and parsed > 0 then
+                return parsed
+            end
+            return nil
+        end
+        if type(vise) == "table" and type(vise.joaat) == "function" then
+            return vise.joaat(key)
+        end
+    end
+    return nil
+end
+
+-- Returns true if VISE's typed vehicle part parameter natives (#452) are available.
+function VehicleHelpers.part_params_available(): boolean
+    if not vise.native.available() then
+        return false
+    end
+    local ok, resolved = pcall(vise.native.resolve, "VISE::_GET_VEHICLE_PART_COUNT")
+    return ok and resolved ~= nil
+end
+
+-- Reads a float (f32) part parameter on `veh` -> (ok, value).
+function VehicleHelpers.get_part_param_f32(
+    veh: string,
+    part_id: number | string,
+    param: number | string
+): (boolean, number)
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false, 0.0
+    end
+    local pid = resolve_u32_key(part_id)
+    local phash = resolve_u32_key(param)
+    if not pid or not phash then
+        return false, 0.0
+    end
+    local ok, found, val = pcall(
+        vise.native.call,
+        "VISE::_GET_VEHICLE_PART_PARAM_F32",
+        "h,u32,u32->b,f32",
+        veh,
+        pid,
+        phash
+    )
+    if not ok or found ~= true or type(val) ~= "number" then
+        return false, 0.0
+    end
+    return true, val
+end
+
+-- Writes a float (f32) part parameter on `veh` -> ok.
+function VehicleHelpers.set_part_param_f32(
+    veh: string,
+    part_id: number | string,
+    param: number | string,
+    value: number
+): boolean
+    if not vise.native.available() or not vise.native.handle_valid(veh) or type(value) ~= "number" or value ~= value then
+        return false
+    end
+    local pid = resolve_u32_key(part_id)
+    local phash = resolve_u32_key(param)
+    if not pid or not phash then
+        return false
+    end
+    local ok, applied = pcall(
+        vise.native.call,
+        "VISE::_SET_VEHICLE_PART_PARAM_F32",
+        "h,u32,u32,f32->b",
+        veh,
+        pid,
+        phash,
+        value
+    )
+    return ok and applied == true
+end
+
+-- Reads an integer (i32) part parameter on `veh` -> (ok, value).
+function VehicleHelpers.get_part_param_i32(
+    veh: string,
+    part_id: number | string,
+    param: number | string
+): (boolean, number)
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false, 0
+    end
+    local pid = resolve_u32_key(part_id)
+    local phash = resolve_u32_key(param)
+    if not pid or not phash then
+        return false, 0
+    end
+    local ok, found, val = pcall(
+        vise.native.call,
+        "VISE::_GET_VEHICLE_PART_PARAM_I32",
+        "h,u32,u32->b,i32",
+        veh,
+        pid,
+        phash
+    )
+    if not ok or found ~= true or type(val) ~= "number" then
+        return false, 0
+    end
+    return true, val
+end
+
+-- Writes an integer (i32) part parameter on `veh` -> ok.
+function VehicleHelpers.set_part_param_i32(
+    veh: string,
+    part_id: number | string,
+    param: number | string,
+    value: number
+): boolean
+    if not vise.native.available() or not vise.native.handle_valid(veh) or type(value) ~= "number" or value ~= value then
+        return false
+    end
+    local pid = resolve_u32_key(part_id)
+    local phash = resolve_u32_key(param)
+    if not pid or not phash then
+        return false
+    end
+    local ok, applied = pcall(
+        vise.native.call,
+        "VISE::_SET_VEHICLE_PART_PARAM_I32",
+        "h,u32,u32,i32->b",
+        veh,
+        pid,
+        phash,
+        math.floor(value)
+    )
+    return ok and applied == true
+end
+
+-- Reads a boolean part parameter on `veh` -> (ok, value).
+function VehicleHelpers.get_part_param_bool(
+    veh: string,
+    part_id: number | string,
+    param: number | string
+): (boolean, boolean)
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false, false
+    end
+    local pid = resolve_u32_key(part_id)
+    local phash = resolve_u32_key(param)
+    if not pid or not phash then
+        return false, false
+    end
+    local ok, found, val = pcall(
+        vise.native.call,
+        "VISE::_GET_VEHICLE_PART_PARAM_BOOL",
+        "h,u32,u32->b,b",
+        veh,
+        pid,
+        phash
+    )
+    if not ok or found ~= true or type(val) ~= "boolean" then
+        return false, false
+    end
+    return true, val
+end
+
+-- Writes a boolean part parameter on `veh` -> ok.
+function VehicleHelpers.set_part_param_bool(
+    veh: string,
+    part_id: number | string,
+    param: number | string,
+    value: boolean
+): boolean
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false
+    end
+    local pid = resolve_u32_key(part_id)
+    local phash = resolve_u32_key(param)
+    if not pid or not phash then
+        return false
+    end
+    local ok, applied = pcall(
+        vise.native.call,
+        "VISE::_SET_VEHICLE_PART_PARAM_BOOL",
+        "h,u32,u32,b->b",
+        veh,
+        pid,
+        phash,
+        value == true
+    )
+    return ok and applied == true
+end
+
+-- Resets a vehicle part parameter back to its archetype default -> ok.
+function VehicleHelpers.reset_part_param(
+    veh: string,
+    part_id: number | string,
+    param: number | string
+): boolean
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false
+    end
+    local pid = resolve_u32_key(part_id)
+    local phash = resolve_u32_key(param)
+    if not pid or not phash then
+        return false
+    end
+    local ok, applied = pcall(
+        vise.native.call,
+        "VISE::_RESET_VEHICLE_PART_PARAM",
+        "h,u32,u32->b",
+        veh,
+        pid,
+        phash
+    )
+    return ok and applied == true
+end
+
+-- Returns the number of archetype parts on `veh` (0 on error/offline).
+function VehicleHelpers.get_part_count(veh: string): number
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return 0
+    end
+    local ok, count = pcall(vise.native.call, "VISE::_GET_VEHICLE_PART_COUNT", "h->i32", veh)
+    if not ok or type(count) ~= "number" or count < 0 then
+        return 0
+    end
+    return math.floor(count)
+end
+
+-- Returns the 32-bit part ID hash at 0-based `index` on `veh` (0 on error/out-of-range).
+function VehicleHelpers.get_part_id_at(veh: string, index: number): number
+    if not vise.native.available() or not vise.native.handle_valid(veh) or type(index) ~= "number" or index < 0 then
+        return 0
+    end
+    local ok, part_id = pcall(vise.native.call, "VISE::_GET_VEHICLE_PART_ID_AT", "h,i32->u32", veh, math.floor(index))
+    if not ok or type(part_id) ~= "number" then
+        return 0
+    end
+    return part_id
+end
+
+-- Enumerates all non-zero 32-bit part ID hashes on `veh`.
+function VehicleHelpers.list_part_ids(veh: string): { number }
+    local out: { number } = {}
+    local count = VehicleHelpers.get_part_count(veh)
+    for i = 0, count - 1 do
+        local pid = VehicleHelpers.get_part_id_at(veh, i)
+        if pid ~= 0 then
+            table.insert(out, pid)
+        end
+    end
+    return out
+end
+
+-- Returns the total number of registered runtime vehicle parameters in the title map.
+function VehicleHelpers.get_param_count(): number
+    if not vise.native.available() then
+        return 0
+    end
+    local ok, count = pcall(vise.native.call, "VISE::_GET_VEHICLE_PARAM_COUNT", "->i32")
+    if not ok or type(count) ~= "number" or count < 0 then
+        return 0
+    end
+    return math.floor(count)
+end
+
+-- Returns `(param_hash_u32, tag_i32)` at 0-based `index` in the runtime parameter map.
+function VehicleHelpers.get_param_at(index: number): (number, number)
+    if not vise.native.available() or type(index) ~= "number" or index < 0 then
+        return 0, VehicleHelpers.PartParamTag.UNKNOWN
+    end
+    local ok, param_hash, tag = pcall(vise.native.call, "VISE::_GET_VEHICLE_PARAM_AT", "i32->u32,i32", math.floor(index))
+    if not ok or type(param_hash) ~= "number" or type(tag) ~= "number" then
+        return 0, VehicleHelpers.PartParamTag.UNKNOWN
+    end
+    return param_hash, tag
+end
+
+-- Enumerates registered runtime vehicle parameters as `{ { hash = u32, tag = i32 }, ... }`.
+function VehicleHelpers.list_params(max_entries: number?): { VehicleParamInfo }
+    local out: { VehicleParamInfo } = {}
+    local count = VehicleHelpers.get_param_count()
+    local limit = if type(max_entries) == "number" and max_entries > 0
+        then math.min(count, math.floor(max_entries))
+        else count
+    for i = 0, limit - 1 do
+        local h, tag = VehicleHelpers.get_param_at(i)
+        if h ~= 0 then
+            table.insert(out, { hash = h, tag = tag })
+        end
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- 4. Standout Variants & `model:preset` Helpers (GTA VI 1.0.2.1, #454)
+-- ---------------------------------------------------------------------------
+
+local function trim_ascii(s: string): string
+    return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+-- Parses a `"model"`, `"model:0xPreset32"`, or `"model 0xPreset32"` spawn spec (pure Luau).
+-- Returns `(ok, model_or_hash64, preset_hash_u32_or_nil)`.
+function VehicleHelpers.parse_model_preset(spec: string): (boolean, string, number?)
+    if type(spec) ~= "string" then
+        return false, "", nil
+    end
+    local trimmed = trim_ascii(spec)
+    if #trimmed == 0 then
+        return false, "", nil
+    end
+    local model_part, preset_part = string.match(trimmed, "^([^:%s]+)%s*:%s*(.+)$")
+    if not model_part then
+        model_part, preset_part = string.match(trimmed, "^([^%s]+)%s+(.+)$")
+    end
+    if not model_part then
+        return true, string.lower(trimmed), nil
+    end
+    local hex = string.match(trim_ascii(preset_part), "^0[xX]([0-9a-fA-F]+)$")
+    if not hex or #hex == 0 or #hex > 8 then
+        return false, "", nil
+    end
+    local preset = tonumber(hex, 16)
+    if not preset or preset == 0 then
+        return false, "", nil
+    end
+    return true, string.lower(trim_ascii(model_part)), preset
+end
+
+-- Formats a `"model:0xXXXXXXXX"` spec (or plain `"model"` when `preset_hash` is nil/0).
+function VehicleHelpers.format_model_preset(model: string, preset_hash: number?): string
+    local clean_model = string.lower(trim_ascii(model))
+    if type(preset_hash) == "number" and preset_hash > 0 and preset_hash <= 0xFFFFFFFF then
+        return string.format("%s:0x%08X", clean_model, math.floor(preset_hash))
+    end
+    return clean_model
+end
+
+-- Looks up a curated standout variant by `(model, preset_hash)`, by `preset_hash` alone,
+-- or by `"model:0xPreset32"` spec string (pure Luau).
+function VehicleHelpers.find_standout_variant(
+    model_or_preset: string | number,
+    preset_hash: number?
+): StandoutVehicleVariant?
+    local target_model: string? = nil
+    local target_preset: number? = preset_hash
+    if type(model_or_preset) == "number" then
+        target_preset = math.floor(model_or_preset)
+    elseif type(model_or_preset) == "string" then
+        if target_preset == nil then
+            local ok, parsed_model, parsed_preset = VehicleHelpers.parse_model_preset(model_or_preset)
+            if ok and parsed_preset ~= nil then
+                target_model = parsed_model
+                target_preset = parsed_preset
+            else
+                target_model = string.lower(trim_ascii(model_or_preset))
+            end
+        else
+            target_model = string.lower(trim_ascii(model_or_preset))
+        end
+    end
+    if target_preset == nil or target_preset == 0 then
+        return nil
+    end
+    for _, v in ipairs(VehicleHelpers.STANDOUT_VARIANTS) do
+        if v.preset_hash == target_preset and (target_model == nil or v.model == target_model) then
+            return v
+        end
+    end
+    return nil
+end
+
+-- Body-piece allowlists for kits that omit chassis pieces on swap (matches vise-menu apply_vehicle_kit).
+local STOCKADE_BODY_PARTS = {
+    0xD4F4F125, 0x88201601, 0xF4E59FE4, 0x44FD5428, 0x41158B4C,
+    0x720D918D, 0xF53E76AD, 0xBE101AAD, 0xE2FFD230, 0x004DED54, 0x7633AF9D,
+}
+local TEMPESTA_BLACK_BODY_PARTS = { 0x5CB36189, 0xF4594156 }
+
+-- Applies a 32-bit factory preset hash to `veh` via VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH
+-- (call inside vise.on_tick), preserving required chassis pieces for Stockade / Tempesta Black kits.
+function VehicleHelpers.apply_preset(veh: string, preset_hash: number | string): boolean
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false
+    end
+    local preset = resolve_u32_key(preset_hash)
+    if not preset or preset == 0 then
+        return false
+    end
+
+    local parts_to_keep: { number }? = nil
+    local is_stockade = (preset == 0x526BC3A0 or preset == 0x6459677B)
+    if is_stockade then
+        parts_to_keep = STOCKADE_BODY_PARTS
+    elseif preset == 0x691E2C3B then
+        parts_to_keep = TEMPESTA_BLACK_BODY_PARTS
+    end
+
+    local installed_before: { number } = {}
+    if parts_to_keep ~= nil then
+        for _, part in ipairs(parts_to_keep) do
+            local ok_i, installed = pcall(vise.native.call, "VEHICLE::_IS_MOD_INSTALLED_ON_VEHICLE", "h,u32->b", veh, part)
+            if ok_i and installed == true then
+                table.insert(installed_before, part)
+            end
+        end
+        if #installed_before == 0 or (is_stockade and installed_before[1] ~= STOCKADE_BODY_PARTS[1]) then
+            return false
+        end
+    end
+
+    local ok = pcall(vise.native.call, "VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH", "h,u32->", veh, preset)
+    if not ok then
+        return false
+    end
+
+    for _, part in ipairs(installed_before) do
+        local ok_i, installed = pcall(vise.native.call, "VEHICLE::_IS_MOD_INSTALLED_ON_VEHICLE", "h,u32->b", veh, part)
+        if not ok_i or installed ~= true then
+            pcall(vise.native.call, "VEHICLE::_ADD_MOD_ITEM_TO_VEHICLE", "h,u32,b->", veh, part, false)
+        end
+    end
+    return true
 end
 
 return VehicleHelpers

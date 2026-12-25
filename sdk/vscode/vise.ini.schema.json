@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://vise.dev/schemas/vise.ini.schema.json",
   "title": "VISE Configuration (vise.ini)",
-  "description": "Schema for VISE runtime and Luau scripting configuration ([vise] and [luau] sections in vise.ini).",
+  "description": "Schema for VISE runtime, Luau scripting, DevBridge, and native tracer configuration ([vise], [luau], [dev_bridge], and [tracer] sections in vise.ini).",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -89,6 +89,11 @@
           "enum": ["auto", "automatic", "on", "true", "yes", "1", "off", "false", "no", "0"],
           "default": "auto",
           "description": "Title GameInput pad fallback. auto skips it when native_input.dll is loaded. on forces the extra GetCurrentReading. off never calls GameInputCreate."
+        },
+        "enable_save_blob": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable xgameruntime.dll story-save blob hooks. Set false as a workaround for runners whose save subsystem rejects external runtime hooks."
         },
         "stop_game_watchdog": {
           "type": "boolean",
@@ -206,7 +211,7 @@
           "type": "integer",
           "minimum": 4096,
           "maximum": 1048576,
-          "default": 65536,
+          "default": 262144,
           "description": "Maximum UTF-8 source size in bytes per .luau script or require() module (clamped to 4 KiB..1 MiB)."
         },
         "max_storage_bytes": {
@@ -222,6 +227,71 @@
           "maximum": 33554432,
           "default": 16777216,
           "description": "Maximum memory in bytes one script's Luau VM may use, counting Luau's object pages (clamped to 8 MiB..32 MiB)."
+        }
+      }
+    },
+    "dev_bridge": {
+      "type": "object",
+      "description": "Opt-in loopback-only DevBridge HTTP/JSON debug daemon ([dev_bridge]).",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the loopback DevBridge HTTP/JSON server (can also be overridden via VISE_DEV_BRIDGE)."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 19660,
+          "description": "Loopback TCP port for DevBridge (1..65535; can also be overridden via VISE_DEV_BRIDGE_PORT)."
+        },
+        "bind": {
+          "type": "string",
+          "enum": ["127.0.0.1"],
+          "default": "127.0.0.1",
+          "description": "Bind address for DevBridge. Only loopback 127.0.0.1 is accepted. Alias: host."
+        },
+        "host": {
+          "type": "string",
+          "enum": ["127.0.0.1"],
+          "default": "127.0.0.1",
+          "description": "Alias of bind. Only loopback 127.0.0.1 is accepted."
+        },
+        "token": {
+          "type": "string",
+          "maxLength": 512,
+          "default": "",
+          "description": "Optional bearer token for DevBridge requests (max 512 printable ASCII bytes, no control characters; overridden by VISE_DEV_BRIDGE_TOKEN)."
+        }
+      }
+    },
+    "tracer": {
+      "type": "object",
+      "description": "Optional runtime native call tracer settings ([tracer], exact lowercase section header).",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable native dispatch tracing on startup."
+        },
+        "unnamed_only": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, record only unnamed/unmapped native hashes."
+        },
+        "dump_on_shutdown": {
+          "type": "boolean",
+          "default": false,
+          "description": "Write captured trace entries to log_file when the game shuts down."
+        },
+        "log_file": {
+          "type": "string",
+          "minLength": 1,
+          "default": "vise_native_trace.log",
+          "description": "Output trace file name (.log for text, .jsonl for JSON Lines)."
         }
       }
     }

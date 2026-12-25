@@ -41,6 +41,7 @@ local ViseHelpers = {}
 
 local unload_registered = false
 local owned_cams: { [number]: boolean } = {}
+local owned_tracked_spawns: { [number]: boolean } = {}
 local dirty: { [string]: boolean } = {}
 local dirty_exp: { [number]: boolean } = {}
 local dirty_fire: { [number]: boolean } = {}
@@ -1851,18 +1852,341 @@ function ViseHelpers.clear_ambient_blocking_spheres(): boolean
     return ok
 end
 
--- Idempotently cleans up cameras and persistent overrides created via this module instance.
+-- ============================================================================
+-- Tracked Async Entity Spawning (GTA VI 1.0.2.1, VISE #435)
+-- ============================================================================
+
+-- State codes returned by VISE::_CREATE_RESULT (u32->i32,h).
+ViseHelpers.TrackedSpawnState = {
+    UNKNOWN = 0,
+    PENDING = 1,
+    READY = 2,
+    FAILED = 3,
+}
+
+ViseHelpers.DEFAULT_TRACKED_SPAWN_TIMEOUT_SEC = 10.0
+
+local function resolve_model_hash64(model: string): string?
+    if type(model) ~= "string" or #model == 0 then
+        return nil
+    end
+    if string.match(model, "^0[xX][0-9a-fA-F]+$") then
+        return model
+    end
+    return ViseHelpers.model_hash64(model)
+end
+
+-- Returns true if the tracked-spawn built-in natives are registered on this host.
+function ViseHelpers.tracked_spawn_available(): boolean
+    if not vise.native.available() then
+        return false
+    end
+    local ok, resolved = pcall(vise.native.resolve, "VISE::_CREATE_RESULT")
+    return ok and resolved ~= nil
+end
+
+-- Starts a tracked async ped spawn -> non-zero request ID, or 0 if refused.
+function ViseHelpers.create_ped_tracked(
+    model: string,
+    x: number,
+    y: number,
+    z: number,
+    heading_rad: number?
+): number
+    if not vise.native.available() then
+        return 0
+    end
+    local hash64 = resolve_model_hash64(model)
+    if not hash64 or x ~= x or y ~= y or z ~= z then
+        return 0
+    end
+    local hdg = if type(heading_rad) == "number" and heading_rad == heading_rad then heading_rad else 0.0
+    local ok, req = pcall(
+        vise.native.call,
+        "VISE::_CREATE_PED_TRACKED",
+        "u64,v3,f32->u32",
+        hash64,
+        x,
+        y,
+        z,
+        hdg
+    )
+    if not ok or type(req) ~= "number" or req == 0 then
+        return 0
+    end
+    owned_tracked_spawns[req] = true
+    ensure_unload()
+    return req
+end
+
+-- Starts a tracked async vehicle spawn -> non-zero request ID, or 0 if refused.
+function ViseHelpers.create_vehicle_tracked(
+    model: string,
+    x: number,
+    y: number,
+    z: number,
+    heading_rad: number?
+): number
+    if not vise.native.available() then
+        return 0
+    end
+    local hash64 = resolve_model_hash64(model)
+    if not hash64 or x ~= x or y ~= y or z ~= z then
+        return 0
+    end
+    local hdg = if type(heading_rad) == "number" and heading_rad == heading_rad then heading_rad else 0.0
+    local ok, req = pcall(
+        vise.native.call,
+        "VISE::_CREATE_VEHICLE_TRACKED",
+        "u64,v3,f32->u32",
+        hash64,
+        x,
+        y,
+        z,
+        hdg
+    )
+    if not ok or type(req) ~= "number" or req == 0 then
+        return 0
+    end
+    owned_tracked_spawns[req] = true
+    ensure_unload()
+    return req
+end
+
+-- Starts a tracked async object spawn -> non-zero request ID, or 0 if refused.
+function ViseHelpers.create_object_tracked(
+    model: string,
+    x: number,
+    y: number,
+    z: number,
+    dynamic: boolean?
+): number
+    if not vise.native.available() then
+        return 0
+    end
+    local hash64 = resolve_model_hash64(model)
+    if not hash64 or x ~= x or y ~= y or z ~= z then
+        return 0
+    end
+    local is_dynamic = if dynamic == nil then true else dynamic == true
+    local ok, req = pcall(
+        vise.native.call,
+        "VISE::_CREATE_OBJECT_TRACKED",
+        "u64,v3,b->u32",
+        hash64,
+        x,
+        y,
+        z,
+        is_dynamic
+    )
+    if not ok or type(req) ~= "number" or req == 0 then
+        return 0
+    end
+    owned_tracked_spawns[req] = true
+    ensure_unload()
+    return req
+end
+
+-- Polls a tracked spawn request -> (state, entity_handle_or_nil).
+-- state: 0=unknown/released, 1=pending, 2=ready, 3=failed.
+function ViseHelpers.create_result(request_id: number): (number, string?)
+    if not vise.native.available() or type(request_id) ~= "number" or request_id <= 0 then
+        return ViseHelpers.TrackedSpawnState.UNKNOWN, nil
+    end
+    local ok, state, handle = pcall(vise.native.call, "VISE::_CREATE_RESULT", "u32->i32,h", request_id)
+    if not ok or type(state) ~= "number" then
+        return ViseHelpers.TrackedSpawnState.UNKNOWN, nil
+    end
+    if state == ViseHelpers.TrackedSpawnState.READY and vise.native.handle_valid(handle) then
+        return state, handle
+    end
+    return state, nil
+end
+
+-- Releases a tracked spawn request ID without deleting the spawned entity.
+function ViseHelpers.create_release(request_id: number): boolean
+    if type(request_id) ~= "number" or request_id <= 0 then
+        return false
+    end
+    owned_tracked_spawns[request_id] = nil
+    if not vise.native.available() then
+        return false
+    end
+    local ok, released = pcall(vise.native.call, "VISE::_CREATE_RELEASE", "u32->b", request_id)
+    return ok and released == true
+end
+
+-- Wraps a tracked spawn request ID in an auto-releasing, timeout-guarded poll handle.
+-- Call `task:poll(dt)` from vise.on_tick; it returns `(status, entity_handle_or_nil)` where
+-- status is `"pending" | "ready" | "failed" | "timeout" | "released"`.
+function ViseHelpers.new_tracked_spawn(request_id: number, timeout_sec: number?): any
+    if type(request_id) ~= "number" or request_id <= 0 then
+        return nil
+    end
+    local limit = if type(timeout_sec) == "number" and timeout_sec > 0.0
+        then timeout_sec
+        else ViseHelpers.DEFAULT_TRACKED_SPAWN_TIMEOUT_SEC
+
+    local task = {
+        id = request_id,
+        timeout = limit,
+        elapsed = 0.0,
+        done = false,
+        status = "pending",
+        entity = nil :: string?,
+    }
+
+    function task:release(): boolean
+        if self.done and self.id == 0 then
+            return false
+        end
+        local rid = self.id
+        self.id = 0
+        self.done = true
+        if self.status == "pending" then
+            self.status = "released"
+        end
+        if rid > 0 then
+            return ViseHelpers.create_release(rid)
+        end
+        return false
+    end
+
+    function task:poll(dt: number?): (string, string?)
+        if self.done then
+            return self.status, self.entity
+        end
+        if type(dt) == "number" and dt > 0.0 and dt == dt then
+            self.elapsed += dt
+        end
+        local state, handle = ViseHelpers.create_result(self.id)
+        if state == ViseHelpers.TrackedSpawnState.READY and handle ~= nil then
+            self.entity = handle
+            self.status = "ready"
+            self.done = true
+            local rid = self.id
+            self.id = 0
+            ViseHelpers.create_release(rid)
+            return "ready", handle
+        elseif state == ViseHelpers.TrackedSpawnState.FAILED then
+            self.status = "failed"
+            self.done = true
+            local rid = self.id
+            self.id = 0
+            ViseHelpers.create_release(rid)
+            return "failed", nil
+        elseif state == ViseHelpers.TrackedSpawnState.UNKNOWN then
+            self.status = "released"
+            self.done = true
+            owned_tracked_spawns[self.id] = nil
+            self.id = 0
+            return "released", nil
+        elseif self.elapsed >= self.timeout then
+            self.status = "timeout"
+            self.done = true
+            local rid = self.id
+            self.id = 0
+            ViseHelpers.create_release(rid)
+            return "timeout", nil
+        end
+        return "pending", nil
+    end
+
+    return task
+end
+
+-- Starts a tracked ped spawn and returns a polled TrackedSpawnTask (auto-releases on completion/timeout/unload).
+function ViseHelpers.spawn_ped_tracked(
+    model: string,
+    x: number,
+    y: number,
+    z: number,
+    heading_rad: number?,
+    timeout_sec: number?
+): any
+    local req = ViseHelpers.create_ped_tracked(model, x, y, z, heading_rad)
+    if req == 0 then
+        return nil
+    end
+    return ViseHelpers.new_tracked_spawn(req, timeout_sec)
+end
+
+-- Starts a tracked vehicle spawn and returns a polled TrackedSpawnTask (auto-releases on completion/timeout/unload).
+function ViseHelpers.spawn_vehicle_tracked(
+    model: string,
+    x: number,
+    y: number,
+    z: number,
+    heading_rad: number?,
+    timeout_sec: number?
+): any
+    local req = ViseHelpers.create_vehicle_tracked(model, x, y, z, heading_rad)
+    if req == 0 then
+        return nil
+    end
+    return ViseHelpers.new_tracked_spawn(req, timeout_sec)
+end
+
+-- Starts a tracked object spawn and returns a polled TrackedSpawnTask (auto-releases on completion/timeout/unload).
+function ViseHelpers.spawn_object_tracked(
+    model: string,
+    x: number,
+    y: number,
+    z: number,
+    dynamic: boolean?,
+    timeout_sec: number?
+): any
+    local req = ViseHelpers.create_object_tracked(model, x, y, z, dynamic)
+    if req == 0 then
+        return nil
+    end
+    return ViseHelpers.new_tracked_spawn(req, timeout_sec)
+end
+
+-- Coroutine helper (call inside a coroutine tick): waits via WAIT(0) until `request_id`
+-- resolves or `max_frames` (default 180) elapse, always releasing the request ID.
+-- Returns `(ok, entity_handle_or_nil, status)`.
+function ViseHelpers.await_tracked_spawn(
+    request_id: number,
+    max_frames: number?
+): (boolean, string?, string)
+    if type(request_id) ~= "number" or request_id <= 0 then
+        return false, nil, "invalid"
+    end
+    local budget = if type(max_frames) == "number" and max_frames >= 1 then math.floor(max_frames) else 180
+    for _ = 1, budget do
+        local state, handle = ViseHelpers.create_result(request_id)
+        if state == ViseHelpers.TrackedSpawnState.READY and handle ~= nil then
+            ViseHelpers.create_release(request_id)
+            return true, handle, "ready"
+        elseif state == ViseHelpers.TrackedSpawnState.FAILED then
+            ViseHelpers.create_release(request_id)
+            return false, nil, "failed"
+        elseif state == ViseHelpers.TrackedSpawnState.UNKNOWN then
+            owned_tracked_spawns[request_id] = nil
+            return false, nil, "released"
+        end
+        WAIT(0)
+    end
+    ViseHelpers.create_release(request_id)
+    return false, nil, "timeout"
+end
+
+-- Idempotently cleans up cameras, tracked spawn handles, and persistent overrides created via this module instance.
 function ViseHelpers.cleanup(): boolean
-    local cams, exp_idxs, fire_idxs, snap = {}, {}, {}, {}
+    local cams, tracked_ids, exp_idxs, fire_idxs, snap = {}, {}, {}, {}, {}
     for cam in pairs(owned_cams) do table.insert(cams, cam) end
+    for req in pairs(owned_tracked_spawns) do table.insert(tracked_ids, req) end
     for idx in pairs(dirty_exp) do table.insert(exp_idxs, idx) end
     for idx in pairs(dirty_fire) do table.insert(fire_idxs, idx) end
     for k in pairs(dirty) do snap[k] = true end
     table.clear(owned_cams)
+    table.clear(owned_tracked_spawns)
     table.clear(dirty_exp)
     table.clear(dirty_fire)
     table.clear(dirty)
     if not vise.native.available() then return false end
+    for _, req in ipairs(tracked_ids) do ViseHelpers.create_release(req) end
     if snap.script_cams or #cams > 0 then ViseHelpers.render_script_cams(false, false, 0, true, false, 0) end
     for _, cam in ipairs(cams) do ViseHelpers.destroy_cam(cam, false) end
     if snap.load_scene then ViseHelpers.load_scene_stop() end

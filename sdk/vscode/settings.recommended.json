@@ -4,7 +4,8 @@
   },
   "luau-lsp.platform.type": "standard",
   "luau-lsp.types.definitionFiles": [
-    "sdk/luau/vise.d.luau"
+    "sdk/luau/vise.d.luau",
+    "sdk/luau/vise_stdlib.d.luau"
   ],
   "luau-lsp.types.disabledGlobals": [
     "os",

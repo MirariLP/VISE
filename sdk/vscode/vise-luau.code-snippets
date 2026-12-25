@@ -583,5 +583,197 @@
       "end)",
       "$0"
     ]
+  },
+  "VISE Tracked Async Spawn (vise_helpers)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-tracked-spawn",
+      "vise-spawn-tracked"
+    ],
+    "description": "Spawn a ped, vehicle, or object with tracked handle retrieval, timeout, and automatic release via vise_helpers",
+    "body": [
+      "--!strict",
+      "local ViseHelpers: ViseHelpersModule = require(\"vise_helpers\")",
+      "local pending_spawn: ViseTrackedSpawnTask? = nil",
+      "",
+      "vise.on_tick(function(dt: number)",
+      "\tif pending_spawn ~= nil then",
+      "\t\tlocal status, entity = pending_spawn:poll(dt)",
+      "\t\tif status == \"ready\" and entity ~= nil then",
+      "\t\t\tpending_spawn = nil",
+      "\t\t\tvise.log(\"Spawned entity handle ready\")",
+      "\t\t\t$0",
+      "\t\telseif status ~= \"pending\" then",
+      "\t\t\tpending_spawn = nil",
+      "\t\t\tvise.log(\"Tracked spawn ended: \" .. status)",
+      "\t\tend",
+      "\t\treturn",
+      "\tend",
+      "",
+      "\tif vise.input.just_pressed(\"${1:F7}\") and ViseHelpers.tracked_spawn_available() then",
+      "\t\tlocal ped = ViseHelpers.player_ped()",
+      "\t\tif ped ~= nil then",
+      "\t\t\tlocal ok_pos, x, y, z = ViseHelpers.entity_coords(ped)",
+      "\t\t\tlocal ok_hdg, hdg = ViseHelpers.entity_heading(ped)",
+      "\t\t\tif ok_pos then",
+      "\t\t\t\tpending_spawn = ViseHelpers.${2|spawn_vehicle_tracked,spawn_ped_tracked,spawn_object_tracked|}(\"${3:banshee}\", x + 4.0, y, z + 0.5, if ok_hdg then hdg else 0.0, ${4:8.0})",
+      "\t\t\tend",
+      "\t\tend",
+      "\tend",
+      "end)"
+    ]
+  },
+  "VISE Vehicle Part Parameters (vehicle_helpers)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-veh-part-param",
+      "vise-part-param"
+    ],
+    "description": "Inspect, read, write, and reset typed vehicle part parameters via require('vehicle_helpers') (#452)",
+    "body": [
+      "--!strict",
+      "local Vehicle: VehicleHelpersModule = require(\"vehicle_helpers\")",
+      "",
+      "vise.on_tick(function(_dt: number)",
+      "\tif not Vehicle.part_params_available() then",
+      "\t\treturn",
+      "\tend",
+      "\tlocal veh = Vehicle.current_vehicle()",
+      "\tif veh == nil then",
+      "\t\treturn",
+      "\tend",
+      "\tlocal parts = Vehicle.list_part_ids(veh)",
+      "\tif #parts == 0 then",
+      "\t\treturn",
+      "\tend",
+      "\tlocal part_id = parts[1]",
+      "\tlocal ok, cur = Vehicle.get_part_param_f32(veh, part_id, ${1:0x12345678})",
+      "\tif ok then",
+      "\t\tVehicle.set_part_param_f32(veh, part_id, ${1:0x12345678}, cur * ${2:1.25})",
+      "\t\t$0",
+      "\tend",
+      "end)"
+    ]
+  },
+  "VISE BodyRig Custom Ped Swap (body_rig)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-body-rig",
+      "vise-ped-swap"
+    ],
+    "description": "Attach a multi-part custom BodyRig replacement onto the player ped via require('body_rig')",
+    "body": [
+      "--!strict",
+      "local BodyRig: BodyRigModule = require(\"body_rig\")",
+      "",
+      "local rig = BodyRig.new({",
+      "\tid = \"${1:my_custom_rig}\",",
+      "\tparts = {",
+      "\t\t{ bone = BodyRig.BONES.head, model = \"${2:prop_cs_burger_01}\", offset = { 0.0, 0.0, 0.05 } },",
+      "\t},",
+      "\thide_ped = ${3:true},",
+      "})",
+      "",
+      "vise.on_tick(function(dt: number)",
+      "\tif vise.input.just_pressed(\"${4:F8}\") then",
+      "\t\tlocal on = rig:toggle()",
+      "\t\tvise.log(\"${1:my_custom_rig}: enabled=\" .. tostring(on))",
+      "\tend",
+      "\trig:update(dt)",
+      "\t$0",
+      "end)",
+      "",
+      "vise.on_unload(function(reason: string)",
+      "\trig:remove(reason)",
+      "end)"
+    ]
+  },
+  "VISE XmlPatch Preset Builder (xml_patch)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-xml-patch",
+      "vise-xml"
+    ],
+    "description": "Build and validate a composable VFS XML patch preset via require('xml_patch')",
+    "body": [
+      "--!strict",
+      "local XmlPatch: XmlPatchModule = require(\"xml_patch\")",
+      "",
+      "local patch = XmlPatch.new(\"${1:my_mod}\", \"${2:common/data/handling.meta}\", ${3:100})",
+      "\t:scale_attr(\"${4:CHandlingDataMgr/HandlingData/Item[handlingName=BANSHEE]/fInitialDriveForce}\", \"value\", ${5:1.25}, 0.1, 2.0)",
+      "\t:preset(\"${6:Sport Tune}\", \"${7:Increases initial drive force by 25%}\", ${8:true})",
+      "",
+      "local ok, err = patch:validate()",
+      "if ok then",
+      "\tlocal json_text = patch:to_json(true)",
+      "\tvise.log(\"XML patch valid (\" .. tostring(#json_text) .. \" bytes)\")",
+      "\t$0",
+      "else",
+      "\tvise.log(\"XML patch invalid: \" .. tostring(err))",
+      "end"
+    ]
+  },
+  "VISE GameUI Phone App (game_ui)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-phone-app",
+      "vise-gameui-phone-app"
+    ],
+    "description": "Register a custom in-game phone home app via require('game_ui') GameUI.phone.app",
+    "body": [
+      "--!strict",
+      "local GameUI: GameUiModule = require(\"game_ui\")",
+      "",
+      "local app_id: number? = nil",
+      "",
+      "vise.on_tick(function(_dt: number)",
+      "\tif app_id == nil then",
+      "\t\tlocal id, err = GameUI.phone.app({",
+      "\t\t\tlabel = \"${1:My App}\",",
+      "\t\t\ticon = \"${2:scripts/assets/my_app_icon.png}\",",
+      "\t\t\ton_open = function()",
+      "\t\t\t\tGameUI.hint(\"${1:My App}\", \"${3:Opened from the phone grid.}\", 4)",
+      "\t\t\t\t$0",
+      "\t\t\tend,",
+      "\t\t})",
+      "\t\tif type(id) == \"number\" then",
+      "\t\t\tapp_id = id",
+      "\t\telseif err ~= nil then",
+      "\t\t\tvise.log(\"phone.app refused: \" .. tostring(err))",
+      "\t\tend",
+      "\tend",
+      "\tGameUI.update()",
+      "end)",
+      "",
+      "vise.on_unload(function(reason: string)",
+      "\tif reason ~= \"shutdown\" then",
+      "\t\tGameUI.close_all()",
+      "\tend",
+      "end)"
+    ]
+  },
+  "VISE Mod Unit Test (vise-mod-test / vise_test)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-mod-test",
+      "vise-test"
+    ],
+    "description": "Headless offline unit test suite for vise-mod-test using require('vise_test')",
+    "body": [
+      "--!strict",
+      "local T: ViseTestModule = require(\"vise_test\")",
+      "",
+      "T.test(\"${1:triggers action on hotkey}\", function()",
+      "\tT.reset()",
+      "\tlocal ped = T.handle(1)",
+      "\tT.fake(\"PLAYER::PLAYER_PED_ID\", \"handle\", ped)",
+      "\tT.fake(\"ENTITY::DOES_ENTITY_EXIST\", \"bool\", true)",
+      "\tT.press(\"${2:F4}\")",
+      "\tT.wait(${3:50})",
+      "\tT.assert_called(\"${4:PLAYER::PLAYER_PED_ID}\")",
+      "\tT.equal(${5:T.call_count(\"PLAYER::PLAYER_PED_ID\") >= 1}, true)",
+      "\t$0",
+      "end)"
+    ]
   }
 }
