@@ -295,8 +295,6 @@ struct PadBackend {
     std::uint32_t idle_disconnected_ticks = 0u;
     PadState state{};
     bool last_used_sdl3 = false;
-    bool game_input_connected = false;
-    std::chrono::steady_clock::time_point game_input_next_scan{};
     Sdl3Runtime sdl3{};
 #ifdef _WIN32
     using GetStateFn = DWORD(WINAPI*)(DWORD, void*);
@@ -843,18 +841,11 @@ bool poll_game_input(PadState& out_state) noexcept
     const auto base = g_pad_game_image_base.load(std::memory_order_relaxed);
     if (base == 0u)
         return false;
-    const auto now = std::chrono::steady_clock::now();
-    if (!g_pad.game_input_connected && now < g_pad.game_input_next_scan)
-        return false;
     vise::core::GameInputPadState raw{};
+    // Non-blocking snapshot read; GameInputRuntime's lazy worker owns polling & 500 ms backoff.
     // Adopts vise_core's game_input_fallback. auto skips native_input.dll.
-    if (!vise::core::read_game_input_pad(base, raw) || !raw.connected) {
-        g_pad.game_input_connected = false;
-        g_pad.game_input_next_scan = now + rescan_interval;
+    if (!vise::core::read_game_input_pad(base, raw) || !raw.connected)
         return false;
-    }
-    g_pad.game_input_connected = true;
-    g_pad.game_input_next_scan = {};
     out_state = make_game_input_pad_state(raw.buttons, raw.left_trigger, raw.right_trigger,
                                           raw.left_x, raw.left_y, raw.right_x, raw.right_y);
     return true;
@@ -1144,7 +1135,6 @@ void poll_pad_backend() noexcept
         if (g_pad.idle_disconnected_ticks >= pad_idle_release_ticks) {
             g_pad.requested = false;
             g_pad.idle_disconnected_ticks = 0u;
-            g_pad.game_input_connected = false;
             return;
         }
     }
@@ -1156,7 +1146,6 @@ void poll_pad_backend() noexcept
     if (sdl_connected && is_playstation_or_nintendo(sdl_state.type)) {
         g_pad.state = sdl_state;
         g_pad.last_used_sdl3 = true;
-        g_pad.game_input_connected = false;
         return;
     }
 
@@ -1164,7 +1153,6 @@ void poll_pad_backend() noexcept
     if (!sdl_connected && g_pad.last_used_sdl3) {
         // SDL3 pad just disconnected: allow immediate XInput/GameInput fallback without rescan delay.
         g_pad.next_scan = {};
-        g_pad.game_input_next_scan = {};
     }
     PadState xinput_state{};
     DWORD xinput_slot = xinput_slot_count;
@@ -1173,13 +1161,11 @@ void poll_pad_backend() noexcept
     if (sdl_connected && !sdl_is_virtual && (!xinput_connected || xinput_slot != 0u)) {
         g_pad.state = sdl_state;
         g_pad.last_used_sdl3 = true;
-        g_pad.game_input_connected = false;
         return;
     }
     if (xinput_connected) {
         g_pad.state = xinput_state;
         g_pad.last_used_sdl3 = false;
-        g_pad.game_input_connected = false;
         return;
     }
 #endif
@@ -1187,7 +1173,6 @@ void poll_pad_backend() noexcept
     if (sdl_connected) {
         g_pad.state = sdl_state;
         g_pad.last_used_sdl3 = true;
-        g_pad.game_input_connected = false;
         return;
     }
 
@@ -1276,6 +1261,7 @@ bool set_test_pad(std::string_view name, float value) noexcept
 void shutdown_pad_backend() noexcept
 {
     release_sdl3_runtime(g_pad.sdl3);
+    vise::core::release_game_input_runtime();
     g_pad = PadBackend{};
 }
 

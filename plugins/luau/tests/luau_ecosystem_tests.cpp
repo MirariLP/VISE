@@ -386,14 +386,16 @@ bool unit_storage_and_input()
         CHECK(gi_rest.axes[pad_axis_lt] > 0.04f && gi_rest.axes[pad_axis_lt] < 0.06f);
         CHECK(gi_rest.axes[pad_axis_rt] == 0.0f);
 
-        // game_input_fallback is per module. off never reads, auto skips a native_input
-        // probe, on still attempts the read (a bad image base just misses).
+        // game_input_fallback is per module. off never reads or spawns a worker,
+        // auto skips a native_input probe without spawning, on attempts the read.
         {
             auto blocks = []() noexcept { return true; };
+            vise::core::reset_game_input_state_for_tests();
             vise::core::set_game_input_native_input_probe_for_tests(nullptr);
             vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::off);
             vise::core::GameInputPadState gated{};
             CHECK(!vise::core::read_game_input_pad(0x1000u, gated));
+            CHECK(!vise::core::game_input_worker_running_for_tests());
             vise::core::GameInputFallbackMode unchanged = vise::core::GameInputFallbackMode::on;
             CHECK(!vise::core::game_input_fallback_from_text("sometimes", unchanged));
             CHECK(unchanged == vise::core::GameInputFallbackMode::on);
@@ -402,17 +404,18 @@ bool unit_storage_and_input()
             vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::automatic);
             vise::core::set_game_input_native_input_probe_for_tests(+blocks);
             CHECK(!vise::core::read_game_input_pad(0x1000u, gated));
+            CHECK(!vise::core::game_input_worker_running_for_tests());
             vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::on);
             CHECK(!vise::core::read_game_input_pad(0x1000u, gated));
             vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::automatic);
             vise::core::set_game_input_native_input_probe_for_tests(nullptr);
             vise::core::reset_game_input_state_for_tests();
+            CHECK(!vise::core::game_input_worker_running_for_tests());
         }
 
 #ifdef _WIN32
-        // GameInput pointer-cache + 500 ms disconnect backoff regression test:
-        // connected frames must issue zero VirtualQuery calls once vtables are cached,
-        // and disconnected polls must back off for 500 ms with zero repeated probing.
+        // GameInput async worker + lock-free snapshot + pointer-cache + 500 ms backoff +
+        // stall/staleness + idle auto-pause + clean shutdown regression tests.
         {
             struct FakeRawGamepad {
                 std::uint32_t buttons;
@@ -427,14 +430,21 @@ bool unit_storage_and_input()
                 void** vtable;
             };
             struct FakeGameInputEnv {
-                std::uint64_t now_ms = 1000u;
-                bool connected = false;
-                bool use_alt_vtable = false;
-                std::uint32_t buttons = 0x0004u;
-                int create_calls = 0;
-                int current_reading_calls = 0;
-                int reading_releases = 0;
-                int device_releases = 0;
+                std::atomic<std::uint64_t> now_ms{1000u};
+                std::atomic<bool> connected{false};
+                std::atomic<bool> use_alt_vtable{false};
+                std::atomic<std::uint32_t> buttons{0x0004u};
+                std::atomic<int> create_calls{0};
+                std::atomic<int> input_releases{0};
+                std::atomic<int> current_reading_calls{0};
+                std::atomic<int> connected_reading_calls{0};
+                std::atomic<int> reading_releases{0};
+                std::atomic<int> device_releases{0};
+                std::atomic<DWORD> worker_tid{0u};
+                std::atomic<bool> all_same_worker_tid{true};
+                std::atomic<bool> stall_armed{false};
+                HANDLE stall_entered_event = nullptr;
+                HANDLE stall_release_event = nullptr;
                 FakeComObject input_obj{};
                 FakeComObject device_obj{};
                 FakeComObject reading_obj{};
@@ -448,43 +458,102 @@ bool unit_storage_and_input()
                     static FakeGameInputEnv env{};
                     return env;
                 }
-                static std::uint64_t clock_fn() noexcept { return instance().now_ms; }
-                static std::uint32_t WINAPI release_noop(void*) noexcept { return 0u; }
+                void reset() noexcept
+                {
+                    now_ms.store(1000u, std::memory_order_release);
+                    connected.store(false, std::memory_order_release);
+                    use_alt_vtable.store(false, std::memory_order_release);
+                    buttons.store(0x0004u, std::memory_order_release);
+                    create_calls.store(0, std::memory_order_release);
+                    input_releases.store(0, std::memory_order_release);
+                    current_reading_calls.store(0, std::memory_order_release);
+                    connected_reading_calls.store(0, std::memory_order_release);
+                    reading_releases.store(0, std::memory_order_release);
+                    device_releases.store(0, std::memory_order_release);
+                    worker_tid.store(0u, std::memory_order_release);
+                    all_same_worker_tid.store(true, std::memory_order_release);
+                    stall_armed.store(false, std::memory_order_release);
+                    std::memset(input_vt, 0, sizeof(input_vt));
+                    std::memset(device_vt, 0, sizeof(device_vt));
+                    std::memset(reading_vt, 0, sizeof(reading_vt));
+                    std::memset(alt_reading_vt, 0, sizeof(alt_reading_vt));
+                    input_obj = FakeComObject{};
+                    device_obj = FakeComObject{};
+                    reading_obj = FakeComObject{};
+                }
+                void record_worker_tid() noexcept
+                {
+                    const DWORD tid = ::GetCurrentThreadId();
+                    DWORD expected = 0u;
+                    if (!worker_tid.compare_exchange_strong(expected, tid,
+                                                            std::memory_order_acq_rel)) {
+                        if (expected != tid)
+                            all_same_worker_tid.store(false, std::memory_order_release);
+                    }
+                }
+                static std::uint64_t clock_fn() noexcept
+                {
+                    return instance().now_ms.load(std::memory_order_acquire);
+                }
+                static std::uint32_t WINAPI release_input(void*) noexcept
+                {
+                    auto& env = instance();
+                    env.record_worker_tid();
+                    env.input_releases.fetch_add(1, std::memory_order_acq_rel);
+                    return 0u;
+                }
                 static std::uint32_t WINAPI release_device(void*) noexcept
                 {
-                    ++instance().device_releases;
+                    auto& env = instance();
+                    env.record_worker_tid();
+                    env.device_releases.fetch_add(1, std::memory_order_acq_rel);
                     return 0u;
                 }
                 static std::uint32_t WINAPI release_reading(void*) noexcept
                 {
-                    ++instance().reading_releases;
+                    auto& env = instance();
+                    env.record_worker_tid();
+                    env.reading_releases.fetch_add(1, std::memory_order_acq_rel);
                     return 0u;
                 }
                 static void WINAPI get_device(void*, void** out_dev) noexcept
                 {
+                    auto& env = instance();
+                    env.record_worker_tid();
                     if (out_dev)
-                        *out_dev = &instance().device_obj;
+                        *out_dev = &env.device_obj;
                 }
                 static bool WINAPI get_gamepad(void*, FakeRawGamepad* out_raw) noexcept
                 {
                     auto& env = instance();
-                    if (!out_raw || !env.connected)
+                    env.record_worker_tid();
+                    if (!out_raw || !env.connected.load(std::memory_order_acquire))
                         return false;
-                    *out_raw = FakeRawGamepad{env.buttons, 0.25f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f};
+                    *out_raw = FakeRawGamepad{env.buttons.load(std::memory_order_acquire), 0.25f,
+                                              0.0f, 0.5f, 0.0f, 0.0f, 0.0f};
                     return true;
                 }
                 static std::int32_t WINAPI get_current_reading(void*, std::uint32_t, const void*,
                                                                void** out_reading) noexcept
                 {
                     auto& env = instance();
-                    ++env.current_reading_calls;
-                    if (!env.connected) {
+                    env.record_worker_tid();
+                    if (env.stall_armed.exchange(false, std::memory_order_acq_rel)) {
+                        if (env.stall_entered_event != nullptr)
+                            ::SetEvent(env.stall_entered_event);
+                        if (env.stall_release_event != nullptr)
+                            ::WaitForSingleObject(env.stall_release_event, 2000u);
+                    }
+                    env.current_reading_calls.fetch_add(1, std::memory_order_acq_rel);
+                    if (!env.connected.load(std::memory_order_acquire)) {
                         if (out_reading)
                             *out_reading = nullptr;
                         return -1;
                     }
-                    env.reading_obj.vtable =
-                        env.use_alt_vtable ? env.alt_reading_vt : env.reading_vt;
+                    env.connected_reading_calls.fetch_add(1, std::memory_order_acq_rel);
+                    env.reading_obj.vtable = env.use_alt_vtable.load(std::memory_order_acquire)
+                                                 ? env.alt_reading_vt
+                                                 : env.reading_vt;
                     if (out_reading)
                         *out_reading = &env.reading_obj;
                     return 0;
@@ -492,16 +561,47 @@ bool unit_storage_and_input()
                 static std::int32_t WINAPI create_fn(void** out_obj) noexcept
                 {
                     auto& env = instance();
-                    ++env.create_calls;
+                    env.record_worker_tid();
+                    env.create_calls.fetch_add(1, std::memory_order_acq_rel);
                     if (out_obj)
                         *out_obj = &env.input_obj;
                     return 0;
                 }
             };
-            auto& s_gi = FakeGameInputEnv::instance();
-            s_gi = FakeGameInputEnv{};
+            const auto wait_until = [](auto&& pred, DWORD timeout_ms = 2000u) noexcept -> bool {
+                const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+                while (!pred()) {
+                    if (::GetTickCount64() >= deadline)
+                        return false;
+                    ::Sleep(1u);
+                }
+                return true;
+            };
 
-            s_gi.input_vt[2] = reinterpret_cast<void*>(&FakeGameInputEnv::release_noop);
+            auto& s_gi = FakeGameInputEnv::instance();
+            s_gi.reset();
+            struct EventCleanup {
+                FakeGameInputEnv& env;
+                ~EventCleanup() noexcept
+                {
+                    if (env.stall_release_event != nullptr)
+                        ::SetEvent(env.stall_release_event);
+                    vise::core::release_game_input_runtime();
+                    if (env.stall_entered_event != nullptr) {
+                        ::CloseHandle(env.stall_entered_event);
+                        env.stall_entered_event = nullptr;
+                    }
+                    if (env.stall_release_event != nullptr) {
+                        ::CloseHandle(env.stall_release_event);
+                        env.stall_release_event = nullptr;
+                    }
+                }
+            } event_cleanup{s_gi};
+            s_gi.stall_entered_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            s_gi.stall_release_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            CHECK(s_gi.stall_entered_event != nullptr && s_gi.stall_release_event != nullptr);
+
+            s_gi.input_vt[2] = reinterpret_cast<void*>(&FakeGameInputEnv::release_input);
             s_gi.input_vt[4] = reinterpret_cast<void*>(&FakeGameInputEnv::get_current_reading);
             s_gi.device_vt[2] = reinterpret_cast<void*>(&FakeGameInputEnv::release_device);
             s_gi.reading_vt[2] = reinterpret_cast<void*>(&FakeGameInputEnv::release_reading);
@@ -518,92 +618,256 @@ bool unit_storage_and_input()
             vise::core::set_game_input_create_for_tests(
                 reinterpret_cast<void*>(&FakeGameInputEnv::create_fn));
             vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::on);
+            CHECK(!vise::core::game_input_worker_running_for_tests());
 
-            // 1) Disconnected backoff: single probe at t=1000, zero probes until t=1500.
+            // 1) Lazy worker spawn + disconnected 500 ms backoff: single probe at t=1000,
+            //    zero extra probes until t=1500, and all COM work off the caller thread.
             vise::core::GameInputPadState gi_pad{};
             CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
-            CHECK(s_gi.create_calls == 1);
-            CHECK(s_gi.current_reading_calls == 1);
+            CHECK(vise::core::game_input_worker_running_for_tests());
+            CHECK(wait_until([]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() >= 1u;
+            }));
+            CHECK(s_gi.create_calls.load(std::memory_order_acquire) == 1);
+            CHECK(s_gi.current_reading_calls.load(std::memory_order_acquire) == 1);
+            CHECK(s_gi.worker_tid.load(std::memory_order_acquire) != 0u);
+            CHECK(s_gi.worker_tid.load(std::memory_order_acquire) != ::GetCurrentThreadId());
+            CHECK(s_gi.all_same_worker_tid.load(std::memory_order_acquire));
+
             const std::uint64_t vq_after_miss = vise::core::game_input_virtual_query_count_for_tests();
             for (std::uint64_t dt = 1u; dt < vise::core::kGameInputRetryBackoffMs; dt += 16u) {
-                s_gi.now_ms = 1000u + dt;
+                s_gi.now_ms.store(1000u + dt, std::memory_order_release);
                 CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
             }
-            CHECK(s_gi.current_reading_calls == 1);
+            ::Sleep(12u);
+            CHECK(s_gi.current_reading_calls.load(std::memory_order_acquire) == 1);
             CHECK(vise::core::game_input_virtual_query_count_for_tests() == vq_after_miss);
 
             // At t=1500 (500 ms elapsed), probe fires once again with zero extra VirtualQuery.
-            s_gi.now_ms = 1000u + vise::core::kGameInputRetryBackoffMs;
+            s_gi.now_ms.store(1000u + vise::core::kGameInputRetryBackoffMs,
+                              std::memory_order_release);
             CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
-            CHECK(s_gi.current_reading_calls == 2);
+            CHECK(wait_until([]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() >= 2u;
+            }));
+            CHECK(s_gi.current_reading_calls.load(std::memory_order_acquire) == 2);
             CHECK(vise::core::game_input_virtual_query_count_for_tests() == vq_after_miss);
 
-            // 2) Connected steady state: validates reading vtable once, then 0 VirtualQuery per frame.
-            s_gi.connected = true;
-            s_gi.buttons = 0x0004u;
-            s_gi.now_ms = 2000u;
+            // 2) Connected steady state: validates reading vtable once, then 0 VirtualQuery
+            //    per worker poll and wait-free snapshot reads on the script thread.
+            s_gi.connected.store(true, std::memory_order_release);
+            s_gi.buttons.store(0x0004u, std::memory_order_release);
+            const std::uint64_t polls_before_connect = vise::core::game_input_poll_count_for_tests();
+            s_gi.now_ms.store(2000u, std::memory_order_release);
+            (void)vise::core::read_game_input_pad(0x1000u, gi_pad);
+            CHECK(wait_until([polls_before_connect]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() > polls_before_connect;
+            }));
             CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
             CHECK(gi_pad.connected && gi_pad.buttons == 0x0004u);
+
             const std::uint64_t vq_after_connected =
                 vise::core::game_input_virtual_query_count_for_tests();
-            s_gi.buttons = 0x0008u;
+            s_gi.buttons.store(0x0008u, std::memory_order_release);
+            const std::uint64_t polls_before_steady = vise::core::game_input_poll_count_for_tests();
+            CHECK(wait_until([polls_before_steady]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() >= polls_before_steady + 3u;
+            }));
             for (int frame = 0; frame < 50; ++frame) {
-                s_gi.now_ms += 16u;
+                s_gi.now_ms.fetch_add(1u, std::memory_order_acq_rel);
                 CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
                 CHECK(gi_pad.connected && gi_pad.buttons == 0x0008u);
             }
             CHECK(vise::core::game_input_virtual_query_count_for_tests() == vq_after_connected);
-            CHECK(s_gi.reading_releases == 51);
+            CHECK(s_gi.reading_releases.load(std::memory_order_acquire) >=
+                  s_gi.connected_reading_calls.load(std::memory_order_acquire) - 1);
 
             // 3) Reading vtable pointer change re-validates once, then returns to 0 VirtualQuery.
-            s_gi.use_alt_vtable = true;
-            s_gi.now_ms += 16u;
-            CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+            const std::uint64_t polls_before_switch = vise::core::game_input_poll_count_for_tests();
+            s_gi.use_alt_vtable.store(true, std::memory_order_release);
+            CHECK(wait_until([polls_before_switch]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() >= polls_before_switch + 2u;
+            }));
             const std::uint64_t vq_after_switch =
                 vise::core::game_input_virtual_query_count_for_tests();
             CHECK(vq_after_switch > vq_after_connected);
-            for (int frame = 0; frame < 20; ++frame) {
-                s_gi.now_ms += 16u;
-                CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
-            }
+            const std::uint64_t polls_after_switch = vise::core::game_input_poll_count_for_tests();
+            CHECK(wait_until([polls_after_switch]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() >= polls_after_switch + 3u;
+            }));
             CHECK(vise::core::game_input_virtual_query_count_for_tests() == vq_after_switch);
 
-            // 4) Disconnect mid-session releases device and re-enters 500 ms backoff.
-            s_gi.connected = false;
-            s_gi.now_ms = 5000u;
-            const int calls_before_drop = s_gi.current_reading_calls;
+            // 4) Non-blocking script-thread snapshot reads while GetCurrentReading stalls,
+            //    plus 250 ms staleness cutoff without blocking.
+            ::ResetEvent(s_gi.stall_entered_event);
+            ::ResetEvent(s_gi.stall_release_event);
+            s_gi.buttons.store(0x0010u, std::memory_order_release);
+            const std::uint64_t polls_before_stall = vise::core::game_input_poll_count_for_tests();
+            CHECK(wait_until([polls_before_stall]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() >= polls_before_stall + 2u;
+            }));
+            const std::uint64_t snap_base_ms = s_gi.now_ms.load(std::memory_order_acquire);
+            s_gi.stall_armed.store(true, std::memory_order_release);
+            CHECK(::WaitForSingleObject(s_gi.stall_entered_event, 2000u) == WAIT_OBJECT_0);
+            // Worker is now blocked inside GetCurrentReading(). Caller reads must never block.
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 20; ++i) {
+                CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+                CHECK(gi_pad.connected && gi_pad.buttons == 0x0010u);
+            }
+            const auto stall_read_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                           std::chrono::steady_clock::now() - t0)
+                                           .count();
+            CHECK(stall_read_us < 50000);
+            // Advance clock past kGameInputSnapshotStaleMs while worker is still stalled -> false.
+            s_gi.now_ms.store(snap_base_ms + vise::core::kGameInputSnapshotStaleMs + 1u,
+                              std::memory_order_release);
             CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
-            CHECK(s_gi.device_releases == 1);
-            CHECK(s_gi.current_reading_calls == calls_before_drop + 1);
+            // Unblock worker -> fresh snapshot resumes immediately.
+            const std::uint64_t polls_while_stalled = vise::core::game_input_poll_count_for_tests();
+            ::SetEvent(s_gi.stall_release_event);
+            CHECK(wait_until([polls_while_stalled]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() > polls_while_stalled;
+            }));
+            CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+            CHECK(gi_pad.connected && gi_pad.buttons == 0x0010u);
+
+            // 5) Disconnect mid-session releases device on worker thread and enters 500 ms backoff.
+            s_gi.now_ms.store(5000u, std::memory_order_release);
+            (void)vise::core::read_game_input_pad(0x1000u, gi_pad);
+            const std::uint64_t polls_before_drop = vise::core::game_input_poll_count_for_tests();
+            s_gi.connected.store(false, std::memory_order_release);
+            CHECK(wait_until([&s_gi, polls_before_drop]() noexcept {
+                return s_gi.device_releases.load(std::memory_order_acquire) >= 1 &&
+                       vise::core::game_input_poll_count_for_tests() > polls_before_drop;
+            }));
+            CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+            const int calls_after_drop = s_gi.current_reading_calls.load(std::memory_order_acquire);
             for (int frame = 0; frame < 20; ++frame) {
-                s_gi.now_ms += 16u;
+                s_gi.now_ms.fetch_add(16u, std::memory_order_acq_rel);
                 CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
             }
-            CHECK(s_gi.current_reading_calls == calls_before_drop + 1);
+            ::Sleep(12u);
+            CHECK(s_gi.current_reading_calls.load(std::memory_order_acquire) == calls_after_drop);
 
-            // 5) Luau poll_pad_backend() respects backoff and disarms g_pad.requested when idle.
+            // 6) Idle auto-pause after kGameInputIdlePauseMs (2s) and clean resume on next read.
+            s_gi.connected.store(true, std::memory_order_release);
+            s_gi.buttons.store(0x0040u, std::memory_order_release);
+            const std::uint64_t polls_before_reconnect = vise::core::game_input_poll_count_for_tests();
+            s_gi.now_ms.store(6000u, std::memory_order_release);
+            (void)vise::core::read_game_input_pad(0x1000u, gi_pad);
+            CHECK(wait_until([polls_before_reconnect]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() > polls_before_reconnect;
+            }));
+            CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+            CHECK(gi_pad.connected && gi_pad.buttons == 0x0040u);
+            CHECK(!vise::core::game_input_worker_paused_for_tests());
+
+            const int dev_releases_before_idle = s_gi.device_releases.load(std::memory_order_acquire);
+            // Stop calling read_game_input_pad() and advance clock beyond idle cutoff.
+            s_gi.now_ms.store(6000u + vise::core::kGameInputIdlePauseMs + 10u,
+                              std::memory_order_release);
+            CHECK(wait_until([]() noexcept {
+                return vise::core::game_input_worker_paused_for_tests();
+            }));
+            CHECK(s_gi.device_releases.load(std::memory_order_acquire) ==
+                  dev_releases_before_idle + 1);
+            const std::uint64_t polls_while_paused = vise::core::game_input_poll_count_for_tests();
+            ::Sleep(20u);
+            CHECK(vise::core::game_input_poll_count_for_tests() == polls_while_paused);
+
+            // Next caller read wakes worker and resumes fresh snapshots.
+            s_gi.now_ms.store(10000u, std::memory_order_release);
+            CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+            CHECK(wait_until([polls_while_paused]() noexcept {
+                return !vise::core::game_input_worker_paused_for_tests() &&
+                       vise::core::game_input_poll_count_for_tests() > polls_while_paused;
+            }));
+            CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+            CHECK(gi_pad.connected && gi_pad.buttons == 0x0040u);
+
+            // 7) Clean stop/join lifecycle releases device + IGameInput on worker thread with
+            //    zero leaks or deadlocks, and supports clean restart cycles.
+            const int dev_releases_before_stop = s_gi.device_releases.load(std::memory_order_acquire);
+            const int input_releases_before_stop =
+                s_gi.input_releases.load(std::memory_order_acquire);
+            vise::core::release_game_input_runtime();
+            CHECK(!vise::core::game_input_worker_running_for_tests());
+            CHECK(!vise::core::game_input_worker_paused_for_tests());
+            CHECK(s_gi.device_releases.load(std::memory_order_acquire) ==
+                  dev_releases_before_stop + 1);
+            CHECK(s_gi.input_releases.load(std::memory_order_acquire) ==
+                  input_releases_before_stop + 1);
+            CHECK(s_gi.all_same_worker_tid.load(std::memory_order_acquire));
+            CHECK(s_gi.reading_releases.load(std::memory_order_acquire) ==
+                  s_gi.connected_reading_calls.load(std::memory_order_acquire));
+            // Second release call is an idempotent no-op.
+            vise::core::release_game_input_runtime();
+            CHECK(!vise::core::game_input_worker_running_for_tests());
+
+            // Restart/stop cycle works cleanly without leaks or deadlocks.
+            for (int cycle = 0; cycle < 2; ++cycle) {
+                s_gi.worker_tid.store(0u, std::memory_order_release);
+                s_gi.all_same_worker_tid.store(true, std::memory_order_release);
+                const std::uint64_t before_cycle = vise::core::game_input_poll_count_for_tests();
+                s_gi.now_ms.fetch_add(100u, std::memory_order_acq_rel);
+                CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+                CHECK(wait_until([before_cycle]() noexcept {
+                    return vise::core::game_input_poll_count_for_tests() > before_cycle;
+                }));
+                CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+                CHECK(gi_pad.connected);
+                vise::core::release_game_input_runtime();
+                CHECK(!vise::core::game_input_worker_running_for_tests());
+                CHECK(s_gi.all_same_worker_tid.load(std::memory_order_acquire));
+            }
+
+            // 8) Luau poll_pad_backend() respects backoff, picks up connected GameInput pad on
+            //    the next frame without 500 ms delay, disarms when idle, and stops worker on shutdown.
             vise::core::reset_game_input_state_for_tests();
-            s_gi.current_reading_calls = 0;
-            s_gi.now_ms = 10000u;
+            s_gi.connected.store(false, std::memory_order_release);
+            s_gi.current_reading_calls.store(0, std::memory_order_release);
+            s_gi.now_ms.store(20000u, std::memory_order_release);
             set_pad_game_image_base(0x1000u);
             shutdown_pad_backend();
             CHECK(!pad_polling_requested());
             request_pad_polling();
             CHECK(pad_polling_requested());
             CHECK(!current_pad_state().connected);
-            const int probes_after_first = s_gi.current_reading_calls;
-            CHECK(probes_after_first <= 1);
+            CHECK(wait_until([]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() >= 1u;
+            }));
+            const int probes_after_first = s_gi.current_reading_calls.load(std::memory_order_acquire);
+            CHECK(probes_after_first == 1);
             for (int frame = 0; frame < 20; ++frame) {
                 request_pad_polling();
                 poll_pad_backend();
             }
-            CHECK(s_gi.current_reading_calls == probes_after_first);
+            CHECK(s_gi.current_reading_calls.load(std::memory_order_acquire) == probes_after_first);
             // Stop requesting pad input while disconnected -> polling disarms automatically.
             poll_pad_backend();
             poll_pad_backend();
             CHECK(!pad_polling_requested());
 
+            // Connected GameInput controller surfaces cleanly through poll_pad_backend().
+            s_gi.connected.store(true, std::memory_order_release);
+            s_gi.buttons.store(0x0004u, std::memory_order_release);
+            const std::uint64_t polls_before_luau_connect =
+                vise::core::game_input_poll_count_for_tests();
+            s_gi.now_ms.store(20000u + vise::core::kGameInputRetryBackoffMs,
+                              std::memory_order_release);
+            request_pad_polling();
+            CHECK(wait_until([polls_before_luau_connect]() noexcept {
+                return vise::core::game_input_poll_count_for_tests() > polls_before_luau_connect;
+            }));
+            request_pad_polling();
+            poll_pad_backend();
+            CHECK(current_pad_state().connected);
+            CHECK(current_pad_backend() == "gameinput");
+            CHECK((current_pad_state().buttons & pad_a) != 0u);
+
             shutdown_pad_backend();
+            CHECK(!vise::core::game_input_worker_running_for_tests());
             set_pad_game_image_base(0u);
             vise::core::set_game_input_create_for_tests(nullptr);
             vise::core::set_game_input_clock_for_tests(nullptr);
