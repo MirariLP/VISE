@@ -1,0 +1,70 @@
+# VISE clean-room sample prop: small crate with front badge (MIT License)
+# Units: metres, +z up, +y front, origin at bottom centre (0, 0, 0).
+# Size: 0.08 x 0.08 x 0.08 m (body), with a 0.04 x 0.004 x 0.04 m front trim plate.
+# Materials: body, trim
+
+o sample_box
+
+# Normals
+vn  0.0  0.0  1.0
+vn  0.0  0.0 -1.0
+vn  0.0  1.0  0.0
+vn  0.0 -1.0  0.0
+vn  1.0  0.0  0.0
+vn -1.0  0.0  0.0
+
+# Texture coordinates (body: 0..1, trim: 0.27..0.73)
+vt 0.00 0.00
+vt 1.00 0.00
+vt 1.00 1.00
+vt 0.00 1.00
+vt 0.27 0.27
+vt 0.73 0.27
+vt 0.73 0.73
+vt 0.27 0.73
+
+# Main body vertices: x in [-0.04, 0.04], y in [-0.04, 0.04], z in [0.00, 0.08]
+v -0.04 -0.04 0.00
+v  0.04 -0.04 0.00
+v  0.04  0.04 0.00
+v -0.04  0.04 0.00
+v -0.04 -0.04 0.08
+v  0.04 -0.04 0.08
+v  0.04  0.04 0.08
+v -0.04  0.04 0.08
+
+usemtl body
+# Top (+z)
+f 5/1/1 6/2/1 7/3/1 8/4/1
+# Bottom (-z)
+f 4/1/2 3/2/2 2/3/2 1/4/2
+# Front (+y)
+f 3/1/3 4/2/3 8/3/3 7/4/3
+# Back (-y)
+f 1/1/4 2/2/4 6/3/4 5/4/4
+# Right (+x)
+f 2/1/5 3/2/5 7/3/5 6/4/5
+# Left (-x)
+f 4/1/6 1/2/6 5/3/6 8/4/6
+
+# Front trim plate: x in [-0.02, 0.02], y in [0.04, 0.044], z in [0.02, 0.06]
+v -0.02 0.040 0.02
+v  0.02 0.040 0.02
+v  0.02 0.044 0.02
+v -0.02 0.044 0.02
+v -0.02 0.040 0.06
+v  0.02 0.040 0.06
+v  0.02 0.044 0.06
+v -0.02 0.044 0.06
+
+usemtl trim
+# Front (+y)
+f 11/5/3 12/6/3 16/7/3 15/8/3
+# Top (+z)
+f 13/5/1 14/6/1 15/7/1 16/8/1
+# Bottom (-z)
+f 12/5/2 11/6/2 10/7/2 9/8/2
+# Right (+x)
+f 10/5/5 11/6/5 15/7/5 14/8/5
+# Left (-x)
+f 12/5/6 9/6/6 13/7/6 16/8/6

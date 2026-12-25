@@ -17,6 +17,50 @@ For your own images on the model instead of the donor's palette, see
 texture files for `vise-textures.asi` and points the cloned model's shader 0
 slots at them.
 
+## Quickstart: try the pipeline with clean-room sample inputs
+
+Want to test `stream_prop.py` before extracting a donor from your own game?
+[`scripts/stream-prop/samples/`](../scripts/stream-prop/samples/README.md) ships
+a small, 100% clean-room MIT-licensed sample set (zero stock game assets,
+tested on VISE 0.5.2+ for title build `1.0.2.1`):
+
+- [`sample_box.obj`](../scripts/stream-prop/samples/sample_box.obj) and
+  [`sample_box_lod1.obj`](../scripts/stream-prop/samples/sample_box_lod1.obj):
+  an 8 x 8 x 8 cm UV- and normal-mapped crate with `body` and `trim` materials.
+- `sample_donor.#dr` (`--dr-flags 0x126B,0x731`) and `sample_donor.#typ`
+  (`--typ-flags 0x240,0x3`, `--donor-model vise_sample_donor`): minimal
+  synthetic donor fixtures generated from scratch by
+  [`make_sample_donor.py`](../scripts/stream-prop/samples/make_sample_donor.py).
+
+Convert the sample box into a loose add-on pair (`addon/my_box.zdr` and
+`addon/my_box.ztyp`):
+
+```text
+py -I scripts/stream-prop/stream_prop.py \
+    --obj scripts/stream-prop/samples/sample_box.obj \
+    --lod-obj scripts/stream-prop/samples/sample_box_lod1.obj \
+    --name my_box \
+    --out out_sample_stream \
+    --donor-dr scripts/stream-prop/samples/sample_donor.#dr \
+    --dr-flags 0x126B,0x731 \
+    --donor-typ scripts/stream-prop/samples/sample_donor.#typ \
+    --typ-flags 0x240,0x3 \
+    --donor-model vise_sample_donor \
+    --palette body=4,1 \
+    --textured trim@1
+```
+
+Or run the automated end-to-end offline self-test on those sample inputs:
+
+```text
+py -I scripts/stream-prop/test-stream-prop.py
+```
+
+`sample_donor.#dr` and `sample_donor.#typ` are structural fixtures for offline
+pipeline verification (they use placeholder shader and texture descriptors).
+When you are ready to load `sample_box.obj` or your own OBJ in-game, extract a
+real donor from your own copy of GTA VI as shown below.
+
 ## 1. Get a donor from your own game
 
 The tool builds on a stock prop (the *donor*): its shaders and textures stay,
@@ -192,7 +236,11 @@ an already-open request can still resume attachment.
   accepted the permanent request. Loading happens asynchronously.
 - `STREAMING::IS_MODEL_VALID` (`u64->b`) with `vise.mm3_64("my_cam")` is true
   once the game knows the model.
-- `py -I scripts/test-stream-prop.py` runs the tool's tests (no game files).
+- `py -I scripts/test-stream-prop.py` runs the tool's unit tests (no game files).
+- `py -I scripts/stream-prop/test-stream-prop.py` runs the end-to-end sample
+  pipeline self-test against
+  [`scripts/stream-prop/samples/`](../scripts/stream-prop/samples/README.md)
+  (no game files).
 - `vise-mod-test tests/luau-lib/body_prop --lib scripts/lib --natives profiles/natives.1.0.2.1.json`
   runs the library's tests against a fake game whose chest sways (CTest
   `vise.offline.luau_lib.body_prop`).
