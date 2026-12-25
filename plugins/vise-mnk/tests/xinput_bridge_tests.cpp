@@ -10,6 +10,7 @@ namespace {
 
 using GetVirtualPadModeFn = std::uint32_t(__cdecl*)(void);
 using GetRawStateFn = DWORD(WINAPI*)(DWORD, void*);
+using SetCompatSuppressMaskFn = void(WINAPI*)(std::uint16_t);
 
 int fail(const char* msg)
 {
@@ -54,8 +55,10 @@ int main(int argc, char** argv)
         reinterpret_cast<void*>(GetProcAddress(proxy, "vise_xinput_get_virtual_pad_mode")));
     const auto get_raw_state = reinterpret_cast<GetRawStateFn>(
         reinterpret_cast<void*>(GetProcAddress(proxy, "vise_xinput_get_raw_state")));
-    if (get_mode == nullptr || get_raw_state == nullptr) {
-        return fail("the proxy is missing vise_xinput_get_virtual_pad_mode or vise_xinput_get_raw_state");
+    const auto set_compat_suppress_mask = reinterpret_cast<SetCompatSuppressMaskFn>(
+        reinterpret_cast<void*>(GetProcAddress(proxy, "vise_xinput_set_compat_suppress_mask")));
+    if (get_mode == nullptr || get_raw_state == nullptr || set_compat_suppress_mask == nullptr) {
+        return fail("the proxy is missing required VISE xinput exports");
     }
 
     if (!bridge.attach()) {
@@ -81,6 +84,19 @@ int main(int argc, char** argv)
     }
     if (bridge.get_raw_state(4u, raw)) {
         return fail("get_raw_state must report no pad for slot 4");
+    }
+
+    // Compat suppress mask (set by ViceHook menus such as Kerosene) must be visible to vise-mnk.
+    if (bridge.compat_suppress_mask() != 0u) {
+        return fail("initial compat_suppress_mask must be 0");
+    }
+    set_compat_suppress_mask(0x300Fu);
+    if (bridge.compat_suppress_mask() != 0x300Fu) {
+        return fail("compat_suppress_mask must reflect vise_xinput_set_compat_suppress_mask");
+    }
+    set_compat_suppress_mask(0u);
+    if (bridge.compat_suppress_mask() != 0u) {
+        return fail("clearing compat suppress mask must be reflected immediately");
     }
 
     // Detaching hands the proxy back in fallback mode.

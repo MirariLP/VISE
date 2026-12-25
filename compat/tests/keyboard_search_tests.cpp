@@ -12,6 +12,7 @@ namespace {
 std::array<std::atomic<SHORT>, 256> physical{};
 HWND window = nullptr;
 bool searching = true;
+bool pad_blocking = false;
 int letters = 0;
 int releases = 0;
 int bad_flags = 0;
@@ -27,6 +28,13 @@ BOOL WINAPI test_module(DWORD flags, LPCWSTR name, HMODULE* module)
     if (!flags && name && std::wcscmp(name, L"xinput1_4.dll") == 0)
         name = L"native_keyboard_fixture.dll";
     return GetModuleHandleExW(flags, name, module);
+}
+
+HMODULE WINAPI test_module_handle(LPCWSTR name)
+{
+    if (name && std::wcscmp(name, L"xinput1_4.dll") == 0)
+        name = L"native_keyboard_fixture.dll";
+    return GetModuleHandleW(name);
 }
 
 struct ImportPatch {
@@ -101,6 +109,14 @@ void search_script()
         WAIT(0);
     }
 }
+
+void pad_block_script()
+{
+    while (pad_blocking) {
+        blockGameInput(VH_BLOCK_PAD_NAV);
+        WAIT(0);
+    }
+}
 }
 
 int test_vicehook_keyboard_search()
@@ -131,8 +147,22 @@ int test_vicehook_keyboard_search()
     const auto proc = GetProcAddress(fixture.module, "driver_thread_id");
     DWORD (WINAPI* driver_thread)() = nullptr;
     std::memcpy(&driver_thread, &proc, sizeof(proc));
-    ImportPatch keys, focus, modules;
-    if (!driver_thread || !modules.install(dll, "GetModuleHandleExW", reinterpret_cast<void*>(&test_module)) ||
+    void (WINAPI* mask_reset)() = nullptr;
+    int (WINAPI* mask_sets)() = nullptr;
+    int (WINAPI* mask_clears)() = nullptr;
+    WORD (WINAPI* mask_value)() = nullptr;
+    const auto p_reset = GetProcAddress(fixture.module, "compat_mask_reset");
+    const auto p_sets = GetProcAddress(fixture.module, "compat_mask_sets");
+    const auto p_clears = GetProcAddress(fixture.module, "compat_mask_clears");
+    const auto p_value = GetProcAddress(fixture.module, "compat_mask_value");
+    std::memcpy(&mask_reset, &p_reset, sizeof(mask_reset));
+    std::memcpy(&mask_sets, &p_sets, sizeof(mask_sets));
+    std::memcpy(&mask_clears, &p_clears, sizeof(mask_clears));
+    std::memcpy(&mask_value, &p_value, sizeof(mask_value));
+    ImportPatch keys, focus, modules, mod_handle;
+    if (!driver_thread || !mask_reset || !mask_sets || !mask_clears || !mask_value ||
+        !modules.install(dll, "GetModuleHandleExW", reinterpret_cast<void*>(&test_module)) ||
+        !mod_handle.install(dll, "GetModuleHandleW", reinterpret_cast<void*>(&test_module_handle)) ||
         !keys.install(dll, "GetAsyncKeyState", reinterpret_cast<void*>(&physical_key)) ||
         !focus.install(dll, "GetForegroundWindow", reinterpret_cast<void*>(&foreground)))
         return 1;
@@ -183,6 +213,28 @@ int test_vicehook_keyboard_search()
         scriptUnregister(module);
         tick();
     }
+    // Continuous per-frame VH_BLOCK_PAD_NAV must hold the compat suppress mask
+    // steady without dropping to 0 between ticks (prevents XInputGetStateEx tap
+    // chatter / runaway menu scroll in Kerosene), then release once when stopped.
+    mask_reset();
+    pad_blocking = true;
+    const auto pad_module = reinterpret_cast<HMODULE>(&pad_block_script);
+    scriptRegister(pad_module, &pad_block_script);
+    for (int i = 0; i < 5; ++i)
+        tick();
+    check(mask_value() == 0x300Fu);
+    check(mask_sets() == 1);
+    check(mask_clears() == 0);
+    pad_blocking = false;
+    tick(); // fiber exits without calling blockGameInput(VH_BLOCK_PAD_NAV)
+    tick(); // next tick observes no VH_BLOCK_PAD_NAV and releases suppression once
+    check(mask_value() == 0u);
+    check(mask_clears() == 1);
+    tick();
+    check(mask_clears() == 1);
+    scriptUnregister(pad_module);
+    tick();
+
     for (int i = 0; i < 500 && !driver_thread(); ++i)
         Sleep(2);
     check(driver_thread() && driver_thread() != GetCurrentThreadId());

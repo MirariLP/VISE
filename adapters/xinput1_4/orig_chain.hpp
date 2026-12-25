@@ -34,6 +34,7 @@ inline constexpr const char* kViseXInputExportNames[] = {
     "vise_xinput_set_virtual_pad_mode",
     "vise_xinput_get_virtual_pad_mode",
     "vise_xinput_set_compat_suppress_mask",
+    "vise_xinput_get_compat_suppress_mask",
     "vise_xinput_get_compat_state",
     "vise_xinput_get_chain_state",
 };

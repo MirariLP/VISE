@@ -173,6 +173,7 @@ struct ViceHookRuntime {
     std::shared_future<vise::compat::PartCatalog> parts;
     WORD pad_keys = 0;
     std::atomic<uint32_t> input_block_flags{0u};
+    std::atomic<bool> pad_nav_suppressed{false};
     // Release-stored after the flag / blocked-key bit, so a reader that acquires
     // this timestamp also sees that write. Not cleared on the tick: a stalled
     // tick must expire through the 500 ms check, not wipe a call that just landed.
@@ -585,12 +586,19 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     rt.overlay.commit_frame();
     submit_raster_frame(rt);
     const auto raster_done = std::chrono::steady_clock::now();
-    if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
-        vise::compat::block_vicehook_pad_navigation(false);
+    const uint32_t prev_block = rt.input_block_flags.exchange(0u, std::memory_order_acq_rel);
     for (auto& key : rt.blocked_keys)
         key.store(false, std::memory_order_relaxed);
-    if (const uint32_t owner_block = input_owner_top_block(); owner_block != 0u)
+    const uint32_t owner_block = input_owner_top_block();
+    if (owner_block != 0u)
         blockGameInput(owner_block);
+    // Keep xinput pad-nav suppression continuous while a script or input owner
+    // re-arms VH_BLOCK_PAD_NAV each frame; dropping it before fibers run would
+    // flicker XInputGetStateEx every frame and trigger false button edges.
+    if (((prev_block | owner_block) & VH_BLOCK_PAD_NAV) == 0u &&
+        rt.pad_nav_suppressed.exchange(false, std::memory_order_acq_rel)) {
+        vise::compat::block_vicehook_pad_navigation(false);
+    }
 
     const vise_host_api_v1* host = nullptr;
     vise_vh_compat_services_v1 services{};
@@ -1585,7 +1593,8 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
         rec->running_fiber = nullptr;
     }
     rt.keyboard_block_armed_ms.store(0u, std::memory_order_relaxed);
-    if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
+    rt.input_block_flags.store(0u, std::memory_order_release);
+    if (rt.pad_nav_suppressed.exchange(false, std::memory_order_acq_rel))
         vise::compat::block_vicehook_pad_navigation(false);
     rt.overlay.clear_all();
     rt.key_down_state.fill(false);
@@ -1931,11 +1940,13 @@ VH_API void blockGameInput(uint32_t what)
         masked |= VH_BLOCK_MOUSE;
     if ((masked & VH_BLOCK_KEYBOARD) != 0u)
         ensure_keyboard_hooks();
-    const uint32_t previous = rt.input_block_flags.fetch_or(masked, std::memory_order_acq_rel);
+    rt.input_block_flags.fetch_or(masked, std::memory_order_acq_rel);
     if ((masked & VH_BLOCK_KEYBOARD) != 0u)
         rt.keyboard_block_armed_ms.store(GetTickCount64(), std::memory_order_release);
-    if ((masked & VH_BLOCK_PAD_NAV) != 0u && (previous & VH_BLOCK_PAD_NAV) == 0u)
+    if ((masked & VH_BLOCK_PAD_NAV) != 0u &&
+        !rt.pad_nav_suppressed.exchange(true, std::memory_order_acq_rel)) {
         vise::compat::block_vicehook_pad_navigation(true);
+    }
 }
 
 VH_API BOOL getPadState(VhPad* out)

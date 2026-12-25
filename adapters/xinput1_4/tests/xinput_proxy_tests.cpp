@@ -421,6 +421,7 @@ int main(int argc, char** argv)
     SetSuppressMaskFn set_compat_suppress_mask = nullptr;
     XInputGetStateFn get_compat_state = nullptr;
     GetSuppressMaskFn get_suppress_mask = nullptr;
+    GetSuppressMaskFn get_compat_suppress_mask = nullptr;
     GetRawStateFn get_raw_state = nullptr;
     SetVirtualPadFn set_virtual_pad = nullptr;
     HasPhysicalPadFn has_physical_pad = nullptr;
@@ -436,6 +437,7 @@ int main(int argc, char** argv)
         !resolve_export(proxy.handle, "XInputGetAudioDeviceIds", get_audio) ||
         !resolve_export(proxy.handle, "vise_xinput_set_suppress_mask", set_suppress_mask) ||
         !resolve_export(proxy.handle, "vise_xinput_set_compat_suppress_mask", set_compat_suppress_mask) ||
+        !resolve_export(proxy.handle, "vise_xinput_get_compat_suppress_mask", get_compat_suppress_mask) ||
         !resolve_export(proxy.handle, "vise_xinput_get_compat_state", get_compat_state) ||
         !resolve_export(proxy.handle, "vise_xinput_get_suppress_mask", get_suppress_mask) ||
         !resolve_export(proxy.handle, "vise_xinput_get_raw_state", get_raw_state) ||
@@ -682,6 +684,11 @@ int main(int argc, char** argv)
         // 5. Suppress mask: partial button mask vs full 0xFFFF suppression (sticks + triggers zeroed).
         if (get_suppress_mask() != 0u)
             return fail("initial suppress mask must be 0");
+        if (get_compat_suppress_mask() != 0u)
+            return fail("initial compat suppress mask must be 0");
+        XInputStateRaw st_raw{};
+        if (get_raw_state(0u, &st_raw) != ERROR_DEVICE_NOT_CONNECTED)
+            return fail("vise_xinput_get_raw_state must never expose the synthetic virtual pad");
 
         const std::uint32_t pkt_before_mask = st2.dwPacketNumber;
         set_suppress_mask(kMenuSuppressMask);
@@ -703,9 +710,12 @@ int main(int argc, char** argv)
         if (get_state(0u, &st_partial) != ERROR_SUCCESS || st_partial.Gamepad.wButtons != 0 ||
             get_compat_state(0u, &compat) != ERROR_SUCCESS ||
             compat.Gamepad.wButtons != full_pad.wButtons ||
-            get_suppress_mask() != kMenuSuppressMask)
+            get_suppress_mask() != kMenuSuppressMask ||
+            get_compat_suppress_mask() != kBtnY)
             return fail("ViceHook input mask must compose with UI capture and leave pad reads unblocked");
         set_compat_suppress_mask(0u);
+        if (get_compat_suppress_mask() != 0u)
+            return fail("clearing compat suppress mask must return 0");
 
         set_suppress_mask(0xFFFFu);
         if (get_suppress_mask() != 0xFFFFu)

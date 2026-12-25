@@ -960,6 +960,11 @@ void WINAPI vise_proxy_set_compat_suppress_mask(std::uint16_t mask)
         g_suppress_epoch.fetch_add(1u, std::memory_order_release);
 }
 
+std::uint32_t __cdecl vise_proxy_get_compat_suppress_mask(void)
+{
+    return static_cast<std::uint32_t>(g_compat_suppress_button_mask.load(std::memory_order_acquire));
+}
+
 DWORD WINAPI vise_proxy_get_compat_state(DWORD index, void* state)
 {
     if (g_detaching.load(std::memory_order_acquire))

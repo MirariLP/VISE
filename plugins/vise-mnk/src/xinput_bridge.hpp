@@ -70,6 +70,8 @@ public:
             GetProcAddress(mod, "vise_xinput_has_physical_pad"));
         get_suppress_mask_ = reinterpret_cast<GetSuppressMaskFn>(
             GetProcAddress(mod, "vise_xinput_get_suppress_mask"));
+        get_compat_suppress_mask_ = reinterpret_cast<GetSuppressMaskFn>(
+            GetProcAddress(mod, "vise_xinput_get_compat_suppress_mask"));
         set_virtual_pad_mode_ = reinterpret_cast<SetVirtualPadModeFn>(
             GetProcAddress(mod, "vise_xinput_set_virtual_pad_mode"));
         get_raw_state_ = reinterpret_cast<GetRawStateFn>(
@@ -121,6 +123,18 @@ public:
             return 0u;
         }
         return get_suppress_mask_();
+    }
+
+    [[nodiscard]] std::uint32_t compat_suppress_mask() const noexcept {
+        std::lock_guard lock(mutex_);
+        if (!is_module_alive_locked()) {
+            attached_.store(false, std::memory_order_release);
+            return 0u;
+        }
+        if (get_compat_suppress_mask_ == nullptr) {
+            return 0u;
+        }
+        return get_compat_suppress_mask_();
     }
 
     // Merge mode (true): while a real pad is on slot 0, the proxy adds the virtual
@@ -192,6 +206,7 @@ private:
         set_virtual_pad_ = nullptr;
         has_physical_pad_ = nullptr;
         get_suppress_mask_ = nullptr;
+        get_compat_suppress_mask_ = nullptr;
         set_virtual_pad_mode_ = nullptr;
         get_raw_state_ = nullptr;
         attached_.store(false, std::memory_order_release);
@@ -205,6 +220,7 @@ private:
     SetVirtualPadFn set_virtual_pad_ = nullptr;
     HasPhysicalPadFn has_physical_pad_ = nullptr;
     GetSuppressMaskFn get_suppress_mask_ = nullptr;
+    GetSuppressMaskFn get_compat_suppress_mask_ = nullptr;
     SetVirtualPadModeFn set_virtual_pad_mode_ = nullptr;
     GetRawStateFn get_raw_state_ = nullptr;
     bool merge_wanted_ = false;

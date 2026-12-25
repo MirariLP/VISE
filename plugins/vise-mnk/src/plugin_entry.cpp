@@ -492,10 +492,11 @@ void poll_thread_main(MnkRuntime* rt) {
         const bool xinput_physical_pad = has_xinput_physical_pad(*rt);
         rt->xinput_physical_pad_detected.store(xinput_physical_pad, std::memory_order_release);
         const bool physical_pad = xinput_physical_pad || sdl_physical_pad;
-        // Check core ABI 1.2 menu_open first; also fall back to XInput suppress mask and
-        // vise-menu's extension table for older hosts.
+        // Check core ABI 1.2 menu_open first; also fall back to XInput suppress masks
+        // (including ViceHook compat menus such as Kerosene) and vise-menu's extension table.
         const bool menu_open = vise::Host(rt->host).is_menu_open() ||
                                (rt->bridge.suppress_mask() != 0u) ||
+                               (rt->bridge.compat_suppress_mask() != 0u) ||
                                rt->menu_reported_open.load(std::memory_order_acquire);
 
         const HWND fg = GetForegroundWindow();

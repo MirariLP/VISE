@@ -23,4 +23,5 @@ EXPORTS
     vise_xinput_set_virtual_pad_mode=vise_proxy_set_virtual_pad_mode
     vise_xinput_get_virtual_pad_mode=vise_proxy_get_virtual_pad_mode
     vise_xinput_set_compat_suppress_mask=vise_proxy_set_compat_suppress_mask
+    vise_xinput_get_compat_suppress_mask=vise_proxy_get_compat_suppress_mask
     vise_xinput_get_compat_state=vise_proxy_get_compat_state

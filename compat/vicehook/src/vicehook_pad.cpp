@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -63,7 +64,11 @@ bool read_xinput(VhPad& combined, bool& active) noexcept
     for (const wchar_t* name : names) {
         const Provider provider(name);
         const auto module = provider.module;
-        auto state = symbol<Read>(module, "vise_xinput_get_compat_state");
+        // Prefer raw physical XInput state so vise-mnk's synthetic virtual pad
+        // never loops keyboard bindings back into ViceHook as gamepad input.
+        auto state = symbol<Read>(module, "vise_xinput_get_raw_state");
+        if (!state)
+            state = symbol<Read>(module, "vise_xinput_get_compat_state");
         if (!state)
             state = symbol<Read>(module, "XInputGetState");
         if (!state)
@@ -96,6 +101,7 @@ bool read_sdl(VhPad& combined, bool& active, int& sdl_type) noexcept
     const auto axis = symbol<int16_t (*)(void*, int)>(module, "SDL_GetGamepadAxis");
     const auto release = symbol<void (*)(void*)>(module, "SDL_free");
     const auto type_of = symbol<int (*)(void*)>(module, "SDL_GetGamepadType");
+    const auto name_of = symbol<const char* (*)(void*)>(module, "SDL_GetGamepadName");
     // Prevent a concurrent close between looking up a borrowed pad and
     // reading its buttons. SDL's joystick lock is recursive.
     const auto lock = symbol<void (*)()>(module, "SDL_LockJoysticks");
@@ -121,6 +127,11 @@ bool read_sdl(VhPad& combined, bool& active, int& sdl_type) noexcept
         auto* device = find(pads[index]);
         if (!device)
             continue;
+        if (name_of) {
+            const char* dev_name = name_of(device);
+            if (dev_name && std::strcmp(dev_name, "VISE Virtual Controller") == 0)
+                continue;
+        }
         VhPad pad{};
         for (int key = 0; key < static_cast<int>(buttons.size()); ++key) {
             if (button(device, key))
