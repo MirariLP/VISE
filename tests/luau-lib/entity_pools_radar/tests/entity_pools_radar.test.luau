@@ -19,8 +19,8 @@ T.test("11_entity_pools_and_radar loads, scans faked entity pools, and emits tel
     T.fake("VISE::_POOL_SNAPSHOT", "i32", 2)
     T.fake_seq("VISE::_POOL_SNAPSHOT_AT", "h", { 1, 2, 10, 20 })
 
-    -- Let at least one scan interval tick run
-    T.wait(250)
+    -- Wait slightly past one SCAN_INTERVAL_SEC (150ms) so exactly one scan runs after fakes are installed
+    T.wait(170)
 
     -- Trigger a telemetry snapshot via event and verify payload + log
     T.clear_events()
