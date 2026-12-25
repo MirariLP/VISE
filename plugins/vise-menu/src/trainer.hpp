@@ -605,7 +605,8 @@ public:
     [[nodiscard]] std::vector<uint32_t> saved_weapon_loadout_snapshot() const;
 
     // Thread-safe recent vehicle spawn history helpers (last 10 spawned vehicles).
-    void record_recent_vehicle_spawn(std::string_view model, std::string_view display_name);
+    void record_recent_vehicle_spawn(std::string_view model, std::string_view display_name,
+                                     uint32_t factory_preset = 0u);
     [[nodiscard]] std::vector<RecentVehicleEntry> recent_vehicle_spawns() const;
 
     // Persistent trainer settings & custom teleport bookmarks (vise-menu-settings.json next to vise-menu.asi).
@@ -1774,6 +1775,8 @@ private:
     std::vector<scarlett::LiveVehiclePreset> live_vehicle_presets_cache_;
     bool live_vehicle_presets_scanned_ = false;
     bool live_vehicle_presets_unlisted_only_ = true;
+    std::string live_vehicle_presets_scope_model_;
+    std::string live_vehicle_presets_scope_display_;
     std::string last_spawned_model_;
     std::vector<uint32_t> cached_weather_hashes_;
     uint32_t cached_protagonist_hash_ = 0u;

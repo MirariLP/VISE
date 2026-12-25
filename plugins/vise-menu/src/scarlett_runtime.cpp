@@ -2851,6 +2851,55 @@ std::vector<LiveVehiclePreset> enumerate_live_vehicle_presets(const natives::Inv
     }
 }
 
+std::vector<LiveVehiclePreset> enumerate_vehicle_presets(const natives::Invoker& inv,
+                                                         vise::NativeHandle vehicle) noexcept {
+    if (!inv.ready() || !vehicle.valid()) {
+        return {};
+    }
+    try {
+        alignas(16) uint64_t buf[8]{};
+        inv.call<void>(natives::hash::GET_POSSIBLE_PRESETS_FOR_VEHICLE, vehicle, buf);
+        const uintptr_t array = static_cast<uintptr_t>(buf[0]);
+        uint32_t header[3]{};
+        if (array < 0x10000u || !safe_read_bytes(array + 0x08u, header, sizeof(header)) ||
+            header[0] == 0u || header[0] > header[1] || header[0] > 4096u ||
+            (header[2] != sizeof(uint32_t) && header[2] != sizeof(uint64_t))) {
+            return {};
+        }
+
+        std::vector<uint32_t> hashes;
+        hashes.reserve(header[0]);
+        if (header[2] == sizeof(uint32_t)) {
+            hashes.resize(header[0]);
+            if (!safe_read_bytes(array + 0x28u, hashes.data(), hashes.size() * sizeof(uint32_t))) {
+                return {};
+            }
+        } else {
+            std::vector<uint64_t> wide(header[0]);
+            if (!safe_read_bytes(array + 0x28u, wide.data(), wide.size() * sizeof(uint64_t))) {
+                return {};
+            }
+            for (const uint64_t v : wide) {
+                hashes.push_back(static_cast<uint32_t>(v));
+            }
+        }
+
+        std::vector<LiveVehiclePreset> raw;
+        raw.reserve(hashes.size());
+        for (const uint32_t preset_hash : hashes) {
+            if (preset_hash == 0u) {
+                continue;
+            }
+            const uint32_t make_item =
+                inv.call<uint32_t>(natives::hash::GET_VEHICLE_PRESET_MAKE_ITEM, preset_hash);
+            raw.push_back(LiveVehiclePreset{preset_hash, make_item});
+        }
+        return normalize_live_vehicle_presets(std::move(raw));
+    } catch (...) {
+        return {};
+    }
+}
+
 std::vector<PaintModItem> enumerate_paint_mod_items(const natives::Invoker& inv) noexcept {
     std::vector<PaintModItem> out;
     if (!inv.ready()) {

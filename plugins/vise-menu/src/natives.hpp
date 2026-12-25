@@ -393,6 +393,7 @@ inline constexpr uint64_t SET_VEHICLE_TYRE_BULLETPROOF       = 0x066BB7701A1F08A
 // Binary-verified 1.0.2.1 Paints, Cosmetics, Window Tint, Mud, Wheels & Convertible Roofs
 inline constexpr uint64_t GET_PURCHASABLE_PAINT_RGB          = 0xCC9674C536710C5CULL; // (u32 modItemHash, i32* r, i32* g, i32* b) -> b (4 -> 1)
 inline constexpr uint64_t APPLY_VEHICLE_PRESET_BY_HASH       = 0x6641A3E95C5A9BCFULL; // (Vehicle, u32 presetHash) -> void (3 -> 0)
+inline constexpr uint64_t GET_POSSIBLE_PRESETS_FOR_VEHICLE   = 0xC16C62D9131B10A7ULL; // (Vehicle, scrArray** outPresets) -> void (3 -> 0)
 inline constexpr uint64_t GET_VEHICLE_PRESET_MAKE_ITEM       = 0xB5F440FBEDEBC47EULL; // (u32 presetHash) -> u32 makeItemHash (1 -> 1)
 inline constexpr uint64_t SET_VEHICLE_MOD_KIT                = 0x3A33F4F946FA55EEULL; // (Vehicle, i32 kitId) -> void (3 -> 0)
 inline constexpr uint64_t GET_VEHICLE_MOD_ITEM_SLOT          = 0xAC7E989CA0303B7AULL; // (u32 modItemHash) -> u32 (1 -> 1)

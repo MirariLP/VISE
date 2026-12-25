@@ -7039,11 +7039,17 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         CHECK(find_row(spawner, "Live Preset Catalog (Runtime)") != nullptr);
         const MenuPage standout = trainer.build_page("veh_standout_variants");
         CHECK(standout.searchable && standout.rows.size() == 81u);
-        CHECK(find_row(standout, "Invetero Coquette D10 (Wrapped 1)") != nullptr);
-        CHECK(find_row(standout, "Gruppe Sechs Stockade") != nullptr);
+        const auto* wrapped_row = find_row(standout, "Invetero Coquette D10 (Wrapped 1)");
+        CHECK(wrapped_row != nullptr && wrapped_row->description.find("coquette4:0x5D4BA9DE") != std::string::npos);
+        const auto* stockade_row = find_row(standout, "Gruppe Sechs Stockade");
+        CHECK(stockade_row != nullptr && stockade_row->description.find("stockade:0x526BC3A0") != std::string::npos);
+        const MenuPage caracara_versions = trainer.build_page("veh_versions_caracara4x4");
+        const auto* caracara_v1 = find_row(caracara_versions, "Caracara 4x4 #1");
+        CHECK(caracara_v1 != nullptr && caracara_v1->description.find("caracara4x4:0x1AF8E89A") != std::string::npos);
         const MenuPage live_presets = trainer.build_page("veh_live_presets");
         CHECK(live_presets.searchable);
         CHECK(find_row(live_presets, "Apply Preset by 0xHash (Current Vehicle)") != nullptr);
+        CHECK(find_row(live_presets, "Scan Current Vehicle Presets") != nullptr);
         CHECK(find_row(live_presets, "Scan Live Vehicle Preset Catalog") != nullptr);
         CHECK(find_row(live_presets, "Unlisted / Standout Presets Only") != nullptr);
         const MenuPage service_page = trainer.build_page("veh_cat_service");
@@ -7051,15 +7057,19 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         CHECK(find_row(service_page, "Stanier G2 Taxi 3") != nullptr);
         const auto* variant_preview = find_row(service_page, "Stanier G2 Taxi 3");
         CHECK(variant_preview && variant_preview->picture.key && variant_preview->picture.badge);
+        CHECK(variant_preview && variant_preview->description.find("stanierg2:0x6A501E37") != std::string::npos);
         const MenuPage military_page = trainer.build_page("veh_cat_military");
         CHECK(military_page.rows.size() == 10u);
         CHECK(find_row(military_page, "Military Patriot 4") != nullptr);
         const MenuPage search_page = trainer.build_page("veh_search");
+        CHECK(search_page.searchable);
+        CHECK(find_row(search_page, "Filter Vehicles (/ or Ctrl+F)") != nullptr);
         CHECK(find_row(search_page, "Police Montagne") != nullptr);
         for (const auto* name : {"Pegassi Tempesta (Black)", "Gruppe Sechs Stockade",
                                  "Del Perro Scorcher (Version 2)", "Invetero Coquette D10 (Wrapped 2)"}) {
             const auto* row = find_row(search_page, name);
-            CHECK(row && row->picture.key && row->picture.badge && row->on_activate);
+            CHECK(row && row->picture.key && row->picture.badge && row->on_activate &&
+                  row->description.find(":0x") != std::string::npos);
         }
         const auto variants = trainer.build_page("weap_cat_variants");
         CHECK(!variants.bindable && variants.searchable && variants.rows.size() == 131u);
@@ -16938,6 +16948,188 @@ void test_npc_spawner_lifecycle_and_safety() {
 
 int run_hover_preview_tests();
 
+void test_vehicle_standout_and_live_presets_454() {
+    using namespace vise_menu;
+    struct MockManagedU32Array {
+        uint64_t vtable = 0u;
+        uint32_t count = 0u;
+        uint32_t capacity = 0u;
+        uint32_t stride = sizeof(uint32_t);
+        uint32_t pad0 = 0u;
+        uint64_t pad1 = 0u;
+        uint64_t pad2 = 0u;
+        uint32_t items[8]{};
+    };
+    static_assert(offsetof(MockManagedU32Array, count) == 0x08u);
+    static_assert(offsetof(MockManagedU32Array, capacity) == 0x0Cu);
+    static_assert(offsetof(MockManagedU32Array, stride) == 0x10u);
+    static_assert(offsetof(MockManagedU32Array, items) == 0x28u);
+
+    struct PresetMockHost {
+        vise::NativeHandle ped{0x1111u, 0x2222u};
+        vise::NativeHandle veh{0x3333u, 0x4444u};
+        uint64_t veh_model = natives::model_hash64("caracara4x4");
+        MockManagedU32Array preset_array{};
+        std::vector<std::pair<uint64_t, uint32_t>> applied_presets;
+        int get_possible_calls = 0;
+
+        static void VISE_CALL log_fn(void*, vise_log_level_t, vise_str_view_t) noexcept {}
+        static vise_status_t VISE_CALL query_cap_fn(void*, vise_str_view_t name, int32_t* out) noexcept {
+            if (!out) return VISE_ERR_INVALID_ARG;
+            *out = (std::string_view(name.data, name.len) == "natives") ? 1 : 0;
+            return VISE_OK;
+        }
+        static vise_status_t VISE_CALL invoke_fn(void* user, uint64_t hash, vise_native_ctx_v1* nc) noexcept {
+            auto* st = static_cast<PresetMockHost*>(user);
+            if (!st || !nc) return VISE_ERR_INVALID_ARG;
+            nc->return_count = 0u;
+            auto ret_u64 = [&](uint64_t v) { nc->returns[0] = v; nc->return_count = 1u; };
+            auto ret_handle = [&](vise::NativeHandle h) {
+                nc->returns[0] = h.lo;
+                nc->returns[1] = h.hi;
+                nc->return_count = 2u;
+            };
+            switch (hash) {
+                case natives::hash::GET_PLAYER_PED:
+                case natives::hash::PLAYER_PED_ID:
+                    ret_handle(st->ped);
+                    break;
+                case natives::hash::DOES_ENTITY_EXIST:
+                    ret_u64(1u);
+                    break;
+                case natives::hash::GET_VEHICLE_PED_IS_USING:
+                    ret_handle(st->veh);
+                    break;
+                case natives::hash::GET_ENTITY_MODEL:
+                    ret_u64(st->veh_model);
+                    break;
+                case natives::hash::GET_POSSIBLE_PRESETS_FOR_VEHICLE:
+                    ++st->get_possible_calls;
+                    if (nc->arg_count >= 3u) {
+                        auto* out_buf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(nc->args[2]));
+                        if (out_buf) {
+                            out_buf[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&st->preset_array));
+                        }
+                    }
+                    break;
+                case natives::hash::GET_VEHICLE_PRESET_MAKE_ITEM:
+                    if (nc->arg_count >= 1u && static_cast<uint32_t>(nc->args[0]) == 0xCAFEBABEu) {
+                        ret_u64(0x13579BDFu);
+                    } else {
+                        ret_u64(0u);
+                    }
+                    break;
+                case natives::hash::APPLY_VEHICLE_PRESET_BY_HASH:
+                    if (nc->arg_count >= 3u) {
+                        st->applied_presets.emplace_back(nc->args[0], static_cast<uint32_t>(nc->args[2]));
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return VISE_OK;
+        }
+    };
+
+    PresetMockHost host{};
+    host.preset_array.count = 3u;
+    host.preset_array.capacity = 8u;
+    host.preset_array.stride = sizeof(uint32_t);
+    host.preset_array.items[0] = 0x1AF8E89Au; // known Caracara 4x4 #1
+    host.preset_array.items[1] = 0xCAFEBABEu; // unlisted standout preset
+    host.preset_array.items[2] = 0xCAFEBABEu; // duplicate to verify normalization
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& r : page.rows) {
+            if (r.label == label) return &r;
+        }
+        return nullptr;
+    };
+
+    vise_host_api_v1 api{};
+    api.size = sizeof(api);
+    api.abi_major = VISE_ABI_MAJOR;
+    api.abi_minor = VISE_ABI_MINOR;
+    api.ctx = &host;
+    api.log = &PresetMockHost::log_fn;
+    api.query_capability = &PresetMockHost::query_cap_fn;
+    api.invoke_native = &PresetMockHost::invoke_fn;
+
+    Trainer trainer;
+    trainer.attach_host(&api);
+
+    // 1. Recent spawns must preserve unlisted model:0xPresetHash entries.
+    trainer.record_recent_vehicle_spawn("caracara4x4", "Vapid Caracara 4x4 [0xCAFEBABE]", 0xCAFEBABEu);
+    {
+        const MenuPage recent = trainer.build_page("veh_recent");
+        const auto* custom_recent = find_row(recent, "Vapid Caracara 4x4 [0xCAFEBABE]");
+        CHECK(custom_recent != nullptr);
+        CHECK(custom_recent && custom_recent->hover_preview.variant == 0xCAFEBABEu);
+        CHECK(custom_recent && custom_recent->description.find("caracara4x4:0xCAFEBABE") != std::string::npos);
+    }
+
+    // 2. Scan Current Vehicle Presets queries _GET_POSSIBLE_PRESETS_FOR_VEHICLE and scopes results.
+    {
+        const MenuPage before = trainer.build_page("veh_live_presets");
+        const auto* scan_cur = find_row(before, "Scan Current Vehicle Presets");
+        CHECK(scan_cur != nullptr && scan_cur->on_activate);
+        scan_cur->on_activate();
+        trainer.on_script_tick(0.016);
+        CHECK(host.get_possible_calls == 1);
+    }
+
+    // Default filter is Unlisted / Standout Presets Only = true -> only 0xCAFEBABE shown.
+    {
+        const MenuPage unlisted = trainer.build_page("veh_live_presets");
+        CHECK(find_row(unlisted, "UNLISTED FOR Vapid Caracara 4x4 (1 / 2)") != nullptr);
+        const auto* found_unlisted = find_row(unlisted, "Runtime Preset 0xCAFEBABE");
+        CHECK(found_unlisted != nullptr && found_unlisted->right_text == "caracara4x4");
+        CHECK(found_unlisted && found_unlisted->description.find("caracara4x4:0xCAFEBABE") != std::string::npos);
+        CHECK(found_unlisted && found_unlisted->description.find("0x13579BDF") != std::string::npos);
+        CHECK(find_row(unlisted, "Caracara 4x4 #1") == nullptr);
+
+        // Verify zh-CN localization covers populated live-preset page cleanly.
+        MenuI18n zh_i18n;
+        zh_i18n.set_language("zh-CN");
+        MenuPage localized = unlisted;
+        localize_menu_page(localized, zh_i18n);
+        for (const auto& row : localized.rows) {
+            if (!row.description.empty()) {
+                const bool has_utf8 = std::any_of(row.description.begin(), row.description.end(),
+                                                  [](unsigned char c) { return c >= 0xE0u; });
+                CHECK(has_utf8);
+            }
+        }
+
+        // Activating the discovered unlisted preset dispatches APPLY_VEHICLE_PRESET_BY_HASH.
+        found_unlisted->on_activate();
+        trainer.on_script_tick(0.016);
+        CHECK(host.applied_presets.size() == 1u);
+        CHECK(host.applied_presets[0].first == host.veh.lo && host.applied_presets[0].second == 0xCAFEBABEu);
+
+        // Disable unlisted-only filter -> both known factory preset and unlisted preset appear.
+        const auto* toggle = find_row(unlisted, "Unlisted / Standout Presets Only");
+        CHECK(toggle != nullptr && toggle->on_toggle);
+        toggle->on_toggle(false);
+    }
+
+    {
+        const MenuPage all = trainer.build_page("veh_live_presets");
+        CHECK(find_row(all, "PRESETS FOR Vapid Caracara 4x4 (2 / 2)") != nullptr);
+        const auto* known_row = find_row(all, "Caracara 4x4 #1");
+        CHECK(known_row != nullptr && known_row->description.find("caracara4x4:0x1AF8E89A") != std::string::npos);
+        CHECK(find_row(all, "Runtime Preset 0xCAFEBABE") != nullptr);
+
+        // Apply Preset by 0xHash text input dispatches APPLY_VEHICLE_PRESET_BY_HASH directly.
+        const auto* input = find_row(all, "Apply Preset by 0xHash (Current Vehicle)");
+        CHECK(input != nullptr && input->on_text_submit);
+        input->on_text_submit("0x1AF8E89A");
+        trainer.on_script_tick(0.016);
+        CHECK(host.applied_presets.size() == 2u);
+        CHECK(host.applied_presets[1].first == host.veh.lo && host.applied_presets[1].second == 0x1AF8E89Au);
+    }
+}
+
 int main() {
     // No PE at this address. The runtime must use Core's patched image directly.
     constexpr uintptr_t host_base = 0x170000000ull;
@@ -17011,6 +17203,7 @@ int main() {
     test_pause_quit_row_registration_and_toggle();
     test_world_chaos_menu();
     test_npc_spawner_lifecycle_and_safety();
+    test_vehicle_standout_and_live_presets_454();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

@@ -524,6 +524,13 @@ struct LiveVehiclePreset {
     const natives::Invoker& inv,
     size_t max_entries = 8192u) noexcept;
 
+// Queries VEHICLE::_GET_POSSIBLE_PRESETS_FOR_VEHICLE (0xC16C62D9131B10A7) for a live
+// vehicle handle, returning normalized presets valid for that model (including any
+// unlisted/story presets in g_VehiclePresetCatalog). Offline-safe.
+[[nodiscard]] std::vector<LiveVehiclePreset> enumerate_vehicle_presets(
+    const natives::Invoker& inv,
+    vise::NativeHandle vehicle) noexcept;
+
 // ---------------------------------------------------------------------------
 // Verified 1.0.2.1 Radio & AnimPostFX Hashes
 // ---------------------------------------------------------------------------

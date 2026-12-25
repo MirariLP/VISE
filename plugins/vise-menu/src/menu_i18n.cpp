@@ -1270,6 +1270,33 @@ std::string zh_menu_fields(std::string_view key) {
     if (auto x = between("", " | Spawn standout vehicle variant."); !x.empty()) {
         return std::string(x) + " · 生成此特色载具变体。";
     }
+    if (auto x = between("", " | Apply variant preset to your current vehicle."); !x.empty()) {
+        return std::string(x) + " · 将此特色变体预设应用到当前载具。";
+    }
+    if (auto x = between("", " | Apply factory preset to your current vehicle."); !x.empty()) {
+        return std::string(x) + " · 将此原厂预设应用到当前载具。";
+    }
+    if (auto x = between("", " | Apply to your current vehicle via _APPLY_VEHICLE_PRESET_BY_HASH."); !x.empty()) {
+        return std::string(x) + " · 通过 _APPLY_VEHICLE_PRESET_BY_HASH 应用到当前载具。";
+    }
+    if (auto x = between("", " | Unlisted runtime preset; apply to your current vehicle."); !x.empty()) {
+        return std::string(x) + " · 未收录运行时预设；应用到当前载具。";
+    }
+    if (auto x = between("", " | Unlisted preset for current vehicle; apply now or use in Spawn by Name / 0xHash."); !x.empty()) {
+        return std::string(x) + " · 当前载具的未收录预设；立即应用或用于“按模型名或哈希生成”。";
+    }
+    if (auto x = between("UNLISTED FOR ", ")"); !x.empty()) {
+        return "当前载具未收录预设：" + std::string(x) + ")";
+    }
+    if (auto x = between("PRESETS FOR ", ")"); !x.empty()) {
+        return "当前载具预设：" + std::string(x) + ")";
+    }
+    if (auto x = between("UNLISTED RUNTIME PRESETS (", ")"); !x.empty()) {
+        return "未收录运行时预设 (" + std::string(x) + ")";
+    }
+    if (auto x = between("ALL LIVE PRESETS (", ")"); !x.empty()) {
+        return "全部实时预设 (" + std::string(x) + ")";
+    }
     if (auto x = between("STANDOUT & NAMED VARIANTS (", ")"); !x.empty()) {
         return "特色与命名变体 (" + std::string(x) + ")";
     }
@@ -2093,8 +2120,17 @@ std::string translate_zh_cn_dynamic(std::string_view key) {
         return "获取“" + localized(key.substr(acquire.size(), key.size()-acquire.size()-via.size())) + "”，若已拥有则直接装备。";
     if (key.starts_with("Spawn '") && key.ends_with("stars/unstars."))
         return "生成载具 " + std::string(key.substr(7, key.find("'",7)-7)) + "。左右键、F7 或手柄 X 键可切换收藏。";
-    if (key.starts_with("Spawn '") && key.ends_with("stars/unstars the base model."))
-        return "按原厂预设生成 " + std::string(key.substr(7,key.find("'",7)-7)) + "。左右键、F7 或手柄 X 键可收藏基础车型。";
+    if (key.ends_with("stars/unstars the base model.")) {
+        if (const auto sep = key.find(" | Spawn '"); sep != std::string_view::npos) {
+            const auto code = key.substr(0u, sep);
+            const auto model_start = sep + std::string_view(" | Spawn '").size();
+            const auto model_end = key.find('\'', model_start);
+            const auto model = model_end != std::string_view::npos ? key.substr(model_start, model_end - model_start) : std::string_view{};
+            return std::string(code) + " · 按预设生成 " + std::string(model) + "。左右键、F7 或手柄 X 键可收藏基础车型。";
+        }
+        if (key.starts_with("Spawn '"))
+            return "按原厂预设生成 " + std::string(key.substr(7,key.find("'",7)-7)) + "。左右键、F7 或手柄 X 键可收藏基础车型。";
+    }
     if (key.starts_with("Filter all ") && key.ends_with("type, or favorites."))
         return "按首字母、品牌、类型或收藏状态筛选全部载具配置。";
     for (const auto& [prefix, zh] : {std::pair{"Starred ", "已收藏："}, {"Unstarred ", "已取消收藏："},
