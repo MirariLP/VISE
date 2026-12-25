@@ -333,6 +333,20 @@ endif()
 add_test(NAME vise.core.overlay_hdr COMMAND vise_overlay_hdr_tests)
 set_tests_properties(vise.core.overlay_hdr PROPERTIES TIMEOUT 15)
 
+add_executable(vise_sdk_builtins_tests
+    sdk_builtins_tests.cpp
+)
+target_include_directories(vise_sdk_builtins_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+target_link_libraries(vise_sdk_builtins_tests PRIVATE vise::offline_core)
+target_compile_features(vise_sdk_builtins_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_sdk_builtins_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_sdk_builtins_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.sdk_builtins COMMAND vise_sdk_builtins_tests)
+set_tests_properties(vise.core.sdk_builtins PROPERTIES TIMEOUT 15)
+
 if(WIN32)
     add_executable(vise_mapped_image_tests mapped_image_tests.cpp)
     target_include_directories(vise_mapped_image_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
@@ -402,6 +416,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_vehicle_mod_shop_tests
     vise_pose_weapon_natives_tests
     vise_overlay_hdr_tests
+    vise_sdk_builtins_tests
     vise_mod_package_tests
 )
 if(TARGET vise_mapped_image_tests)

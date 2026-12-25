@@ -1,4 +1,9 @@
 #include <vise.hpp>
+#include <vise_builtins.hpp>
+
+static_assert(vise::runtime::game_image_base_hash != 0u);
+static_assert(vise::subtitle::show_native_hash != 0u);
+static_assert(vise::spawn::create_result_hash != 0u);
 
 namespace {
 
