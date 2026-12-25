@@ -3562,11 +3562,13 @@ void test_1021_native_abi_fixes() {
                 CHECK(count_add_cash() >= 5u); // 2 reads, take, give, rollback
                 mock.add_cash_fail_give_pathset = 0u;
 
-                // Live Diagnostics shows the balances after the slow refresh.
+                // Live Diagnostics shows the balances once the menu is open.
+                trainer.set_menu_input_state(true, false);
                 for (int i = 0; i < 16; ++i) trainer.on_script_tick(0.016);
                 const MenuPage diag_page = trainer.build_page("misc_diagnostics");
                 const MenuRow* cash_diag = find_row(diag_page, "Cash (Wallet / Bank / Stash)");
                 CHECK(cash_diag != nullptr && cash_diag->right_text == "$32,500 / $230,000 / $45,000");
+                trainer.set_menu_input_state(false, false);
             }
         }
 
@@ -5989,6 +5991,39 @@ void test_round2_zones_vehicle_bodyguards_and_luau() {
     };
 
     // 3a. Live HUD & Diagnostics zone/street/road telemetry.
+    // Road and cash lookups stay idle while the menu is closed. 40 ticks cover
+    // more than two slow refreshes (one every 15 ticks).
+    auto count_diag_lookups = [&]() {
+        std::size_t n = 0u;
+        for (const auto& c : mock.calls) {
+            if (c.hash == natives::hash::PATH_GET_STREET_NAME_AT_COORD ||
+                c.hash == natives::hash::PATH_IS_POINT_ON_ROAD ||
+                c.hash == natives::hash::PATH_GET_NTH_CLOSEST_NODE_ID_HDG ||
+                c.hash == natives::hash::PATH_GET_ROAD_NODE_SPEED_LIMIT ||
+                c.hash == natives::hash::VISE_ADD_CASH) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    for (int i = 0; i < 40; ++i) {
+        trainer.on_script_tick(0.016);
+    }
+    CHECK(count_diag_lookups() == 0u);
+    CHECK(find_last_call(natives::hash::GET_PLAYER_CHARACTER_HASH) != nullptr); // cheap reads go on
+
+    // Opening the menu refreshes them on the next tick.
+    trainer.set_menu_input_state(true, false);
+    trainer.on_script_tick(0.016);
+    CHECK(count_diag_lookups() == 7u); // 3 cash buckets + 4 road reads
+
+    trainer.set_menu_input_state(false, false);
+    mock.calls.clear();
+    for (int i = 0; i < 40; ++i) {
+        trainer.on_script_tick(0.016);
+    }
+    CHECK(count_diag_lookups() == 0u);
+
     const HudState hud = trainer.hud_snapshot();
     const LiveDiagnosticsSnapshot diag = trainer.diagnostics_snapshot();
     CHECK(!hud.zone_name.empty());

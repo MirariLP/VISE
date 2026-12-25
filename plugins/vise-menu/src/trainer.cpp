@@ -1722,10 +1722,11 @@ void Trainer::on_script_tick(double dt_seconds) {
     advance_story_flow_status();
     sample_core_stats_tick(ped, dt);
     apply_training_levels_tick(ped, dt);
+    // Before the sections are recorded, so the profiler counts its natives too.
+    update_hud_snapshot(ped);
     perf_profiler_.record_section(PerfSection::MissionsAnimsHud, elapsed_ms_since(misc_hud_t0));
 
     perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
-    update_hud_snapshot(ped);
 }
 
 void Trainer::stop_noclip_unconditionally(vise::NativeHandle target, vise::NativeHandle ped) {
@@ -7829,6 +7830,27 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
             natives::hash::GET_PLAYER_CHARACTER_HASH, static_cast<int32_t>(0));
         radio_hash = inv_.call<uint32_t>(natives::hash::GET_PLAYER_RADIO_STATION_HASH);
         protag_name = scarlett::protagonist_name_from_hash(char_hash);
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (char_hash != 0u && char_hash != cached_protagonist_hash_) {
+                wardrobe_inventory_loaded_ = false;
+                wardrobe_owned_map_.clear();
+                wardrobe_is_male_ = (char_hash != scarlett::kPersCharLucia);
+            }
+            cached_protagonist_hash_ = char_hash;
+            cached_radio_station_hash_ = radio_hash;
+            cached_player_model_hash_ = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, ped);
+            wardrobe_state_.equipped_outfit_hash =
+                inv_.call<uint32_t>(natives::hash::GET_EQUIPPED_OUTFIT_FOR_PED, ped);
+        }
+        // Wardrobe inventory is walked only when that menu is opened.
+        // A protagonist change used to scan up to 8,192 children on this tick.
+    }
+
+    // Only the Live Diagnostics and Zones & Pathfind pages show these. The road
+    // node searches and inventory lookups must not run while the menu is closed.
+    // Opening the menu makes slow_refresh due at once, so the pages start fresh.
+    if (slow_refresh && refresh_diag) {
         // VISE::_ADD_CASH with delta 0 only reads the balance (one inventory lookup, no HUD write).
         wallet_cash = add_cash_native(inv_, scarlett::CashBucket::Wallet, 0);
         bank_cash = add_cash_native(inv_, scarlett::CashBucket::Bank, 0);
@@ -7852,21 +7874,6 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
                 road_speed_mph = raw_mph;
             }
         }
-        {
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            if (char_hash != 0u && char_hash != cached_protagonist_hash_) {
-                wardrobe_inventory_loaded_ = false;
-                wardrobe_owned_map_.clear();
-                wardrobe_is_male_ = (char_hash != scarlett::kPersCharLucia);
-            }
-            cached_protagonist_hash_ = char_hash;
-            cached_radio_station_hash_ = radio_hash;
-            cached_player_model_hash_ = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, ped);
-            wardrobe_state_.equipped_outfit_hash =
-                inv_.call<uint32_t>(natives::hash::GET_EQUIPPED_OUTFIT_FOR_PED, ped);
-        }
-        // Wardrobe inventory is walked only when that menu is opened.
-        // A protagonist change used to scan up to 8,192 children on this tick.
     }
 
     if (!in_veh) {

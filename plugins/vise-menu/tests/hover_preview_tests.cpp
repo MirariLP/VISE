@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <initializer_list>
 #include <cstdio>
 #include <limits>
 #include <numbers>
@@ -485,13 +486,19 @@ void test_ui_and_hud_guard() {
             trainer.on_script_tick(0.050);
         }
     };
-    const auto assert_slow_samples = [&](bool expected) {
-        for (const auto hash : {natives::hash::PATH_GET_STREET_NAME_AT_COORD,
-                                natives::hash::PATH_IS_POINT_ON_ROAD,
-                                natives::hash::PATH_GET_NTH_CLOSEST_NODE_ID_HDG,
-                                natives::hash::GET_NUM_LAW_PURSUERS, natives::hash::GET_ATTRIBUTE_RANK}) {
+    const auto assert_hashes = [&](bool expected, std::initializer_list<uint64_t> hashes) {
+        for (const auto hash : hashes) {
             CHECK((mock.calls[hash] > 0) == expected);
         }
+    };
+    const auto path_hashes = {natives::hash::PATH_GET_STREET_NAME_AT_COORD,
+                              natives::hash::PATH_IS_POINT_ON_ROAD,
+                              natives::hash::PATH_GET_NTH_CLOSEST_NODE_ID_HDG};
+    const auto gameplay_hashes = {natives::hash::GET_NUM_LAW_PURSUERS,
+                                  natives::hash::GET_ATTRIBUTE_RANK};
+    const auto assert_slow_samples = [&](bool expected) {
+        assert_hashes(expected, path_hashes);
+        assert_hashes(expected, gameplay_hashes);
     };
     mock.cutscene = true;
     clear_sample();
@@ -511,7 +518,14 @@ void test_ui_and_hud_guard() {
     mock.ped_exists = true;
     mock.calls.clear();
     trainer.on_script_tick(0.050);
-    assert_slow_samples(true); // The refresh stays due throughout the transition.
+    // Law and core-stat samples still run. Road lookups stay skipped while closed.
+    assert_hashes(false, path_hashes);
+    assert_hashes(true, gameplay_hashes);
+    ui.set_open(true);
+    publish();
+    mock.calls.clear();
+    trainer.on_script_tick(0.050);
+    assert_hashes(true, path_hashes);
     trainer.shutdown_restore();
     trainer.detach_host();
 }
