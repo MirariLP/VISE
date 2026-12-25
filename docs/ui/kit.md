@@ -259,9 +259,51 @@ function on a key, which suits a list: it has no screen to open.
 Menu buttons are read through the game's own control actions, so any pad the
 game reads works, PlayStation pads included. The hints show the names for the
 device used last. `UI.input.bind("accept", { "RETURN", "SPACE" })` changes the
-keys of an action. While a screen is open the game's own actions (walking,
-shooting, the phone, the camera ...) are switched off, until the menu buttons
-are let go after it closes.
+keys of an action.
+
+### Blocking the game under a menu
+
+`UI.menu()`, `UI.pause`, `UI.page`, `UI.alert`, `UI.wheel` and `UI.keyboard`
+already switch the game's own actions off while they are open. On the first
+tick with natives, `ui_kit_game` installs a block: each tick `UI.tick` calls
+`UI.input.block_game()`, which calls `PAD::DISABLE_CONTROL_ACTION` on pad 0
+for the gameplay hashes in that file's `BLOCK` list (walk, sprint, jump,
+attack, aim, weapons, phone, camera, vehicle, context and the rest of that
+list). The third argument is `false`. The block stays on after the screen
+closes until every menu button (`accept`, `back`, `alt`, `extra`, the four
+directions, `tab_left`, `tab_right`) has been let go, so the closing press
+does not reach the game.
+
+`UI.busy()` is true while any menu, page or alert is on the stack. It goes
+false as soon as the last one closes, even if the button-release hold is
+still running. To stop an action the list does not cover, call
+`PAD::DISABLE_CONTROL_ACTION(0, hash, true)` every tick while `UI.busy()` is
+true (`true` also disables the related actions; the kit's own list passes
+`false`):
+
+```lua
+vise.on_tick(function(dt)
+    UI.tick(dt)
+    if UI.busy() then
+        vise.native.call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, hash, true)
+    end
+end)
+```
+
+`PAD::DISABLE_ALL_CONTROL_ACTIONS(0)` locks every control on pad 0, including
+the ones the kit reads. Use it only when your screen reads the keyboard or
+XInput, or turn the menu actions back on the same tick. Call it from your
+tick, after `UI.tick`.
+
+A screen that is not a kit menu calls `UI.input.block_game()` itself, once
+per tick, for as long as it should own those actions. A hold prompt does the
+same only while its button is held, with `block = true`:
+
+```lua
+UI.hold("extra", "Hold to Drop the Cargo", { time = 1.5, block = true, on_done = drop })
+```
+
+`block` does nothing while the prompt is only showing.
 
 Every script has its own copy of the kit. When one opens a screen it says so on
 the `vise.ui_kit.focus` event and the others close theirs: the newest screen
