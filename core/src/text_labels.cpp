@@ -1,8 +1,10 @@
 #include <vise/text_labels.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <utility>
 
 #if defined(_WIN32)
@@ -299,9 +301,13 @@ TextLabelWords::TextLabelWords(uint32_t store_kib) noexcept
 }
 
 TextLabelsNative::TextLabelsNative(uint32_t max_overrides, uint32_t store_kib) noexcept
-    : words(store_kib),
-      max_overrides_(std::clamp(max_overrides, text_label_min_overrides, text_label_max_overrides_upper))
+    : words(store_kib)
 {
+    const uint32_t clamped =
+        std::clamp(max_overrides, text_label_min_overrides, text_label_max_overrides_upper);
+    slots_.reset(new (std::nothrow) Override[clamped]{});
+    if (slots_)
+        slot_count_ = clamped;
 }
 
 TextLabelWords::~TextLabelWords() noexcept
@@ -392,6 +398,10 @@ vise_status_t text_label_set_native(void* user, NativeCallContext& ctx) noexcept
         std::lock_guard<std::mutex> guard(native->mutex);
         if (native->disabled.load(std::memory_order_acquire))
             return VISE_ERR_UNAVAILABLE;
+        if (native->overrides().empty()) {
+            ctx.set_return_u64(0u);
+            return VISE_OK;
+        }
 
         const bool overrides_full = !slot_of(*native, label) && !free_slot(*native);
         const std::size_t used_before = native->words.used();

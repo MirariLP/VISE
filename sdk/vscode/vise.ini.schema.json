@@ -128,14 +128,14 @@
         "text_label_max_overrides": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 1024,
+          "maximum": 4096,
           "default": 1024,
           "description": "Maximum active text label overrides shared by all scripts."
         },
         "text_label_store_kib": {
           "type": "integer",
           "minimum": 64,
-          "maximum": 1024,
+          "maximum": 2048,
           "default": 256,
           "description": "Process lifetime text label word storage limit in KiB."
         },

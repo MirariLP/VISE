@@ -389,19 +389,25 @@ class ViseManageTests(unittest.TestCase):
         self.assertEqual(default.config["text_label_max_overrides"], 1024)
         self.assertEqual(default.config["text_label_store_kib"], 256)
         custom = mod.parse_vise_ini_text(
-            "[vise]\ntext_label_max_overrides = 512\ntext_label_store_kib = 128\n"
+            "[vise]\ntext_label_max_overrides = 2048\ntext_label_store_kib = 1536\n"
         )
         self.assertTrue(custom.ok, custom.errors)
-        self.assertEqual(custom.config["text_label_max_overrides"], 512)
-        self.assertEqual(custom.config["text_label_store_kib"], 128)
+        self.assertEqual(custom.config["text_label_max_overrides"], 2048)
+        self.assertEqual(custom.config["text_label_store_kib"], 1536)
 
         clamped = mod.parse_vise_ini_text(
             "[vise]\ntext_label_max_overrides = 0\ntext_label_store_kib = 99999999999999\n"
         )
         self.assertTrue(clamped.ok, clamped.errors)
         self.assertEqual(clamped.config["text_label_max_overrides"], 1)
-        self.assertEqual(clamped.config["text_label_store_kib"], 1024)
+        self.assertEqual(clamped.config["text_label_store_kib"], 2048)
         self.assertEqual(len(clamped.clamped_limits), 2)
+        clamped_high = mod.parse_vise_ini_text(
+            "[vise]\ntext_label_max_overrides = 5000\n"
+        )
+        self.assertTrue(clamped_high.ok, clamped_high.errors)
+        self.assertEqual(clamped_high.config["text_label_max_overrides"], 4096)
+        self.assertEqual(len(clamped_high.clamped_limits), 1)
         bad = mod.parse_vise_ini_text("[vise]\ntext_label_store_kib = 1MiB\n")
         self.assertFalse(bad.ok)
 

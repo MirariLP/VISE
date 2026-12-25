@@ -1691,6 +1691,8 @@ std::string offer_text_labels(const vise::core::TextLabelsHook& hook,
                               vise::core::TextLabelsNative& state,
                               vise::core::NativeRegistry& registry)
 {
+    if (state.overrides().empty())
+        return "override slot pool allocation failed";
     if (!vise::core::resolve_text_labels(hook, image_base, image_size, state.game))
         return "an address lies outside the game";
     const std::pair<const char*, const void*> functions[] = {

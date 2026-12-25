@@ -119,8 +119,8 @@ CORE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "overlay_init_delay_ms": (0, 120000),
 }
 TEXT_LABEL_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
-    "text_label_max_overrides": (1, 1024),
-    "text_label_store_kib": (64, 1024),
+    "text_label_max_overrides": (1, 4096),
+    "text_label_store_kib": (64, 2048),
 }
 ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "tick_hz",

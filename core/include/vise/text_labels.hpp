@@ -44,11 +44,11 @@
 #include <vise/native_registry.hpp>
 #include <vise/profile.hpp>
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string_view>
@@ -165,11 +165,11 @@ struct TextLabelsNative {
     bool logged_overrides_full = false;
     bool logged_store_full = false;
 
-    std::span<Override> overrides() noexcept { return {slots_.data(), max_overrides_}; }
+    std::span<Override> overrides() noexcept { return {slots_.get(), slot_count_}; }
 
 private:
-    const uint32_t max_overrides_;
-    std::array<Override, text_label_max_overrides_upper> slots_{};
+    uint32_t slot_count_ = 0u;
+    std::unique_ptr<Override[]> slots_;
 };
 
 vise_status_t text_label_set_native(void* user, NativeCallContext& ctx) noexcept;

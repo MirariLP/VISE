@@ -452,6 +452,14 @@ bool test_configured_limits()
     CHECK(parsed.config.text_label_store_kib == 65u);
     TextLabelsNative slots{parsed.config.text_label_max_overrides, parsed.config.text_label_store_kib};
     TextLabelsNative store{parsed.config.text_label_max_overrides, parsed.config.text_label_store_kib};
+    const auto raised = parse_core_config(
+        "[vise]\ntext_label_max_overrides = 2048\ntext_label_store_kib = 1536\n");
+    CHECK(raised.ok && raised.error.empty());
+    CHECK(raised.config.text_label_max_overrides == 2048u);
+    CHECK(raised.config.text_label_store_kib == 1536u);
+    TextLabelsNative expanded{
+        raised.config.text_label_max_overrides, raised.config.text_label_store_kib};
+    CHECK(expanded.overrides().size() == 2048u && expanded.words.capacity() == 1536u * 1024u);
     return check_override_slots(slots, 2u) && check_store_cap(store, 65u * 1024u);
 }
 
@@ -462,9 +470,9 @@ bool test_clamped_limits()
     CHECK(low.ok && low.error.empty());
     CHECK(low.config.text_label_max_overrides == 1u && low.config.text_label_store_kib == 64u);
     const auto high = parse_core_config(
-        "[vise]\ntext_label_max_overrides = 999999999999999999999\ntext_label_store_kib = 1025\n");
+        "[vise]\ntext_label_max_overrides = 999999999999999999999\ntext_label_store_kib = 2049\n");
     CHECK(high.ok && high.error.empty());
-    CHECK(high.config.text_label_max_overrides == 1024u && high.config.text_label_store_kib == 1024u);
+    CHECK(high.config.text_label_max_overrides == 4096u && high.config.text_label_store_kib == 2048u);
     const auto invalid = parse_core_config(
         "[vise]\ntext_label_max_overrides = -1\ntext_label_store_kib = 1024KiB\n");
     CHECK(!invalid.ok);
@@ -473,8 +481,8 @@ bool test_clamped_limits()
     CHECK(invalid.config.text_label_max_overrides == 1024u && invalid.config.text_label_store_kib == 256u);
     TextLabelsNative slots{high.config.text_label_max_overrides, high.config.text_label_store_kib};
     TextLabelsNative store{low.config.text_label_max_overrides, low.config.text_label_store_kib};
-    CHECK(slots.words.capacity() == 1024u * 1024u && store.overrides().size() == 1u);
-    return check_override_slots(slots, 1024u) && check_store_cap(store, 64u * 1024u);
+    CHECK(slots.words.capacity() == 2048u * 1024u && store.overrides().size() == 1u);
+    return check_override_slots(slots, 4096u) && check_store_cap(store, 64u * 1024u);
 }
 
 bool test_keep_waits_a_second()
