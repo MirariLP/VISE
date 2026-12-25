@@ -414,6 +414,16 @@ inline constexpr uint64_t get_mod_kit_group_count_hash = 0x56495345564D4743ull; 
 inline constexpr uint64_t get_mod_kit_item_count_hash = 0x56495345564D4943ull;    // "VISEVMIC"
 inline constexpr uint64_t get_mod_kit_item_hash_hash = 0x56495345564D4948ull;     // "VISEVMIH"
 
+inline constexpr uint64_t set_plate_text_hash = 0x5649534556504C53ull;            // "VISEVPLS"
+inline constexpr uint64_t get_plate_text_hash = 0x5649534556504C47ull;            // "VISEVPLG"
+inline constexpr uint64_t get_paint_count_hash = 0x5649534556504E43ull;           // "VISEVPNC"
+inline constexpr uint64_t get_paint_info_at_hash = 0x5649534556504E41ull;         // "VISEVPNA"
+inline constexpr uint64_t get_paint_rgb_hash = 0x5649534556504E52ull;             // "VISEVPNR"
+inline constexpr uint64_t get_preset_count_hash = 0x5649534556505243ull;          // "VISEVPRC"
+inline constexpr uint64_t get_preset_at_hash = 0x5649534556505241ull;             // "VISEVPRA"
+inline constexpr uint64_t get_light_group_count_hash = 0x56495345564C4743ull;     // "VISEVLGC"
+inline constexpr uint64_t get_light_group_at_hash = 0x56495345564C4741ull;        // "VISEVLGA"
+
 enum class PartParamTag : int32_t {
     unknown = 0,
     boolean = 1,
@@ -425,6 +435,11 @@ enum class PartParamTag : int32_t {
 struct VehicleParamInfo {
     uint32_t param_hash = 0u;
     PartParamTag tag = PartParamTag::unknown;
+};
+
+struct PaintInfo {
+    uint32_t hash = 0u;
+    uint32_t rgba = 0u;
 };
 
 // VISE::_GET_VEHICLE_PART_PARAM_F32(vehicle, part_id, param_id) -> float value (nullopt if absent).
@@ -737,6 +752,117 @@ get_mod_kit_item_count(vise::Host host, uint32_t kit_hash, int32_t group_index) 
         call.ctx.return_count < 1u) {
         return std::nullopt;
     }
+    return call.return_u32();
+}
+
+// VISE::_SET_VEHICLE_PLATE_TEXT(vehicle, text) -> bool (1..8 printable ASCII chars).
+[[nodiscard]] inline std::optional<bool> set_plate_text(vise::Host host,
+                                                        vise::NativeHandle vehicle,
+                                                        const char* text) noexcept
+{
+    if (!text)
+        return std::nullopt;
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle) || !vise::builtins::detail::push_cstr(call, text))
+        return std::nullopt;
+    if (host.invoke_native(set_plate_text_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_bool();
+}
+
+// VISE::_GET_VEHICLE_PLATE_TEXT(vehicle, out_buf, out_size) -> bytes written (excluding NUL).
+[[nodiscard]] inline std::optional<int32_t> get_plate_text(vise::Host host,
+                                                           vise::NativeHandle vehicle,
+                                                           char* out_buf,
+                                                           int32_t out_size) noexcept
+{
+    if (!out_buf || out_size < 1)
+        return std::nullopt;
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle) || !vise::builtins::detail::push_ptr(call, out_buf) ||
+        !call.push_i32(out_size)) {
+        return std::nullopt;
+    }
+    if (host.invoke_native(get_plate_text_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+// VISE::_GET_PAINT_COUNT() -> valid g_PaintCatalog entry count (0 if unavailable).
+[[nodiscard]] inline std::optional<int32_t> get_paint_count(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(get_paint_count_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+// VISE::_GET_PAINT_INFO_AT(index) -> { paint_hash, packed_rgba }.
+[[nodiscard]] inline std::optional<PaintInfo> get_paint_info_at(vise::Host host,
+                                                                int32_t index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(index))
+        return std::nullopt;
+    if (host.invoke_native(get_paint_info_at_hash, call) != VISE_OK || call.ctx.return_count < 2u)
+        return std::nullopt;
+    return PaintInfo{call.return_u32(0u), call.return_u32(1u)};
+}
+
+// VISE::_GET_PAINT_RGB(paint_hash) -> packed RGBA u32 (nullopt if not found).
+[[nodiscard]] inline std::optional<uint32_t> get_paint_rgb(vise::Host host,
+                                                           uint32_t paint_hash) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u32(paint_hash))
+        return std::nullopt;
+    if (host.invoke_native(get_paint_rgb_hash, call) != VISE_OK || call.ctx.return_count < 2u ||
+        !call.return_bool(0u)) {
+        return std::nullopt;
+    }
+    return call.return_u32(1u);
+}
+
+// VISE::_GET_VEHICLE_PRESET_COUNT() -> valid g_VehiclePresetCatalog entry count.
+[[nodiscard]] inline std::optional<int32_t> get_preset_count(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(get_preset_count_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+// VISE::_GET_VEHICLE_PRESET_AT(index) -> u32 preset hash (0 if out of range).
+[[nodiscard]] inline std::optional<uint32_t> get_preset_at(vise::Host host, int32_t index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(index))
+        return std::nullopt;
+    if (host.invoke_native(get_preset_at_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_u32();
+}
+
+// VISE::_GET_VEHICLE_LIGHT_GROUP_COUNT() -> g_LightGroupHashesByBitIdx count (0..64).
+[[nodiscard]] inline std::optional<int32_t> get_light_group_count(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(get_light_group_count_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_i32();
+}
+
+// VISE::_GET_VEHICLE_LIGHT_GROUP_AT(bit_index) -> u32 light-group hash (0 if out of range).
+[[nodiscard]] inline std::optional<uint32_t> get_light_group_at(vise::Host host,
+                                                                int32_t bit_index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(bit_index))
+        return std::nullopt;
+    if (host.invoke_native(get_light_group_at_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
     return call.return_u32();
 }
 

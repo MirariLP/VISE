@@ -324,6 +324,51 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345564D4948",
         "signature": "u32,i32,i32->u32",
     },
+    "VISE::_SET_VEHICLE_PLATE_TEXT": {
+        "name": "VISE::_SET_VEHICLE_PLATE_TEXT",
+        "hash": "0x5649534556504C53",
+        "signature": "h,buf->b",
+    },
+    "VISE::_GET_VEHICLE_PLATE_TEXT": {
+        "name": "VISE::_GET_VEHICLE_PLATE_TEXT",
+        "hash": "0x5649534556504C47",
+        "signature": "h,buf,i32->i32",
+    },
+    "VISE::_GET_PAINT_COUNT": {
+        "name": "VISE::_GET_PAINT_COUNT",
+        "hash": "0x5649534556504E43",
+        "signature": "->i32",
+    },
+    "VISE::_GET_PAINT_INFO_AT": {
+        "name": "VISE::_GET_PAINT_INFO_AT",
+        "hash": "0x5649534556504E41",
+        "signature": "i32->u32,u32",
+    },
+    "VISE::_GET_PAINT_RGB": {
+        "name": "VISE::_GET_PAINT_RGB",
+        "hash": "0x5649534556504E52",
+        "signature": "u32->b,u32",
+    },
+    "VISE::_GET_VEHICLE_PRESET_COUNT": {
+        "name": "VISE::_GET_VEHICLE_PRESET_COUNT",
+        "hash": "0x5649534556505243",
+        "signature": "->i32",
+    },
+    "VISE::_GET_VEHICLE_PRESET_AT": {
+        "name": "VISE::_GET_VEHICLE_PRESET_AT",
+        "hash": "0x5649534556505241",
+        "signature": "i32->u32",
+    },
+    "VISE::_GET_VEHICLE_LIGHT_GROUP_COUNT": {
+        "name": "VISE::_GET_VEHICLE_LIGHT_GROUP_COUNT",
+        "hash": "0x56495345564C4743",
+        "signature": "->i32",
+    },
+    "VISE::_GET_VEHICLE_LIGHT_GROUP_AT": {
+        "name": "VISE::_GET_VEHICLE_LIGHT_GROUP_AT",
+        "hash": "0x56495345564C4741",
+        "signature": "i32->u32",
+    },
     "VISE::_POOL_GET_CAPACITY": {
         "name": "VISE::_POOL_GET_CAPACITY",
         "hash": "0x56495345504C4350",

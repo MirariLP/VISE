@@ -43,6 +43,7 @@ add_library(vise_offline_core STATIC
     src/model_outfits.cpp
     src/outfit_items.cpp
     src/vehicle_create.cpp
+    src/vehicle_cosmetics_natives.cpp
     src/vehicle_handling_natives.cpp
     src/vehicle_mod_shop.cpp
     src/vehicle_part_params.cpp
