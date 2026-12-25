@@ -46,6 +46,14 @@ def test_web_assets_exist_and_are_nonempty() -> None:
     assert "getGamepads" in js
     assert "gamepadconnected" in js
     assert "window_toggle_maximize" in js
+    css = (root / "styles.css").read_text(encoding="utf-8")
+    assert "select.ctrl-input {" in css
+    assert "appearance: none;" in css
+    assert "background-position: right 10px center;" in css
+    assert css.index(".ctrl-input {") < css.index(".ctrl-input.ctrl-xs {")
+    assert "margin-right: -0.18em;" in css
+    brand_block = css.split(".brand-sub {")[1].split("/* Center Top Nav")[0]
+    assert "margin-top:" not in brand_block
 
 
 def test_cli_version_and_self_test_subprocess(tmp_path: Path) -> None:
