@@ -518,14 +518,15 @@ void test_ui_and_hud_guard() {
     mock.ped_exists = true;
     mock.calls.clear();
     trainer.on_script_tick(0.050);
-    // Law and core-stat samples still run. Road lookups stay skipped while closed.
+    // Closed menu with no HUD panels skips road, law-pursuer, and core-stat native polling.
     assert_hashes(false, path_hashes);
-    assert_hashes(true, gameplay_hashes);
+    assert_hashes(false, gameplay_hashes);
     ui.set_open(true);
     publish();
     mock.calls.clear();
     trainer.on_script_tick(0.050);
     assert_hashes(true, path_hashes);
+    assert_hashes(true, gameplay_hashes);
     trainer.shutdown_restore();
     trainer.detach_host();
 }

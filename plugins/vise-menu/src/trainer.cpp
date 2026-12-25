@@ -32,6 +32,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -471,6 +472,10 @@ void delete_replaced_morph_ped(const natives::Invoker& inv, vise::NativeHandle p
     if (vk <= 0 || vk > 255) {
         return false;
     }
+    const auto& overlay_in = global_overlay_input_state();
+    if (overlay_in.publisher_active()) {
+        return overlay_in.key_down(vk);
+    }
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
@@ -650,7 +655,264 @@ struct AmmoRefills {
 
 } // namespace
 
+struct TrainerBgIoWorker {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread worker;
+    std::mutex* io_mutex = nullptr;
+    std::atomic<uint64_t> profile_save_gen{0u};
+    bool running = false;
+    bool stop_requested = false;
+    bool json_bridge_enabled = false;
+    bool pending_profile_save = false;
+    uint64_t pending_profile_gen = 0u;
+    uint64_t last_written_profile_gen = 0u;
+    MenuSettingsStore pending_store{};
+    std::vector<std::filesystem::path> pending_removes;
+
+    ~TrainerBgIoWorker() noexcept {
+        stop_and_flush();
+    }
+
+    void bind_io_mutex(std::mutex* m) noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        io_mutex = m;
+    }
+
+    void ensure_started_locked() {
+        if (running || stop_requested) {
+            return;
+        }
+        running = true;
+        worker = std::thread([this]() { run_loop(); });
+    }
+
+    void enable_json_bridge_polling() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (stop_requested) {
+            return;
+        }
+        if (!json_bridge_enabled) {
+            json_bridge_enabled = true;
+            ensure_started_locked();
+            cv.notify_one();
+        }
+    }
+
+    void enqueue_remove(std::filesystem::path path) {
+        if (path.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        if (stop_requested) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            return;
+        }
+        pending_removes.push_back(std::move(path));
+        ensure_started_locked();
+        cv.notify_one();
+    }
+
+    void enqueue_profile_save(MenuSettingsStore store, uint64_t gen) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (stop_requested) {
+            return;
+        }
+        if (!pending_profile_save || gen >= pending_profile_gen) {
+            pending_store = std::move(store);
+            pending_profile_gen = gen;
+            pending_profile_save = true;
+        }
+        ensure_started_locked();
+        cv.notify_one();
+    }
+
+    // Called while the caller holds Trainer::io_mutex_ for a synchronous save_profile().
+    void note_sync_profile_written(uint64_t gen) noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        if (gen > last_written_profile_gen) {
+            last_written_profile_gen = gen;
+        }
+        if (pending_profile_save && pending_profile_gen <= last_written_profile_gen) {
+            pending_profile_save = false;
+        }
+    }
+
+    void reset_for_attach(std::mutex* m) noexcept {
+        stop_and_flush();
+        std::lock_guard<std::mutex> lk(mu);
+        io_mutex = m;
+        stop_requested = false;
+        json_bridge_enabled = false;
+    }
+
+    void stop_and_flush() noexcept {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop_requested = true;
+            json_bridge_enabled = false;
+            cv.notify_all();
+            if (worker.joinable()) {
+                to_join = std::move(worker);
+            }
+            running = false;
+        }
+        if (to_join.joinable()) {
+            try {
+                to_join.join();
+            } catch (...) {
+            }
+        }
+        // Drain any residual work if the worker was never started.
+        drain_pending_once();
+    }
+
+private:
+    void drain_pending_once() noexcept {
+        bool do_save = false;
+        uint64_t save_gen = 0u;
+        MenuSettingsStore store_copy{};
+        std::vector<std::filesystem::path> removes;
+        std::mutex* io_m = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            io_m = io_mutex;
+            if (pending_profile_save) {
+                do_save = true;
+                save_gen = pending_profile_gen;
+                store_copy = std::move(pending_store);
+                pending_profile_save = false;
+            }
+            removes.swap(pending_removes);
+        }
+        if (do_save && io_m != nullptr) {
+            try {
+                std::lock_guard<std::mutex> io_lk(*io_m);
+                bool stale = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (save_gen <= last_written_profile_gen) {
+                        stale = true;
+                    } else {
+                        last_written_profile_gen = save_gen;
+                    }
+                }
+                if (!stale) {
+                    (void)store_copy.save();
+                }
+            } catch (...) {
+            }
+        }
+        for (const auto& p : removes) {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    }
+
+    void run_loop() noexcept {
+        auto next_bridge_poll = std::chrono::steady_clock::now();
+        for (;;) {
+            bool do_save = false;
+            uint64_t save_gen = 0u;
+            MenuSettingsStore store_copy{};
+            std::vector<std::filesystem::path> removes;
+            bool poll_bridge = false;
+            std::mutex* io_m = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                auto has_work = [&]() {
+                    return stop_requested || pending_profile_save || !pending_removes.empty();
+                };
+                if (!has_work()) {
+                    if (json_bridge_enabled) {
+                        cv.wait_until(lk, next_bridge_poll, has_work);
+                    } else {
+                        cv.wait(lk, has_work);
+                    }
+                }
+                io_m = io_mutex;
+                if (pending_profile_save) {
+                    do_save = true;
+                    save_gen = pending_profile_gen;
+                    store_copy = std::move(pending_store);
+                    pending_profile_save = false;
+                }
+                removes.swap(pending_removes);
+                const auto now = std::chrono::steady_clock::now();
+                if (!stop_requested && json_bridge_enabled && now >= next_bridge_poll) {
+                    poll_bridge = true;
+                    next_bridge_poll = now + std::chrono::seconds(1);
+                }
+                if (stop_requested && !do_save && removes.empty()) {
+                    break;
+                }
+            }
+            if (do_save && io_m != nullptr) {
+                try {
+                    std::lock_guard<std::mutex> io_lk(*io_m);
+                    bool stale = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (save_gen <= last_written_profile_gen) {
+                            stale = true;
+                        } else {
+                            last_written_profile_gen = save_gen;
+                        }
+                    }
+                    if (!stale) {
+                        (void)store_copy.save();
+                    }
+                } catch (...) {
+                }
+            }
+            for (const auto& p : removes) {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+            if (poll_bridge) {
+                try {
+                    (void)global_plugin_menu_registry().sync_json_bridge(false);
+                } catch (...) {
+                }
+            }
+        }
+    }
+};
+
+struct TickCachePointers {
+    bool active = false;
+    bool menu_open = false;
+    bool dev_watch_active = false;
+    bool hud_overlay_enabled = false;
+    bool hud_or_menu_active = false;
+    bool row_bindings_active = false;
+    bool noclip_force_release = false;
+    bool criminal_due = false;
+    std::size_t active_luau = 0u;
+    std::size_t active_luau_limit = 0u;
+    SaveWarning save_warning = SaveWarning::none;
+    double save_warning_remaining = 0.0;
+    SaveWarningMode save_warning_mode = SaveWarningMode::Temporary;
+    void* self = nullptr;
+    void* camera = nullptr;
+    void* world = nullptr;
+    void* pop = nullptr;
+    void* wanted = nullptr;
+    void* vehicle = nullptr;
+    void* weapon = nullptr;
+    void* misc = nullptr;
+    void* chaos = nullptr;
+    void* criminal = nullptr;
+};
+
 struct TrainerRuntimeExt {
+    std::unique_ptr<TrainerBgIoWorker> bg_io = std::make_unique<TrainerBgIoWorker>();
+    TickCachePointers tick_cache{};
+    uint64_t last_interest_mask[4] = {0u, 0u, 0u, 0u};
+    bool interest_mask_published = false;
+
     AmmoRefills ammo;
 
     vise::NativeHandle noclip_entity{};
@@ -709,7 +971,13 @@ struct TrainerRuntimeExt {
     float auto_drive_z = 0.0f;
 
     void clear_all() noexcept {
+        auto keep_bg = std::move(bg_io);
         *this = TrainerRuntimeExt{};
+        bg_io = std::move(keep_bg);
+        if (!bg_io) {
+            bg_io = std::make_unique<TrainerBgIoWorker>();
+        }
+        global_overlay_input_state().set_interest_mask(0u, 0u, 0u, 0u);
     }
 
     void clear_vehicle_refs(vise::NativeHandle veh) noexcept {
@@ -1105,15 +1373,22 @@ bool parse_indexed_menu_suffix(std::string_view menu_id,
 } // namespace
 
 Trainer::Trainer() : runtime_ext_(std::make_unique<TrainerRuntimeExt>()) {
+    runtime_ext_->bg_io->bind_io_mutex(&io_mutex_);
     probe_menu_toggle_kerosene_asi();
 }
 
 Trainer::~Trainer() {
+    if (runtime_ext_ && runtime_ext_->bg_io) {
+        runtime_ext_->bg_io->stop_and_flush();
+    }
     freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
 }
 
 void Trainer::attach_host(const vise_host_api_v1* host) {
+    if (runtime_ext_ && runtime_ext_->bg_io) {
+        runtime_ext_->bg_io->reset_for_attach(&io_mutex_);
+    }
     host_ = host;
     inv_.bind(host);
     if (host != nullptr &&
@@ -1251,6 +1526,9 @@ void Trainer::detach_host() {
     prev_hk_heal_down_ = false;
     prev_hk_firstperson_down_ = false;
     runtime_ext_->clear_all();
+    if (runtime_ext_->bg_io) {
+        runtime_ext_->bg_io->stop_and_flush();
+    }
     scarlett::clear_host_target_image();
     inv_.bind(nullptr);
     host_ = nullptr;
@@ -1317,6 +1595,10 @@ void Trainer::notify(std::string msg) {
 }
 
 bool Trainer::is_game_foreground() const noexcept {
+    const auto& overlay_in = global_overlay_input_state();
+    if (overlay_in.publisher_active()) {
+        return overlay_in.foreground();
+    }
     HWND fg = GetForegroundWindow();
     if (fg == nullptr || !IsWindowVisible(fg) || IsIconic(fg)) {
         return false;
@@ -1393,16 +1675,22 @@ void Trainer::on_script_tick(double dt_seconds) {
     const double dt = std::clamp(dt_seconds, 0.0, 0.25);
     uptime_seconds_ += dt;
     if (crash_guard_active_ && uptime_seconds_ >= 60.0) {
-        clear_crash_guard();
+        crash_guard_active_ = false;
+        if (runtime_ext_ && runtime_ext_->bg_io) {
+            runtime_ext_->bg_io->enqueue_remove(crash_guard_path());
+        } else {
+            std::error_code ec;
+            std::filesystem::remove(crash_guard_path(), ec);
+        }
     }
     sync_pause_quit_entry();
 
-    ext_json_sync_timer_ += dt;
-    if (ext_json_sync_timer_ >= 1.0) {
-        ext_json_sync_timer_ = 0.0;
-        const auto ext_t0 = std::chrono::steady_clock::now();
-        (void)extension_registry().sync_json_bridge(false);
-        perf_profiler_.record_section(PerfSection::ExtensionsBridge, elapsed_ms_since(ext_t0));
+    // Offload custom_menu.json filesystem polling off the game script thread onto the
+    // background I/O worker whenever a live overlay is active (unit tests sync directly).
+    if (global_overlay_input_state().publisher_active() &&
+        ext_registry_.load(std::memory_order_acquire) == nullptr &&
+        runtime_ext_ && runtime_ext_->bg_io) {
+        runtime_ext_->bg_io->enable_json_bridge_polling();
     }
 
     const auto queue_t0 = std::chrono::steady_clock::now();
@@ -1693,6 +1981,154 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
     advance_random_outfit();
     advance_cannon_vehicle(ped, dt);
+
+    // Coalesce per-tick state_mutex_ reads into ONE lock for all apply_*_tick and
+    // update_hud_snapshot passes, and publish key-interest mask to the overlay thread
+    // so the game script thread performs zero User32 calls while live.
+    const bool tick_menu_open = menu_open_.load(std::memory_order_acquire);
+    const int64_t tick_now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    const bool tick_dev_watch_active =
+        tick_now_ns < dev_state_requested_until_ns_.load(std::memory_order_acquire);
+    SelfState tick_self{};
+    CameraState tick_camera{};
+    WorldState tick_world{};
+    PopulationState tick_pop{};
+    WantedState tick_wanted{};
+    VehicleState tick_vehicle{};
+    WeaponState tick_weapon{};
+    MiscState tick_misc{};
+    chaos_logic::Config tick_chaos{};
+    CriminalProfileState tick_criminal{};
+    QuickHotkeyBindings tick_quick_hotkeys{};
+    bool tick_noclip_force_release = false;
+    bool tick_criminal_due = false;
+    bool tick_hud_overlay_enabled = false;
+    bool tick_row_bindings_active = false;
+    std::size_t tick_active_luau = 0u;
+    std::size_t tick_active_luau_limit = kLuauActiveScriptLimit;
+    SaveWarning tick_save_warning = SaveWarning::none;
+    double tick_warning_remaining = 0.0;
+    SaveWarningMode tick_warning_mode = SaveWarningMode::Temporary;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        tick_self = self_;
+        tick_camera = camera_;
+        tick_world = world_;
+        tick_pop = pop_;
+        tick_wanted = wanted_;
+        tick_vehicle = vehicle_;
+        tick_weapon = weapon_;
+        tick_misc = misc_;
+        tick_chaos = chaos_logic::sanitize(chaos_);
+        tick_noclip_force_release = noclip_force_release_;
+        noclip_force_release_ = false;
+        criminal_.refresh_timer += dt;
+        criminal_.lock_timer += dt;
+        if (criminal_.refresh_timer >= 1.0) {
+            criminal_.refresh_timer = 0.0;
+            tick_criminal = criminal_;
+            tick_criminal_due = true;
+        }
+        tick_hud_overlay_enabled = settings_.show_telemetry_hud || settings_.show_perf_hud ||
+                                   (vehicle_.speedometer_mode != 0);
+        tick_row_bindings_active = row_bindings_.enabled && !row_bindings_.items.empty();
+        tick_active_luau = luau_snapshot_loaded_ ? luau_snapshot_.active_count : 0u;
+        tick_active_luau_limit = luau_snapshot_loaded_ ? luau_snapshot_.active_script_limit : kLuauActiveScriptLimit;
+        tick_save_warning = save_warning_;
+        tick_warning_remaining = save_warning_banner_.remaining_sec();
+        tick_warning_mode = settings_.save_warning_mode;
+        tick_quick_hotkeys = quick_hotkeys_;
+    }
+
+    // Publish exact VKs needed by script-thread features to OverlayInputState (0 bits when idle).
+    {
+        uint64_t interest[4] = {0u, 0u, 0u, 0u};
+        auto mark_vk = [&](int vk) noexcept {
+            if (vk > 0 && vk <= 255) {
+                const auto u = static_cast<uint32_t>(vk);
+                interest[u >> 6u] |= (uint64_t{1} << (u & 63u));
+            }
+        };
+        mark_vk(tick_quick_hotkeys.noclip_vk);
+        mark_vk(tick_quick_hotkeys.freecam_vk);
+        mark_vk(tick_quick_hotkeys.waypoint_tp_vk);
+        mark_vk(tick_quick_hotkeys.heal_vk);
+        mark_vk(tick_quick_hotkeys.firstperson_vk);
+        if (tick_self.noclip) {
+            static constexpr int kNoclipVks[] = {'W', 'S', 'D', 'A', VK_SPACE, VK_CONTROL, VK_SHIFT, VK_MENU};
+            for (const int vk : kNoclipVks) {
+                mark_vk(vk);
+            }
+        }
+        if (tick_camera.freecam) {
+            static constexpr int kFreecamVks[] = {
+                'I', 'K', 'J', 'L', VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT,
+                'W', 'S', 'D', 'A', VK_SPACE, 'E', VK_CONTROL, 'Q',
+                'X', 'Z', 'R', VK_SHIFT, VK_MENU, VK_RBUTTON};
+            for (const int vk : kFreecamVks) {
+                mark_vk(vk);
+            }
+        }
+        if (tick_self.low_gravity || tick_self.super_jump) {
+            mark_vk(VK_SPACE);
+        }
+        if (tick_self.animal_controls) {
+            static constexpr int kAnimalVks[] = {
+                'W', 'A', 'S', 'D', VK_SPACE, VK_CONTROL, VK_LCONTROL,
+                VK_SHIFT, VK_LSHIFT, 'X', 'R'};
+            for (const int vk : kAnimalVks) {
+                mark_vk(vk);
+            }
+        }
+        if (tick_vehicle.horn_boost) {
+            mark_vk('E');
+        }
+        auto& ext = *runtime_ext_;
+        if (!ext.interest_mask_published ||
+            ext.last_interest_mask[0] != interest[0] || ext.last_interest_mask[1] != interest[1] ||
+            ext.last_interest_mask[2] != interest[2] || ext.last_interest_mask[3] != interest[3]) {
+            for (std::size_t i = 0; i < 4u; ++i) {
+                ext.last_interest_mask[i] = interest[i];
+            }
+            ext.interest_mask_published = true;
+            global_overlay_input_state().set_interest_mask(
+                interest[0], interest[1], interest[2], interest[3]);
+        }
+    }
+
+    struct TickCacheGuard {
+        TickCachePointers& dst;
+        ~TickCacheGuard() noexcept { dst = TickCachePointers{}; }
+    };
+    {
+        auto& tc = runtime_ext_->tick_cache;
+        tc = TickCachePointers{};
+        tc.active = true;
+        tc.menu_open = tick_menu_open;
+        tc.dev_watch_active = tick_dev_watch_active;
+        tc.hud_overlay_enabled = tick_hud_overlay_enabled;
+        tc.hud_or_menu_active = tick_menu_open || tick_hud_overlay_enabled || tick_dev_watch_active;
+        tc.row_bindings_active = tick_row_bindings_active;
+        tc.noclip_force_release = tick_noclip_force_release;
+        tc.criminal_due = tick_criminal_due;
+        tc.active_luau = tick_active_luau;
+        tc.active_luau_limit = tick_active_luau_limit;
+        tc.save_warning = tick_save_warning;
+        tc.save_warning_remaining = tick_warning_remaining;
+        tc.save_warning_mode = tick_warning_mode;
+        tc.self = &tick_self;
+        tc.camera = &tick_camera;
+        tc.world = &tick_world;
+        tc.pop = &tick_pop;
+        tc.wanted = &tick_wanted;
+        tc.vehicle = &tick_vehicle;
+        tc.weapon = &tick_weapon;
+        tc.misc = &tick_misc;
+        tc.chaos = &tick_chaos;
+        tc.criminal = &tick_criminal;
+    }
+    TickCacheGuard tick_cache_guard{runtime_ext_->tick_cache};
+
     const auto self_cam_t0 = std::chrono::steady_clock::now();
     apply_self_tick(ped, dt);
     apply_camera_tick(ped, dt);
@@ -1817,7 +2253,18 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
     bool force_release = false;
     bool god_mode_on = false;
     bool veh_god_on = false;
-    {
+    if (ext.tick_cache.active) {
+        const auto& s = *static_cast<const SelfState*>(ext.tick_cache.self);
+        const auto& c = *static_cast<const CameraState*>(ext.tick_cache.camera);
+        const auto& v = *static_cast<const VehicleState*>(ext.tick_cache.vehicle);
+        noclip_enabled = s.noclip;
+        noclip_speed = s.noclip_speed;
+        freecam_enabled = c.freecam;
+        force_release = ext.tick_cache.noclip_force_release;
+        ext.tick_cache.noclip_force_release = false;
+        god_mode_on = s.god_mode;
+        veh_god_on = v.god_mode;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         noclip_enabled = self_.noclip;
         noclip_speed = self_.noclip_speed;
@@ -1844,12 +2291,18 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 self_.noclip = false;
             }
+            if (ext.tick_cache.active && ext.tick_cache.self != nullptr) {
+                static_cast<SelfState*>(ext.tick_cache.self)->noclip = false;
+            }
             noclip_enabled = false;
             force_release = true;
         } else {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 camera_.freecam = false;
+            }
+            if (ext.tick_cache.active && ext.tick_cache.camera != nullptr) {
+                static_cast<CameraState*>(ext.tick_cache.camera)->freecam = false;
             }
             freecam_enabled = false;
             stop_freecam_unconditionally(ped);
@@ -1861,6 +2314,9 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             self_.noclip = false;
+        }
+        if (ext.tick_cache.active && ext.tick_cache.self != nullptr) {
+            static_cast<SelfState*>(ext.tick_cache.self)->noclip = false;
         }
         stop_noclip_unconditionally(target, ped);
         if (noclip_land_ent_.valid() &&
@@ -2099,6 +2555,9 @@ void Trainer::stop_freecam_unconditionally(vise::NativeHandle ped) {
             std::lock_guard<std::mutex> lk(state_mutex_);
             camera_.freecam = false;
         }
+        if (runtime_ext_->tick_cache.active && runtime_ext_->tick_cache.camera != nullptr) {
+            static_cast<CameraState*>(runtime_ext_->tick_cache.camera)->freecam = false;
+        }
         return;
     }
 
@@ -2116,14 +2575,24 @@ void Trainer::stop_freecam_unconditionally(vise::NativeHandle ped) {
     if (freecam_photo_hid_hud_) {
         inv_.call<void>(natives::hash::SET_HUD_ENABLED, true);
         freecam_photo_hid_hud_ = false;
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        misc_.hide_hud = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            misc_.hide_hud = false;
+        }
+        if (runtime_ext_->tick_cache.active && runtime_ext_->tick_cache.misc != nullptr) {
+            static_cast<MiscState*>(runtime_ext_->tick_cache.misc)->hide_hud = false;
+        }
     }
     if (freecam_photo_froze_clock_) {
         (void)scarlett::set_clock_paused_safe(inv_, false);
         freecam_photo_froze_clock_ = false;
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        world_.freeze_time = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            world_.freeze_time = false;
+        }
+        if (runtime_ext_->tick_cache.active && runtime_ext_->tick_cache.world != nullptr) {
+            static_cast<WorldState*>(runtime_ext_->tick_cache.world)->freeze_time = false;
+        }
     }
 
     if (!pending_tp_.active) {
@@ -2200,7 +2669,9 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
     fp_clock_sec_ += (std::isfinite(dt) && dt > 0.0) ? dt : 0.016;
 
     CameraState cst{};
-    {
+    if (runtime_ext_->tick_cache.active) {
+        cst = *static_cast<const CameraState*>(runtime_ext_->tick_cache.camera);
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         cst = camera_;
     }
@@ -2352,7 +2823,10 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
 void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
     CameraState cst{};
     bool noclip_active = false;
-    {
+    if (runtime_ext_->tick_cache.active) {
+        cst = *static_cast<const CameraState*>(runtime_ext_->tick_cache.camera);
+        noclip_active = static_cast<const SelfState*>(runtime_ext_->tick_cache.self)->noclip;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         cst = camera_;
         noclip_active = self_.noclip;
@@ -2409,6 +2883,9 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 camera_.freecam = false;
+            }
+            if (runtime_ext_->tick_cache.active && runtime_ext_->tick_cache.camera != nullptr) {
+                static_cast<CameraState*>(runtime_ext_->tick_cache.camera)->freecam = false;
             }
             notify("Failed to create scripted freecam");
             return;
@@ -2602,7 +3079,9 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
 
 void Trainer::apply_world_tick(double dt) {
     float ts = 1.0f;
-    {
+    if (runtime_ext_->tick_cache.active) {
+        ts = static_cast<const WorldState*>(runtime_ext_->tick_cache.world)->time_scale;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         ts = world_.time_scale;
     }
@@ -2950,7 +3429,9 @@ ClearAreaResult Trainer::clear_area_entities(ClearAreaMode mode, float radius, b
 
 void Trainer::apply_population_tick(double dt) {
     PopulationState pst{};
-    {
+    if (runtime_ext_->tick_cache.active) {
+        pst = *static_cast<const PopulationState*>(runtime_ext_->tick_cache.pop);
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         pst = pop_;
     }
@@ -3025,7 +3506,10 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
     auto& ext = *runtime_ext_;
     SelfState st{};
     bool freecam = false;
-    {
+    if (ext.tick_cache.active) {
+        st = *static_cast<const SelfState*>(ext.tick_cache.self);
+        freecam = static_cast<const CameraState*>(ext.tick_cache.camera)->freecam || freecam_has_state_;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         st = self_;
         freecam = camera_.freecam || freecam_has_state_;
@@ -3518,7 +4002,9 @@ void Trainer::refresh_animal_classification(vise::NativeHandle ped) {
 
 void Trainer::apply_animal_controls_tick(vise::NativeHandle ped, bool in_vehicle, bool noclip, bool freecam) {
     bool enabled = false;
-    {
+    if (runtime_ext_->tick_cache.active) {
+        enabled = static_cast<const SelfState*>(runtime_ext_->tick_cache.self)->animal_controls;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         enabled = self_.animal_controls;
     }
@@ -3739,7 +4225,9 @@ void Trainer::apply_animal_controls_tick(vise::NativeHandle ped, bool in_vehicle
 void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
     auto& ext = *runtime_ext_;
     WantedState wst{};
-    {
+    if (ext.tick_cache.active) {
+        wst = *static_cast<const WantedState*>(ext.tick_cache.wanted);
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         wst = wanted_;
     }
@@ -3792,7 +4280,10 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         prev_suppress_witness_reports_ = false;
     }
 
-    if (uptime_seconds_ >= next_law_pursuers_poll_ && gameplay_ped_ready(inv_, ped)) {
+    const bool poll_law_pursuers = !ext.tick_cache.active || ext.tick_cache.hud_or_menu_active;
+    if (!poll_law_pursuers) {
+        next_law_pursuers_poll_ = 0.0;
+    } else if (uptime_seconds_ >= next_law_pursuers_poll_ && gameplay_ped_ready(inv_, ped)) {
         law_pursuers_cached_.store(inv_.call<uint32_t>(natives::hash::GET_NUM_LAW_PURSUERS, ped),
                                    std::memory_order_release);
         next_law_pursuers_poll_ = uptime_seconds_ + 0.5;
@@ -4499,7 +4990,10 @@ void Trainer::chaos_apply_longarm(vise::NativeHandle ped, bool enabled) {
 void Trainer::apply_chaos_tick(vise::NativeHandle ped, double dt) {
     chaos_logic::Config cfg{};
     bool never_wanted = false;
-    {
+    if (runtime_ext_->tick_cache.active) {
+        cfg = *static_cast<const chaos_logic::Config*>(runtime_ext_->tick_cache.chaos);
+        never_wanted = static_cast<const WantedState*>(runtime_ext_->tick_cache.wanted)->never_wanted;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         cfg = chaos_logic::sanitize(chaos_);
         never_wanted = wanted_.never_wanted;
@@ -4703,7 +5197,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
     const auto veh = get_player_vehicle(ped);
     select_garage_handling(veh);
     VehicleState vst{};
-    {
+    if (ext.tick_cache.active) {
+        vst = *static_cast<const VehicleState*>(ext.tick_cache.vehicle);
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         vst = vehicle_;
     }
@@ -5130,7 +5626,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
 
     // Horn Boost ('E' / VK_E while menu is closed adds smooth forward velocity)
     bool freecam_on = false;
-    {
+    if (ext.tick_cache.active) {
+        freecam_on = static_cast<const CameraState*>(ext.tick_cache.camera)->freecam;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         freecam_on = camera_.freecam;
     }
@@ -5295,7 +5793,9 @@ bool Trainer::raycast_from_camera_ex(vise::NativeHandle ignore_ent, float max_di
 void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     auto& ext = *runtime_ext_;
     WeaponState wst{};
-    {
+    if (ext.tick_cache.active) {
+        wst = *static_cast<const WeaponState*>(ext.tick_cache.weapon);
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         wst = weapon_;
     }
@@ -7717,6 +8217,7 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     if (!entity_guid_callable(ped) || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
         return;
     }
+    const auto& tc = runtime_ext_->tick_cache;
     int speedo_mode = 0;
     bool noclip_active = false;
     std::size_t active_luau = 0u;
@@ -7726,8 +8227,22 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     SaveWarningMode warning_mode = SaveWarningMode::Temporary;
     bool freecam_on = false;
     bool hide_game_hud = false;
-    bool photo_hud_hidden = false;
-    {
+    bool photo_hud_hidden = freecam_photo_hid_hud_;
+    bool hud_or_menu_active = true;
+    bool row_bindings_active = false;
+    if (tc.active) {
+        speedo_mode = static_cast<const VehicleState*>(tc.vehicle)->speedometer_mode;
+        noclip_active = static_cast<const SelfState*>(tc.self)->noclip;
+        active_luau = tc.active_luau;
+        active_luau_limit = tc.active_luau_limit;
+        protection_warning = tc.save_warning;
+        warning_remaining = tc.save_warning_remaining;
+        warning_mode = tc.save_warning_mode;
+        freecam_on = static_cast<const CameraState*>(tc.camera)->freecam;
+        hide_game_hud = static_cast<const MiscState*>(tc.misc)->hide_hud;
+        hud_or_menu_active = tc.hud_or_menu_active;
+        row_bindings_active = tc.row_bindings_active;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         speedo_mode = vehicle_.speedometer_mode;
         noclip_active = self_.noclip;
@@ -7738,11 +8253,38 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
         warning_mode = settings_.save_warning_mode;
         freecam_on = camera_.freecam;
         hide_game_hud = misc_.hide_hud;
-        photo_hud_hidden = freecam_photo_hid_hud_;
     }
     const bool photo_clean = freecam_photo_hud_hides_save_warning(freecam_on, hide_game_hud, photo_hud_hidden);
     const SaveWarningBannerView save_banner = resolve_save_warning_banner(
         protection_warning, warning_mode, warning_remaining, photo_clean);
+
+    // Closed-menu & HUD-idle fast path: skip coords, heading, speed, RPM, clock, wanted,
+    // protagonist, radio, vehicle model/fuel/plate, and pathfind natives until the menu,
+    // any HUD panel (telemetry/perf/speedometer), or DevBridge becomes active.
+    if (!hud_or_menu_active) {
+        prev_hud_menu_open_ = false;
+        hud_clock_timer_ = 15.0;
+        const bool in_veh = row_bindings_active ? get_player_vehicle(ped).valid() : false;
+        const PerfProfilerSnapshot perf_snap = perf_profiler_.snapshot();
+        std::lock_guard<std::mutex> hlk(hud_mutex_);
+        hud_.show_speedometer = (speedo_mode != 0);
+        hud_.use_mph = (speedo_mode == 2);
+        if (row_bindings_active) {
+            hud_.in_vehicle = in_veh;
+        }
+        hud_.noclip_active = noclip_active;
+        hud_.freecam_active = (freecam_handle_ >= 0 && freecam_has_state_);
+        hud_.natives_ready = true;
+        hud_.fps = static_cast<float>(perf_snap.game_fps);
+        hud_.tick_last_ms = static_cast<float>(perf_snap.total().last_ms);
+        hud_.tick_avg_ms = static_cast<float>(perf_snap.total().avg_ms);
+        hud_.tick_max_ms = static_cast<float>(perf_snap.total().max_ms);
+        hud_.tick_hz = static_cast<float>(perf_snap.tick_hz);
+        hud_.save_warning = save_banner.warning;
+        hud_.save_warning_opacity_sec = save_banner.opacity_sec;
+        diag_.natives_ready = true;
+        return;
+    }
 
     const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
     const auto veh = get_player_vehicle(ped);
@@ -8692,7 +9234,10 @@ void Trainer::clear_all_spawned_vehicle_blips() {
 void Trainer::apply_blips_tick() {
     bool show_bm = false;
     bool tag_veh = false;
-    {
+    if (runtime_ext_->tick_cache.active) {
+        show_bm = static_cast<const WorldState*>(runtime_ext_->tick_cache.world)->show_bookmark_blips;
+        tag_veh = static_cast<const VehicleState*>(runtime_ext_->tick_cache.vehicle)->tag_spawned_vehicles_blip;
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         show_bm = world_.show_bookmark_blips;
         tag_veh = vehicle_.tag_spawned_vehicles_blip;
@@ -9161,10 +9706,7 @@ void Trainer::poll_quick_hotkeys() {
     const bool menu_open = menu_open_.load(std::memory_order_acquire);
 
     auto is_raw_down = [](int vk) noexcept -> bool {
-        if (vk <= 0 || vk > 255) {
-            return false;
-        }
-        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+        return key_down(vk);
     };
     auto is_menu_nav_numpad = [](int vk) noexcept -> bool {
         return vk == VK_NUMPAD0 || vk == VK_NUMPAD2 || vk == VK_NUMPAD4 ||
@@ -10395,6 +10937,25 @@ MenuProfileData Trainer::capture_profile_locked() const {
 }
 
 void Trainer::maybe_auto_save_profile() {
+    if (global_overlay_input_state().publisher_active() && runtime_ext_ && runtime_ext_->bg_io) {
+        MenuSettingsStore copy;
+        uint64_t gen = 0u;
+        bool should_save = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            should_save = auto_save_enabled_;
+            if (should_save) {
+                MenuProfileData prof = capture_profile_locked();
+                settings_store_.set_data(std::move(prof));
+                copy = settings_store_;
+                gen = runtime_ext_->bg_io->profile_save_gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            }
+        }
+        if (should_save) {
+            runtime_ext_->bg_io->enqueue_profile_save(std::move(copy), gen);
+        }
+        return;
+    }
     bool should_save = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -10406,6 +10967,25 @@ void Trainer::maybe_auto_save_profile() {
 }
 
 void Trainer::maybe_auto_save_toggles() {
+    if (global_overlay_input_state().publisher_active() && runtime_ext_ && runtime_ext_->bg_io) {
+        MenuSettingsStore copy;
+        uint64_t gen = 0u;
+        bool should_save = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            should_save = auto_save_enabled_ && save_toggles_enabled_;
+            if (should_save) {
+                MenuProfileData prof = capture_profile_locked();
+                settings_store_.set_data(std::move(prof));
+                copy = settings_store_;
+                gen = runtime_ext_->bg_io->profile_save_gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            }
+        }
+        if (should_save) {
+            runtime_ext_->bg_io->enqueue_profile_save(std::move(copy), gen);
+        }
+        return;
+    }
     bool should_save = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -10494,11 +11074,18 @@ MenuSettings Trainer::load_settings() {
 bool Trainer::save_profile() {
     std::lock_guard<std::mutex> io_lk(io_mutex_);
     MenuSettingsStore copy;
+    uint64_t gen = 0u;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         MenuProfileData prof = capture_profile_locked();
         settings_store_.set_data(std::move(prof));
         copy = settings_store_;
+        if (runtime_ext_ && runtime_ext_->bg_io) {
+            gen = runtime_ext_->bg_io->profile_save_gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        }
+    }
+    if (runtime_ext_ && runtime_ext_->bg_io) {
+        runtime_ext_->bg_io->note_sync_profile_written(gen);
     }
     return copy.save();
 }
@@ -12243,7 +12830,12 @@ void Trainer::run_criminal_profile_plan(uint32_t key, float current_value, const
 
 void Trainer::apply_criminal_profile_tick(vise::NativeHandle ped, double dt) {
     CriminalProfileState st{};
-    {
+    if (runtime_ext_->tick_cache.active) {
+        if (!runtime_ext_->tick_cache.criminal_due) {
+            return;
+        }
+        st = *static_cast<const CriminalProfileState*>(runtime_ext_->tick_cache.criminal);
+    } else {
         std::lock_guard<std::mutex> lk(state_mutex_);
         criminal_.refresh_timer += dt;
         criminal_.lock_timer += dt;
@@ -27215,6 +27807,10 @@ MenuPage Trainer::build_self_anim_category_page(const std::string& category_id) 
 // ---------------------------------------------------------------------------
 
 void Trainer::sample_core_stats_tick(vise::NativeHandle ped, double dt) {
+    if (runtime_ext_->tick_cache.active && !runtime_ext_->tick_cache.hud_or_menu_active) {
+        core_stats_poll_timer_sec_ = 0.0;
+        return;
+    }
     core_stats_poll_timer_sec_ = std::max(0.0, core_stats_poll_timer_sec_ - dt);
     if (core_stats_poll_timer_sec_ > 0.0 || !gameplay_ped_ready(inv_, ped)) {
         return;

@@ -21,12 +21,17 @@ bool is_virtual_key_down_foreground(int vk) noexcept;
 void reset_test_keys() noexcept;
 void set_test_key(int vk, bool down) noexcept;
 
-// Polls platform input state once per tick (no-op on Windows; drains pending
-// non-blocking Linux evdev events when active).
+// Polls platform input state once per tick (invalidates the per-tick Windows
+// foreground cache so GetForegroundWindow is queried at most once per tick when
+// a script actually checks a key; drains pending Linux evdev events when active).
 void poll_input_backend() noexcept;
 
-// Releases any platform input resources on plugin shutdown (no-op on Windows;
-// closes open Linux evdev file descriptors and clears tracked key state).
+// Marks the end of a tick's input caching window so direct out-of-tick queries
+// still observe fresh foreground state.
+void end_input_backend_tick() noexcept;
+
+// Releases any platform input resources on plugin shutdown (clears Windows
+// foreground cache; closes open Linux evdev file descriptors and clears state).
 void shutdown_input_backend() noexcept;
 
 } // namespace vise::luau

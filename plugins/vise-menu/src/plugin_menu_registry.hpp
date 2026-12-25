@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -1795,6 +1796,101 @@ inline vise_status_t VISE_CALL ext_get_row_toggle_state(const char* row_id, int3
         &plugin_menu_abi_trampolines::ext_get_row_toggle_state,
     };
     return &kTable;
+}
+
+// Lock-free bridge publishing foreground state and requested virtual-key states
+// from the overlay thread so Trainer::on_script_tick() never invokes User32
+// (GetForegroundWindow / GetAsyncKeyState) on the game script thread.
+// When no overlay publisher is active (e.g. headless unit tests), callers fall
+// back to direct queries.
+class OverlayInputState {
+public:
+    void set_interest_mask(std::uint64_t w0, std::uint64_t w1,
+                           std::uint64_t w2, std::uint64_t w3) noexcept {
+        interest_[0].store(w0, std::memory_order_relaxed);
+        interest_[1].store(w1, std::memory_order_relaxed);
+        interest_[2].store(w2, std::memory_order_relaxed);
+        interest_[3].store(w3, std::memory_order_relaxed);
+    }
+
+    static void add_vk_to_mask(std::uint64_t (&mask)[4], int vk) noexcept {
+        if (vk > 0 && vk < 256) {
+            const auto u = static_cast<unsigned>(vk);
+            mask[u >> 6u] |= (std::uint64_t{1} << (u & 63u));
+        }
+    }
+
+    template <typename KeyDownFn>
+    void publish_from_overlay(bool foreground, KeyDownFn&& key_down_fn) noexcept {
+        foreground_.store(foreground, std::memory_order_release);
+        if (!foreground) {
+            for (int i = 0; i < 4; ++i) {
+                keys_down_[i].store(0u, std::memory_order_relaxed);
+            }
+        } else {
+            for (int word = 0; word < 4; ++word) {
+                std::uint64_t wanted = interest_[word].load(std::memory_order_relaxed);
+                std::uint64_t down = 0u;
+                while (wanted != 0u) {
+                    const unsigned bit = static_cast<unsigned>(std::countr_zero(wanted));
+                    const int vk = (word << 6) | static_cast<int>(bit);
+                    if (key_down_fn(vk)) {
+                        down |= (std::uint64_t{1} << bit);
+                    }
+                    wanted &= (wanted - 1u);
+                }
+                keys_down_[word].store(down, std::memory_order_relaxed);
+            }
+        }
+        publisher_active_.store(true, std::memory_order_release);
+    }
+
+    void clear_publisher() noexcept {
+        publisher_active_.store(false, std::memory_order_release);
+        foreground_.store(false, std::memory_order_release);
+        for (int i = 0; i < 4; ++i) {
+            keys_down_[i].store(0u, std::memory_order_relaxed);
+        }
+    }
+
+    [[nodiscard]] bool publisher_active() const noexcept {
+        return publisher_active_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool foreground() const noexcept {
+        return foreground_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool key_down(int vk) const noexcept {
+        if (vk <= 0 || vk >= 256) {
+            return false;
+        }
+        const auto u = static_cast<unsigned>(vk);
+        return ((keys_down_[u >> 6u].load(std::memory_order_relaxed) >> (u & 63u)) & 1u) != 0u;
+    }
+
+    // Signals the D3D11 overlay loop that immediate hud_provider_() polling
+    // is needed (pending toasts/settings, active row bindings, or control pipe),
+    // allowing idle closed-menu frames to throttle hud_provider_() deep copies.
+    void set_fast_hud_poll(bool needed) noexcept {
+        fast_hud_poll_.store(needed, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool fast_hud_poll() const noexcept {
+        return fast_hud_poll_.load(std::memory_order_acquire);
+    }
+
+private:
+    std::atomic<bool> publisher_active_{false};
+    std::atomic<bool> foreground_{false};
+    std::atomic<bool> fast_hud_poll_{false};
+    std::atomic<std::uint64_t> interest_[4]{};
+    std::atomic<std::uint64_t> keys_down_[4]{};
+};
+
+[[nodiscard]] inline OverlayInputState& global_overlay_input_state() noexcept {
+    static OverlayInputState instance;
+    return instance;
 }
 
 } // namespace vise_menu

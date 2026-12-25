@@ -5,6 +5,7 @@
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 #include "menu_ui.hpp"
+#include "plugin_menu_registry.hpp"
 
 #include <vise/dx12_hook_discovery.hpp>
 #include <vise/dx12_imgui_overlay.hpp>
@@ -929,6 +930,7 @@ void OverlayDx12::stop() {
         g_pad = nullptr;
     }
     g_pulse_until_ms = 0u;
+    global_overlay_input_state().clear_publisher();
     auto exit_cb = std::move(on_worker_exit_);
     ui_ = nullptr;
     hud_provider_ = nullptr;
@@ -993,6 +995,7 @@ void OverlayDx12::render() {
 
     const MenuSettings cfg = ui_->settings();
     const bool fg = is_process_foreground();
+    global_overlay_input_state().publish_from_overlay(fg, &key_down);
     const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
     const KbdNavActions kbd = kbd_nav.poll(
         fg,
@@ -1111,6 +1114,10 @@ void OverlayDx12::render() {
         return;
     const float screen_w = static_cast<float>(client.width);
     const float screen_h = static_cast<float>(client.height);
+
+    if (!ui_->has_visible_content(hud)) {
+        return;
+    }
 
     ImFont* body = font_body_ ? overlay_->custom_font(font_body_) : nullptr;
     ImFont* bold = font_bold_ ? overlay_->custom_font(font_bold_) : nullptr;

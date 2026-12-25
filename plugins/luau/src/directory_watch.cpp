@@ -6,7 +6,15 @@
 #include <system_error>
 #include <utility>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -43,6 +51,116 @@ DirectoryWatch::DirectoryWatch(std::filesystem::path directory, std::size_t max_
 {
 }
 
+DirectoryWatch::~DirectoryWatch() noexcept
+{
+    close_change_handle();
+}
+
+DirectoryWatch::DirectoryWatch(DirectoryWatch&& other) noexcept
+    : directory_(std::move(other.directory_)),
+      max_scripts_(other.max_scripts_),
+      max_source_bytes_(other.max_source_bytes_),
+      observed_(std::move(other.observed_)),
+      cache_(std::move(other.cache_)),
+      shadowed_(std::move(other.shadowed_)),
+      read_buffer_(std::move(other.read_buffer_)),
+      until_poll_(other.until_poll_),
+      pending_(other.pending_),
+      shadowed_dirty_(other.shadowed_dirty_),
+      has_grace_files_(other.has_grace_files_),
+      scan_gen_(other.scan_gen_),
+      change_handle_(std::exchange(other.change_handle_, nullptr)),
+      unavailable_(other.unavailable_),
+      scripts_found_(other.scripts_found_),
+      last_content_reads_(other.last_content_reads_)
+{
+}
+
+DirectoryWatch& DirectoryWatch::operator=(DirectoryWatch&& other) noexcept
+{
+    if (this == &other)
+        return *this;
+    close_change_handle();
+    directory_ = std::move(other.directory_);
+    max_scripts_ = other.max_scripts_;
+    max_source_bytes_ = other.max_source_bytes_;
+    observed_ = std::move(other.observed_);
+    cache_ = std::move(other.cache_);
+    shadowed_ = std::move(other.shadowed_);
+    read_buffer_ = std::move(other.read_buffer_);
+    until_poll_ = other.until_poll_;
+    pending_ = other.pending_;
+    shadowed_dirty_ = other.shadowed_dirty_;
+    has_grace_files_ = other.has_grace_files_;
+    scan_gen_ = other.scan_gen_;
+    change_handle_ = std::exchange(other.change_handle_, nullptr);
+    unavailable_ = other.unavailable_;
+    scripts_found_ = other.scripts_found_;
+    last_content_reads_ = other.last_content_reads_;
+    return *this;
+}
+
+void DirectoryWatch::close_change_handle() noexcept
+{
+#if defined(_WIN32)
+    if (change_handle_ != nullptr && change_handle_ != INVALID_HANDLE_VALUE)
+        ::FindCloseChangeNotification(static_cast<HANDLE>(change_handle_));
+    change_handle_ = nullptr;
+#endif
+}
+
+void DirectoryWatch::ensure_change_handle_before_scan() noexcept
+{
+#if defined(_WIN32)
+    if (change_handle_ != nullptr || directory_.empty())
+        return;
+    const DWORD attrs = ::GetFileAttributesW(directory_.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return;
+    }
+    constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                              FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
+                              FILE_NOTIFY_CHANGE_LAST_WRITE;
+    HANDLE h = ::FindFirstChangeNotificationW(directory_.c_str(), FALSE, kFilter);
+    if (h != nullptr && h != INVALID_HANDLE_VALUE)
+        change_handle_ = static_cast<void*>(h);
+#endif
+}
+
+bool DirectoryWatch::try_skip_unchanged_scan() noexcept
+{
+#if defined(_WIN32)
+    if (change_handle_ == nullptr || change_handle_ == INVALID_HANDLE_VALUE)
+        return false;
+    if (has_grace_files_ || shadowed_dirty_ || pending_ || !observed_.has_value() ||
+        unavailable_ != Unavailable::no) {
+        return false;
+    }
+    const DWORD status = ::WaitForSingleObject(static_cast<HANDLE>(change_handle_), 0u);
+    if (status == WAIT_TIMEOUT) {
+        last_content_reads_ = 0u;
+        return true;
+    }
+    if (status == WAIT_OBJECT_0) {
+        // Re-arm before scanning so any edit during the scan is captured on the next poll.
+        for (int i = 0; i < 8; ++i) {
+            if (!::FindNextChangeNotification(static_cast<HANDLE>(change_handle_))) {
+                close_change_handle();
+                break;
+            }
+            if (::WaitForSingleObject(static_cast<HANDLE>(change_handle_), 0u) != WAIT_OBJECT_0)
+                break;
+        }
+        return false;
+    }
+    close_change_handle();
+    return false;
+#else
+    return false;
+#endif
+}
+
 const DirectoryWatch::Names& DirectoryWatch::oversized() const noexcept
 {
     static const Names none;
@@ -54,43 +172,72 @@ std::size_t DirectoryWatch::entry_limit() const noexcept
     return std::max(min_directory_limit, max_scripts_ * 4u);
 }
 
-std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot(bool force_reload)
+void DirectoryWatch::rebuild_observed_from_cache()
+{
+    Snapshot snapshot;
+    for (const auto& [name, entry] : cache_) {
+        if (entry.oversized)
+            snapshot.oversized.insert(name);
+        else
+            snapshot.sources.emplace(name, entry.content);
+    }
+    observed_ = std::move(snapshot);
+}
+
+DirectoryWatch::ScanOutcome DirectoryWatch::scan_directory(bool force_reload)
 {
     last_content_reads_ = 0;
     unavailable_ = Unavailable::unreadable;
     std::error_code error;
-    if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory_, error)) || error)
-        return std::nullopt;
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory_, error)) || error) {
+        close_change_handle();
+        return ScanOutcome::failed;
+    }
+
+    // Open the change notification handle before enumerating so changes arriving
+    // during or right after this scan are never missed on subsequent polls.
+    ensure_change_handle_before_scan();
 
     std::filesystem::directory_iterator it(directory_, error), end;
-    if (error)
-        return std::nullopt;
-    Snapshot snapshot;
-    Sources& sources = snapshot.sources;
+    if (error) {
+        close_change_handle();
+        return ScanOutcome::failed;
+    }
+
+    const std::uint64_t gen = ++scan_gen_;
     std::size_t scanned = 0;
     std::size_t loadable = 0;
+    std::size_t seen_cached = 0;
+    bool any_in_grace = false;
+    bool any_change = !observed_.has_value() || shadowed_dirty_;
     const std::size_t directory_limit = entry_limit();
     auto& contents = read_buffer_;
-    std::map<std::u8string, CachedFile> next_cache;
-    // Kept until the scan finishes so a mid-loop failure does not publish a partial cache.
-    auto publish = [&](CachedFile entry, const std::u8string& name) {
-        if (entry.oversized) {
-            entry.content.clear();
-            snapshot.oversized.insert(name);
-            next_cache.insert_or_assign(name, std::move(entry));
-            return;
-        }
-        if (++loadable > max_scripts_) {
-            next_cache.insert_or_assign(name, std::move(entry));
-            return;
-        }
-        sources.emplace(name, entry.content);
-        next_cache.insert_or_assign(name, std::move(entry));
+
+    struct PendingCacheWrite {
+        std::u8string name;
+        CachedFile entry;
     };
+    struct PendingMetaUpdate {
+        std::map<std::u8string, CachedFile>::iterator it;
+        std::uintmax_t file_size = 0;
+        std::filesystem::file_time_type last_write_time{};
+    };
+    struct UncachedEntry {
+        std::u8string name;
+        std::string content;
+        bool oversized = false;
+    };
+
+    // Staged until the scan finishes so a mid-loop failure never mutates cache_.
+    std::vector<PendingCacheWrite> pending_writes;
+    std::vector<PendingMetaUpdate> pending_meta;
+    std::vector<UncachedEntry> uncached_entries;
+
     for (; !error && it != end; it.increment(error)) {
         if (++scanned > directory_limit) {
             unavailable_ = Unavailable::too_many_entries;
-            return std::nullopt;
+            close_change_handle();
+            return ScanOutcome::failed;
         }
         const auto& path = it->path();
         if (path.extension() != ".luau")
@@ -101,8 +248,10 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot(bool force
             continue;
 
         const auto status = it->symlink_status(error);
-        if (error)
-            return std::nullopt;
+        if (error) {
+            close_change_handle();
+            return ScanOutcome::failed;
+        }
         if (!std::filesystem::is_regular_file(status))
             continue;
         std::error_code size_ec;
@@ -111,13 +260,21 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot(bool force
         const auto file_size = it->file_size(size_ec);
         const auto mtime = it->last_write_time(time_ec);
         const bool have_meta = !size_ec && !time_ec;
-        if (have_meta && !force_reload) {
-            const auto cached = cache_.find(name);
-            if (cached != cache_.end() && cached->second.file_size == file_size &&
-                cached->second.last_write_time == mtime && !metadata_within_grace(mtime)) {
-                publish(cached->second, name);
-                continue;
+        const bool in_grace = !have_meta || metadata_within_grace(mtime);
+        if (in_grace)
+            any_in_grace = true;
+
+        const auto cached = cache_.find(name);
+        if (have_meta && !force_reload && cached != cache_.end() &&
+            cached->second.file_size == file_size && cached->second.last_write_time == mtime &&
+            !in_grace) {
+            if (cached->second.seen_gen != gen) {
+                cached->second.seen_gen = gen;
+                ++seen_cached;
             }
+            if (!cached->second.oversized)
+                ++loadable;
+            continue;
         }
 
         // Reuse the bounded buffer across polls. Empty folders never need it.
@@ -132,12 +289,12 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot(bool force
         if (fd < 0) {
             if (errno == ELOOP)
                 continue;
-            return std::nullopt;
+            return ScanOutcome::failed;
         }
         struct stat st{};
         if (::fstat(fd, &st) != 0) {
             ::close(fd);
-            return std::nullopt;
+            return ScanOutcome::failed;
         }
         if (!S_ISREG(st.st_mode)) {
             ::close(fd);
@@ -161,54 +318,110 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot(bool force
         }
         ::close(fd);
         if (!read_ok)
-            return std::nullopt;
+            return ScanOutcome::failed;
         if (total_read > max_source_bytes_)
             oversized = true;
         else
             bytes.assign(contents.data(), total_read);
 #else
         std::ifstream file(path, std::ios::binary);
-        if (!file.is_open())
-            return std::nullopt;
+        if (!file.is_open()) {
+            close_change_handle();
+            return ScanOutcome::failed;
+        }
         file.read(contents.data(), static_cast<std::streamsize>(contents.size()));
-        if (file.bad())
-            return std::nullopt;
+        if (file.bad()) {
+            close_change_handle();
+            return ScanOutcome::failed;
+        }
         if (!file.eof() || file.gcount() > static_cast<std::streamsize>(max_source_bytes_)) {
             oversized = true;
         } else {
             bytes.assign(contents.data(), static_cast<std::size_t>(file.gcount()));
         }
 #endif
-        CachedFile fresh;
+        if (!oversized)
+            ++loadable;
+
         if (have_meta) {
+            if (cached != cache_.end()) {
+                if (cached->second.seen_gen != gen) {
+                    cached->second.seen_gen = gen;
+                    ++seen_cached;
+                }
+                const bool same_payload = (cached->second.oversized == oversized) &&
+                                          (oversized || cached->second.content == bytes);
+                if (same_payload) {
+                    pending_meta.push_back({cached, file_size, mtime});
+                    continue;
+                }
+            }
+            CachedFile fresh;
             fresh.file_size = file_size;
             fresh.last_write_time = mtime;
             fresh.oversized = oversized;
+            fresh.seen_gen = gen;
             if (!oversized)
                 fresh.content = std::move(bytes);
-            publish(std::move(fresh), name);
+            pending_writes.push_back({name, std::move(fresh)});
+            any_change = true;
             continue;
         }
-        if (oversized) {
-            snapshot.oversized.insert(name);
-            continue;
-        }
-        // Keep counting past the limit so the log can say how many scripts the folder has.
-        if (++loadable > max_scripts_)
-            continue;
-        sources.emplace(name, std::move(bytes));
+
+        any_change = true;
+        uncached_entries.push_back({name, std::move(bytes), oversized});
     }
-    if (error)
-        return std::nullopt;
-    // Names absent from this scan were deleted. Swap drops them.
-    cache_ = std::move(next_cache);
+    if (error) {
+        close_change_handle();
+        return ScanOutcome::failed;
+    }
+
+    if (seen_cached != cache_.size())
+        any_change = true;
+
+    // Commit cache updates now that the entire directory scan succeeded.
+    for (const auto& meta : pending_meta) {
+        meta.it->second.file_size = meta.file_size;
+        meta.it->second.last_write_time = meta.last_write_time;
+    }
+    if (seen_cached != cache_.size()) {
+        std::erase_if(cache_, [gen](const auto& item) { return item.second.seen_gen != gen; });
+    }
+    for (auto& write : pending_writes) {
+        cache_.insert_or_assign(std::move(write.name), std::move(write.entry));
+    }
+
     if (loadable > max_scripts_) {
         unavailable_ = Unavailable::too_many_scripts;
         scripts_found_ = loadable;
-        return std::nullopt;
+        close_change_handle();
+        return ScanOutcome::failed;
     }
+
     unavailable_ = Unavailable::no;
-    return snapshot;
+    shadowed_dirty_ = false;
+    has_grace_files_ = any_in_grace || !uncached_entries.empty();
+
+    if (!any_change && observed_.has_value())
+        return ScanOutcome::unchanged;
+
+    Snapshot next;
+    for (const auto& [name, entry] : cache_) {
+        if (entry.oversized)
+            next.oversized.insert(name);
+        else
+            next.sources.emplace(name, entry.content);
+    }
+    for (auto& entry : uncached_entries) {
+        if (entry.oversized)
+            next.oversized.insert(std::move(entry.name));
+        else
+            next.sources.emplace(std::move(entry.name), std::move(entry.content));
+    }
+    if (observed_ && *observed_ == next)
+        return ScanOutcome::unchanged;
+    observed_ = std::move(next);
+    return ScanOutcome::changed;
 }
 
 const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds, bool include_unchanged,
@@ -220,14 +433,17 @@ const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds, bool include
         return nullptr;
     until_poll_ = poll_seconds;
 
-    auto next = read_snapshot(force_reload);
-    if (!next) {
+    if (!force_reload && try_skip_unchanged_scan()) {
+        return include_unchanged ? &observed_->sources : nullptr;
+    }
+
+    const ScanOutcome outcome = scan_directory(force_reload);
+    if (outcome == ScanOutcome::failed) {
         observed_.reset();
         pending_ = false;
         return nullptr;
     }
-    if (!observed_ || *observed_ != *next) {
-        observed_ = std::move(next);
+    if (outcome == ScanOutcome::changed) {
         pending_ = true;
         return nullptr;
     }

@@ -2289,11 +2289,14 @@ void test_1021_native_abi_fixes() {
         CHECK(clr_now != nullptr && clr_now->kind == RowKind::Action);
 
         // Set 6 stars (and verify out-of-range 9 clamps to 6).
+        // Open menu so closed-menu HUD throttling doesn't skip GET_PLAYER_WANTED_LEVEL.
+        trainer.set_menu_input_state(true, false);
         set_lvl->on_int(9);
         pol_ign->on_toggle(true);
         all_ign->on_toggle(true);
         clr_now->on_activate();
         trainer.on_script_tick(0.016);
+        trainer.set_menu_input_state(false, false);
 
         const auto* c_set_wanted = find_last_call(natives::hash::SET_PLAYER_WANTED_LEVEL);
         CHECK(c_set_wanted != nullptr);
@@ -2418,7 +2421,11 @@ void test_1021_native_abi_fixes() {
             const auto* c_rv = find_last_call(natives::hash::REVOKE_PED_TIMED_LAW_EXEMPTION);
             CHECK(c_rv != nullptr && c_rv->arg_count == 3u);
 
-            // Pursuer count is polled twice a second, not every tick.
+            // Pursuer count is skipped while menu & HUD are closed, and polled twice a second when open.
+            mock.calls.clear();
+            for (int i = 0; i < 3; ++i) trainer.on_script_tick(0.25);
+            CHECK(find_last_call(natives::hash::GET_NUM_LAW_PURSUERS) == nullptr);
+            trainer.set_menu_input_state(true, false);
             mock.calls.clear();
             for (int i = 0; i < 3; ++i) trainer.on_script_tick(0.25);
             const auto* c_np = find_last_call(natives::hash::GET_NUM_LAW_PURSUERS);
@@ -2426,6 +2433,7 @@ void test_1021_native_abi_fixes() {
             mock.calls.clear();
             trainer.on_script_tick(0.016);
             CHECK(find_last_call(natives::hash::GET_NUM_LAW_PURSUERS) == nullptr);
+            trainer.set_menu_input_state(false, false);
 
             mock.calls.clear();
             witness->on_toggle(true);
@@ -4588,7 +4596,8 @@ void test_menu_settings_and_bookmarks() {
         trainer.attach_host(&host);
         (void)trainer.load_settings();
 
-        // Single live tick refreshes all diagnostics immediately.
+        // Single live tick with menu open refreshes all diagnostics immediately.
+        trainer.set_menu_input_state(true, false);
         trainer.on_script_tick(0.016);
 
         // Misc page links to Live Diagnostics.
@@ -4877,6 +4886,7 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
         };
 
         // (a) Live Engine RPM via GET_VEHICLE_ENVEFF_SCALE (0xC69FD0AC27EBDCDC)
+        trainer.set_menu_input_state(true, false);
         trainer.on_script_tick(0.016);
         CHECK(find_last(natives::hash::GET_VEHICLE_ENVEFF_SCALE) != nullptr);
         CHECK(approx_eq(trainer.hud_snapshot().engine_rpm, 4200.0f));
@@ -4908,6 +4918,7 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
             CHECK(rpm_row != nullptr && rpm_row->right_text == "N/A");
         }
         mock.engine_rpm = 4200.0f;
+        trainer.set_menu_input_state(false, false);
 
         // (b) Vehicle -> Sirens, Lights & Appearance: Hazard Lights + Verified Light-Group Overrides + Plates
         const MenuPage extras = trainer.build_page("veh_extras");
@@ -6011,12 +6022,13 @@ void test_round2_zones_vehicle_bodyguards_and_luau() {
         trainer.on_script_tick(0.016);
     }
     CHECK(count_diag_lookups() == 0u);
-    CHECK(find_last_call(natives::hash::GET_PLAYER_CHARACTER_HASH) != nullptr); // cheap reads go on
+    CHECK(find_last_call(natives::hash::GET_PLAYER_CHARACTER_HASH) == nullptr); // closed-menu HUD fast-path skips slow telemetry
 
     // Opening the menu refreshes them on the next tick.
     trainer.set_menu_input_state(true, false);
     trainer.on_script_tick(0.016);
     CHECK(count_diag_lookups() == 7u); // 3 cash buckets + 4 road reads
+    CHECK(find_last_call(natives::hash::GET_PLAYER_CHARACTER_HASH) != nullptr);
 
     trainer.set_menu_input_state(false, false);
     mock.calls.clear();
@@ -7510,12 +7522,17 @@ void test_wave5_kits_atmosphere_compass_and_opacity() {
         return n;
     };
 
-    // 4a. HUD heading_deg populated from GET_ENTITY_HEADING radians
+    // 4a. HUD heading_deg populated from GET_ENTITY_HEADING radians when telemetry HUD is active
     {
+        MenuSettings hud_on = trainer.menu_settings();
+        hud_on.show_telemetry_hud = true;
+        trainer.set_menu_settings(hud_on);
         trainer.on_script_tick(0.016);
         const HudState snap = trainer.hud_snapshot();
         CHECK(approx_eq(snap.heading_deg, 90.0f, 0.5f));
         CHECK(std::string(cardinal_from_heading_deg(snap.heading_deg)) == "E");
+        hud_on.show_telemetry_hud = false;
+        trainer.set_menu_settings(hud_on);
     }
 
     // 4b. Settings -> Appearance -> Menu Opacity choice row

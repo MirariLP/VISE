@@ -59,6 +59,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1976,14 +1977,271 @@ const char* read_module(const std::filesystem::path& directory, std::string_view
     return read_module_file(*path, limit, source);
 }
 
+// Background-watched cache for `%LOCALAPPDATA%\VISE\custom_menu_cmd.json`.
+// Eliminates per-frame NTFS CreateFileW/ReadFile/parse_json syscalls when
+// scripts call `vise.menu.poll_cmd()` every tick: on Windows, a sleeping
+// background watcher waits on FindFirstChangeNotificationW and publishes a
+// monotonic atomic sequence only when the mailbox actually changes, so idle
+// script frames do a single atomic load (zero syscalls, zero locks, zero JSON
+// parsing).
+class MenuCmdCache {
+public:
+    struct Snapshot {
+        bool has_cmd = false;
+        std::string raw;
+        std::string menu_id;
+    };
+
+    MenuCmdCache() = default;
+    ~MenuCmdCache() noexcept { stop(); }
+
+    MenuCmdCache(const MenuCmdCache&) = delete;
+    MenuCmdCache& operator=(const MenuCmdCache&) = delete;
+
+    bool initialized() const noexcept { return initialized_; }
+
+    void stop() noexcept
+    {
+#ifdef _WIN32
+        if (stop_event_ != nullptr)
+            ::SetEvent(stop_event_);
+        if (watcher_.joinable())
+            watcher_.join();
+        if (stop_event_ != nullptr) {
+            ::CloseHandle(stop_event_);
+            stop_event_ = nullptr;
+        }
+        if (wake_event_ != nullptr) {
+            ::CloseHandle(wake_event_);
+            wake_event_ = nullptr;
+        }
+#endif
+    }
+
+    void notify_dir_activity() noexcept
+    {
+#ifdef _WIN32
+        if (wake_event_ != nullptr)
+            ::SetEvent(wake_event_);
+#endif
+    }
+
+    // Synchronous refresh (used on script load, initial poll, non-Windows periodic
+    // refresh, or large dt ticks such as offline unit test dispatch(0.25)).
+    void refresh_sync() noexcept
+    {
+        try {
+            Snapshot fresh = read_from_disk();
+            {
+                std::lock_guard lock(mutex_);
+                if (shared_.has_cmd != fresh.has_cmd || shared_.raw != fresh.raw) {
+                    shared_ = std::move(fresh);
+                    published_seq_.fetch_add(1u, std::memory_order_release);
+                }
+                local_ = shared_;
+                local_seq_ = published_seq_.load(std::memory_order_acquire);
+            }
+            initialized_ = true;
+            ensure_watcher_started();
+        } catch (...) {
+        }
+    }
+
+    // Called once per tick on the script thread (under runtime_mutex).
+    void on_tick(double dt) noexcept
+    {
+        if (!initialized_)
+            return;
+        const double step = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+#ifdef _WIN32
+        // Live frames run at dt ~ 0.004..0.05s and rely exclusively on the zero-syscall
+        // FindFirstChangeNotificationW background watcher. Large synthetic ticks (e.g.
+        // offline test dispatch(0.25)) refresh deterministically once per tick.
+        if (step >= 0.20)
+            refresh_sync();
+#else
+        non_win_accum_ += step;
+        if (non_win_accum_ >= 0.10) {
+            non_win_accum_ = 0.0;
+            refresh_sync();
+        }
+#endif
+    }
+
+    // Fast path called from Script::menu_poll_cmd on the script thread (under runtime_mutex).
+    // Zero syscalls and zero locks when published_seq_ == local_seq_.
+    const Snapshot& current(bool force_sync) noexcept
+    {
+        if (force_sync || !initialized_) {
+            refresh_sync();
+            return local_;
+        }
+        const std::uint64_t seq = published_seq_.load(std::memory_order_acquire);
+        if (seq != local_seq_) {
+            std::lock_guard lock(mutex_);
+            local_ = shared_;
+            local_seq_ = published_seq_.load(std::memory_order_acquire);
+        }
+        return local_;
+    }
+
+private:
+    static std::string parse_menu_id(std::string_view command)
+    {
+        using namespace vise::luau;
+        DataValue root;
+        if (!parse_json(command, root, max_menu_bridge_bytes) || !root.is_object())
+            return {};
+        const auto& fields = std::get<DataObject>(root.value);
+        const auto id = fields.find("menu_id");
+        if (id == fields.end() || !id->second.is_string())
+            return {};
+        return std::get<std::string>(id->second.value);
+    }
+
+    static Snapshot read_from_disk() noexcept
+    {
+        Snapshot out{};
+        try {
+            auto raw = vise::luau::read_menu_bridge_cmd_json();
+            if (raw && !raw->empty()) {
+                out.has_cmd = true;
+                out.menu_id = parse_menu_id(*raw);
+                out.raw = std::move(*raw);
+            }
+        } catch (...) {
+            out = {};
+        }
+        return out;
+    }
+
+    void ensure_watcher_started() noexcept
+    {
+#ifdef _WIN32
+        if (watcher_.joinable())
+            return;
+        try {
+            const auto dir = vise::luau::resolve_menu_bridge_dir();
+            if (!dir || dir->empty())
+                return;
+            watch_dir_ = dir->lexically_normal();
+            stop_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            wake_event_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (stop_event_ == nullptr || wake_event_ == nullptr) {
+                stop();
+                return;
+            }
+            watcher_ = std::thread(&MenuCmdCache::watcher_loop, this);
+        } catch (...) {
+            stop();
+        }
+#endif
+    }
+
+#ifdef _WIN32
+    void publish_from_disk_background() noexcept
+    {
+        try {
+            Snapshot fresh = read_from_disk();
+            if (!fresh.has_cmd) {
+                // Retry once after a tiny wait in case an atomic replace is mid-rename.
+                if (::WaitForSingleObject(stop_event_, 2u) == WAIT_OBJECT_0)
+                    return;
+                fresh = read_from_disk();
+            }
+            std::lock_guard lock(mutex_);
+            if (shared_.has_cmd != fresh.has_cmd || shared_.raw != fresh.raw) {
+                shared_ = std::move(fresh);
+                published_seq_.fetch_add(1u, std::memory_order_release);
+            }
+        } catch (...) {
+        }
+    }
+
+    void watcher_loop() noexcept
+    {
+        HANDLE change = INVALID_HANDLE_VALUE;
+        auto close_change = [&]() noexcept {
+            if (change != INVALID_HANDLE_VALUE && change != nullptr)
+                ::FindCloseChangeNotification(change);
+            change = INVALID_HANDLE_VALUE;
+        };
+        auto try_open_change = [&]() noexcept -> bool {
+            if (change != INVALID_HANDLE_VALUE)
+                return true;
+            const DWORD attrs = ::GetFileAttributesW(watch_dir_.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                return false;
+            }
+            constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
+                                      FILE_NOTIFY_CHANGE_LAST_WRITE;
+            change = ::FindFirstChangeNotificationW(watch_dir_.c_str(), FALSE, kFilter);
+            return change != INVALID_HANDLE_VALUE && change != nullptr;
+        };
+
+        for (;;) {
+            if (try_open_change()) {
+                HANDLE handles[3] = {stop_event_, wake_event_, change};
+                const DWORD res = ::WaitForMultipleObjects(3u, handles, FALSE, INFINITE);
+                if (res == WAIT_OBJECT_0)
+                    break;
+                if (res == WAIT_OBJECT_0 + 2u) {
+                    // Re-arm BEFORE reading so no concurrent write is lost.
+                    if (!::FindNextChangeNotification(change))
+                        close_change();
+                    publish_from_disk_background();
+                } else if (res == WAIT_OBJECT_0 + 1u) {
+                    publish_from_disk_background();
+                } else {
+                    close_change();
+                    if (::WaitForSingleObject(stop_event_, 100u) == WAIT_OBJECT_0)
+                        break;
+                }
+            } else {
+                HANDLE handles[2] = {stop_event_, wake_event_};
+                const DWORD res = ::WaitForMultipleObjects(2u, handles, FALSE, 250u);
+                if (res == WAIT_OBJECT_0)
+                    break;
+                if (try_open_change())
+                    publish_from_disk_background();
+            }
+        }
+        close_change();
+    }
+
+    std::filesystem::path watch_dir_;
+    HANDLE stop_event_ = nullptr;
+    HANDLE wake_event_ = nullptr;
+    std::thread watcher_;
+#else
+    double non_win_accum_ = 0.0;
+#endif
+    std::mutex mutex_;
+    std::atomic<std::uint64_t> published_seq_{0u};
+    Snapshot shared_{};
+    Snapshot local_{};
+    std::uint64_t local_seq_ = 0u;
+    bool initialized_ = false;
+};
+
 // All VMs in a runtime share one mailbox. A script replaces only its own
 // pages. Use the chunk name so a successful reload inherits the owner's slot.
 class MenuRegistry {
     using Pages = vise::luau::DataArray;
     std::map<std::string, Pages> owners_;
-    std::map<std::string, std::string> page_owners_;
+    std::map<std::string, std::string, std::less<>> page_owners_;
+    MenuCmdCache cmd_cache_;
 
 public:
+    bool accepts_menu_id(const std::string& owner, std::string_view menu_id) const noexcept
+    {
+        if (menu_id.empty())
+            return false;
+        const auto match = page_owners_.find(menu_id);
+        return match != page_owners_.end() && match->second == owner;
+    }
+
     bool accepts(const std::string& owner, std::string_view command) const
     {
         using namespace vise::luau;
@@ -1998,6 +2256,13 @@ public:
         return match != page_owners_.end() && match->second == owner;
     }
 
+    const MenuCmdCache::Snapshot& poll_cmd_cached(bool force_sync) noexcept
+    {
+        return cmd_cache_.current(force_sync);
+    }
+
+    void tick_cmd_cache(double dt) noexcept { cmd_cache_.on_tick(dt); }
+
     bool update(const std::string& owner, const Pages& pages, bool preview)
     {
         using namespace vise::luau;
@@ -2008,7 +2273,7 @@ public:
             next[owner] = pages;
 
         DataArray combined;
-        std::map<std::string, std::string> ids;
+        std::map<std::string, std::string, std::less<>> ids;
         for (const auto& entry : next) {
             for (const auto& page : entry.second) {
                 if (!page.is_object() || combined.size() >= 64u)
@@ -2043,6 +2308,7 @@ public:
         }
         if (!write_menu_bridge_json(json))
             return false;
+        cmd_cache_.notify_dir_activity();
         owners_.swap(next);
         page_owners_.swap(ids);
         return true;
@@ -2210,6 +2476,24 @@ public:
     void release_gameui_map_rows(const Script* restore = nullptr) noexcept;
     void inherit_gameui_map_rows(Script& retiring) noexcept;
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
+    std::size_t live_menu_handler_count() const noexcept
+    {
+        std::size_t count = 0u;
+        for (std::size_t i = 0u; i < menu_handler_count_; ++i) {
+            if (menu_handlers_[i] != LUA_NOREF)
+                ++count;
+        }
+        return count;
+    }
+    std::size_t live_hud_handler_count() const noexcept
+    {
+        std::size_t count = 0u;
+        for (std::size_t i = 0u; i < hud_handler_count_; ++i) {
+            if (hud_handlers_[i] != LUA_NOREF)
+                ++count;
+        }
+        return count;
+    }
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
     // Runs one of this script's vise.exports functions for another script (or itself).
@@ -7198,15 +7482,15 @@ int Script::menu_sync(lua_State* vm)
 int Script::menu_poll_cmd(lua_State* vm)
 {
     const auto& self = script(vm);
-    const auto cmd = vise::luau::read_menu_bridge_cmd_json();
+    const auto& cached = self.menus_.poll_cmd_cached(self.loading_);
     // Read-only listeners and initial stale-click snapshots see the raw mailbox.
     // Once live, publishers only receive commands for pages they actually own.
-    if (!cmd || (self.menu_publisher_ && !self.loading_ &&
-                 !self.menus_.accepts(self.chunk_, *cmd))) {
+    if (!cached.has_cmd || (self.menu_publisher_ && !self.loading_ &&
+                            !self.menus_.accepts_menu_id(self.chunk_, cached.menu_id))) {
         lua_pushnil(vm);
         return 1;
     }
-    lua_pushlstring(vm, cmd->data(), cmd->size());
+    lua_pushlstring(vm, cached.raw.data(), cached.raw.size());
     return 1;
 }
 
@@ -8005,11 +8289,13 @@ void Script::tick(double dt)
     report_dropped_logs();
     tick_log_count_ = 0;
     keep_heap_room();
-    for (std::size_t vk = 0; vk < input_watched_.size(); ++vk) {
-        if (input_watched_[vk] != 0u) {
-            input_prev_[vk] = input_curr_[vk];
-            input_curr_[vk] =
-                vise::luau::is_virtual_key_down_foreground(static_cast<int>(vk)) ? 1u : 0u;
+    if (input_watch_count_ > 0) {
+        for (std::size_t vk = 0; vk < input_watched_.size(); ++vk) {
+            if (input_watched_[vk] != 0u) {
+                input_prev_[vk] = input_curr_[vk];
+                input_curr_[vk] =
+                    vise::luau::is_virtual_key_down_foreground(static_cast<int>(vk)) ? 1u : 0u;
+            }
         }
     }
     if (pad_watched_) {
@@ -8153,6 +8439,14 @@ void Script::dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge
     for (std::size_t i = 0; i < hud_handler_count_; ++i)
         run_ui_handler(hud_handlers_[i], bridge);
 }
+
+// Lock-free UI dispatch counters updated strictly under runtime_mutex whenever
+// scripts load/unload/error or the UI bridge attaches/detaches. Allows DX12
+// Present() -> VISE_LUAU_DISPATCH_UI() to return in <5 ns without taking
+// runtime_mutex when no script has registered matching UI callbacks.
+std::atomic<bool> g_ui_bridge_ready{false};
+std::atomic<std::uint32_t> g_ui_handler_count{0u};
+std::atomic<std::uint32_t> g_ui_hud_handler_count{0u};
 
 struct Runtime {
     struct StatsSnapshot {
@@ -8312,6 +8606,7 @@ struct Runtime {
         } catch (const std::filesystem::filesystem_error&) {
             host.log(VISE_LOG_ERROR, "Luau directory scan failed");
         }
+        menus.tick_cmd_cache(dt);
         if (active && active->needs_tick())
             active->tick(dt);
         for (auto& entry : watched) {
@@ -8335,6 +8630,26 @@ struct Runtime {
         }
     }
 
+    void sync_ui_handler_counts_locked() noexcept
+    {
+        std::size_t menu_total = 0u;
+        std::size_t hud_total = 0u;
+        if (active) {
+            menu_total += active->live_menu_handler_count();
+            hud_total += active->live_hud_handler_count();
+        }
+        for (const auto& entry : watched) {
+            if (entry.second.active) {
+                menu_total += entry.second.active->live_menu_handler_count();
+                hud_total += entry.second.active->live_hud_handler_count();
+            }
+        }
+        g_ui_hud_handler_count.store(static_cast<std::uint32_t>(hud_total),
+                                     std::memory_order_release);
+        g_ui_handler_count.store(static_cast<std::uint32_t>(menu_total + hud_total),
+                                 std::memory_order_release);
+    }
+
     void dispatch_ui_locked(bool overlay_open) noexcept
     {
         if (!ui_bridge)
@@ -8346,6 +8661,7 @@ struct Runtime {
             if (entry.second.active)
                 entry.second.active->dispatch_ui(overlay_open, bridge);
         }
+        sync_ui_handler_counts_locked();
     }
 
     bool replace(std::unique_ptr<Script>& script, const std::string& source, const char* chunk,
@@ -8420,13 +8736,28 @@ struct Runtime {
         script = std::move(candidate);
         script->activate();
         script->publish_init_logs();
+        sync_ui_handler_counts_locked();
         return true;
     }
 
     void poll_directory(double dt, bool force_reload = false, std::size_t* reloaded_out = nullptr)
     {
         const bool was_unavailable = directory->unavailable();
-        const auto* sources = directory->poll(force_reload ? 1.0 : dt, true, force_reload);
+        bool need_unchanged = force_reload || !flat_slot_reported.empty();
+        if (!need_unchanged) {
+            for (const auto& entry : watched) {
+                if (entry.second.package)
+                    continue;
+                if ((entry.second.active && !entry.second.active->dependencies.empty()) ||
+                    !entry.second.rejected_modules.empty() ||
+                    !entry.second.pending_modules.empty()) {
+                    need_unchanged = true;
+                    break;
+                }
+            }
+        }
+        const auto* sources =
+            directory->poll(force_reload ? 1.0 : dt, need_unchanged, force_reload);
         if (force_reload && !sources && !directory->unavailable())
             sources = directory->poll(1.0, true, true);
         if (!was_unavailable && directory->unavailable())
@@ -8564,6 +8895,7 @@ struct Runtime {
             return !source_keys.contains(key);
         });
         report_oversized(oversized);
+        sync_ui_handler_counts_locked();
         directory->accept();
     }
 
@@ -9076,6 +9408,7 @@ struct Runtime {
             }
         }
         report_package_oversized(oversized);
+        sync_ui_handler_counts_locked();
         packages->accept();
     }
 
@@ -15835,7 +16168,10 @@ void VISE_CALL Runtime::tick(void* userdata, double dt) noexcept
     if (!runtime || runtime.get() != userdata || runtime->shutting_down)
         return;
     runtime->script_thread_token.store(current_thread_token(), std::memory_order_release);
-    vise::luau::poll_input_backend();
+    struct InputTickGuard {
+        InputTickGuard() noexcept { vise::luau::poll_input_backend(); }
+        ~InputTickGuard() noexcept { vise::luau::end_input_backend_tick(); }
+    } input_tick_guard;
     std::uint64_t image_base = 0u;
     vise_target_image_info_v1 image{};
     image.size = sizeof(image);
@@ -15977,6 +16313,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         if (!runtime || runtime->host.get() != host || runtime->shutting_down)
             return;
         runtime->shutting_down = true;
+        g_ui_bridge_ready.store(false, std::memory_order_release);
+        g_ui_handler_count.store(0u, std::memory_order_release);
+        g_ui_hud_handler_count.store(0u, std::memory_order_release);
         bridge = runtime->dev_bridge;
         runtime->release_all_owned_canvases();
         runtime->ui_bridge.reset();
@@ -16261,6 +16600,7 @@ VISE_LUAU_SET_UI_BRIDGE(const vise_luau_ui_bridge_v1* bridge)
     if (!runtime || runtime->shutting_down)
         return VISE_ERR_UNAVAILABLE;
     if (!bridge) {
+        g_ui_bridge_ready.store(false, std::memory_order_release);
         runtime->release_all_owned_canvases();
         runtime->ui_bridge.reset();
         return VISE_OK;
@@ -16278,6 +16618,8 @@ VISE_LUAU_SET_UI_BRIDGE(const vise_luau_ui_bridge_v1* bridge)
         runtime->release_all_owned_canvases();
     }
     runtime->ui_bridge = stored;
+    runtime->sync_ui_handler_counts_locked();
+    g_ui_bridge_ready.store(true, std::memory_order_release);
     return VISE_OK;
 }
 
@@ -16357,8 +16699,25 @@ VISE_LUAU_FLUSH_STORAGE(void)
     return ok ? VISE_OK : VISE_ERR_INTERNAL;
 }
 
+extern "C" VISE_PLUGIN_EXPORT int32_t VISE_CALL vise_luau_has_ui_handlers(int32_t overlay_open) noexcept
+{
+    if (!g_ui_bridge_ready.load(std::memory_order_acquire))
+        return 0;
+    const std::uint32_t needed = overlay_open != 0
+                                     ? g_ui_handler_count.load(std::memory_order_acquire)
+                                     : g_ui_hud_handler_count.load(std::memory_order_acquire);
+    return needed != 0u ? 1 : 0;
+}
+
 VISE_LUAU_DISPATCH_UI(int overlay_open)
 {
+    if (!g_ui_bridge_ready.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+    const std::uint32_t needed = overlay_open != 0
+                                     ? g_ui_handler_count.load(std::memory_order_acquire)
+                                     : g_ui_hud_handler_count.load(std::memory_order_acquire);
+    if (needed == 0u)
+        return VISE_OK;
     ScopedLock lock(runtime_mutex);
     if (!runtime || runtime->shutting_down || !runtime->ui_bridge)
         return VISE_ERR_UNAVAILABLE;

@@ -312,6 +312,29 @@ void Trainer::apply_sandbox_toys_tick(vise::NativeHandle ped, double dt) {
         god_mode = self_.god_mode;
     }
 
+    // Fast-path when all 13 sandbox toys are disabled and no transient/cleanup state
+    // remains: skip DOES_ENTITY_EXIST, GET_ENTITY_COORDS, and get_player_vehicle().
+    const bool any_active_or_pending =
+        count_active_toggles(cfg) > 0 ||
+        !sandbox_rt_.floaters.empty() ||
+        !sandbox_rt_.tornado_caught.empty() || !sandbox_rt_.tornado_fx.empty() ||
+        !sandbox_rt_.tornado_flung.empty() || sandbox_rt_.tornado_placed ||
+        !sandbox_rt_.hole_caught.empty() || !sandbox_rt_.hole_fx.empty() ||
+        sandbox_rt_.hole_placed ||
+        !sandbox_rt_.punched.empty() || !sandbox_rt_.punch_hp.empty() ||
+        sandbox_rt_.slam_armed_until > 0.0 || sandbox_rt_.slam_from >= 0.0 ||
+        sandbox_rt_.slam_safe_invincible ||
+        sandbox_rt_.eject_from >= 0.0 || sandbox_rt_.eject_blow_at > 0.0 ||
+        sandbox_rt_.eject_safe_invincible ||
+        !sandbox_rt_.low_grav_vehicles.empty() ||
+        !sandbox_rt_.chain_fuses.empty() || !sandbox_rt_.chain_alive.empty() ||
+        !sandbox_rt_.fires.empty() || !sandbox_rt_.fire_path.empty() ||
+        !sandbox_rt_.lit_peds.empty() ||
+        !sandbox_rt_.grav_gun_floaters.empty() || !sandbox_rt_.frozen_entities.empty();
+    if (!any_active_or_pending) {
+        return;
+    }
+
     if (!live_entity(inv_, ped)) {
         return;
     }

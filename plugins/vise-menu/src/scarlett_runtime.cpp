@@ -3065,16 +3065,18 @@ std::vector<uint32_t> read_loaded_weather_hashes() noexcept {
     if (base == 0u) {
         return out;
     }
+    ReadableRegionCache image_cache{};
     uint32_t count = 0u;
     uintptr_t table = 0u;
-    if (!safe_read(base + kRvaWeatherCount, count) || count == 0u || count > 512u ||
-        !safe_read(base + kRvaWeatherTable, table) || table == 0u) {
+    if (!safe_read_cached(base + kRvaWeatherCount, count, image_cache) || count == 0u || count > 512u ||
+        !safe_read_cached(base + kRvaWeatherTable, table, image_cache) || table == 0u) {
         return out;
     }
     out.reserve(count);
+    ReadableRegionCache table_cache{};
     for (uint32_t i = 0u; i < count; ++i) {
         uint32_t h = 0u;
-        if (!safe_read(table + static_cast<uintptr_t>(i) * 0x38u, h)) {
+        if (!safe_read_cached(table + static_cast<uintptr_t>(i) * 0x38u, h, table_cache)) {
             break;
         }
         if (h != 0u && std::find(out.begin(), out.end(), h) == out.end()) {
@@ -3099,40 +3101,44 @@ uint64_t pick_loaded_ped_model_hash64(size_t pick_index) noexcept {
     if (base == 0u) {
         return 0u;
     }
+    ReadableRegionCache image_cache{};
     uintptr_t slot_base = 0u;
     uint32_t stride = 0u;
     uint32_t max_slots = 0u;
     uintptr_t bitmap = 0u;
-    if (!safe_read(base + 0x076D5C98u, slot_base) ||
-        !safe_read(base + 0x076D5CA0u, stride) ||
-        !safe_read(base + 0x076D5CA8u, max_slots) ||
-        !safe_read(base + 0x076D5CC0u, bitmap)) {
+    if (!safe_read_cached(base + 0x076D5C98u, slot_base, image_cache) ||
+        !safe_read_cached(base + 0x076D5CA0u, stride, image_cache) ||
+        !safe_read_cached(base + 0x076D5CA8u, max_slots, image_cache) ||
+        !safe_read_cached(base + 0x076D5CC0u, bitmap, image_cache)) {
         return 0u;
     }
     if (slot_base == 0u || stride == 0u || bitmap == 0u || max_slots == 0u || max_slots > 0x3FFFFFu) {
         return 0u;
     }
 
+    ReadableRegionCache bitmap_cache{};
+    ReadableRegionCache slot_cache{};
+    ReadableRegionCache info_cache{};
     uint64_t first = 0u;
     size_t seen = 0u;
     for (uint32_t s = 0u; s < max_slots; ++s) {
         uint8_t byte_val = 0u;
-        if (!safe_read(bitmap + static_cast<uintptr_t>(s >> 3u), byte_val)) {
+        if (!safe_read_cached(bitmap + static_cast<uintptr_t>(s >> 3u), byte_val, bitmap_cache)) {
             break;
         }
         if (((byte_val >> (s & 7u)) & 1u) == 0u) {
             continue;
         }
         uintptr_t info = 0u;
-        if (!safe_read(slot_base + static_cast<uintptr_t>(s) * stride, info) || info == 0u) {
+        if (!safe_read_cached(slot_base + static_cast<uintptr_t>(s) * stride, info, slot_cache) || info == 0u) {
             continue;
         }
         uint8_t type_byte = 0u;
-        if (!safe_read(info + 0x99u, type_byte) || (type_byte & 0x07u) != 6u) {
+        if (!safe_read_cached(info + 0x99u, type_byte, info_cache) || (type_byte & 0x07u) != 6u) {
             continue;
         }
         uint64_t h = 0u;
-        if (!safe_read(info + 0x60u, h) || h == 0u) {
+        if (!safe_read_cached(info + 0x60u, h, info_cache) || h == 0u) {
             continue;
         }
         if (first == 0u) {
@@ -3154,14 +3160,15 @@ std::vector<LiveModelEntry> enumerate_loaded_ped_models(size_t max_entries) noex
     if (base == 0u) {
         return out;
     }
+    ReadableRegionCache image_cache{};
     uintptr_t slot_base = 0u;
     uint32_t stride = 0u;
     uint32_t max_slots = 0u;
     uintptr_t bitmap = 0u;
-    if (!safe_read(base + kRvaModelSlotArray, slot_base) ||
-        !safe_read(base + kRvaModelSlotStride, stride) ||
-        !safe_read(base + kRvaModelMaxSlots, max_slots) ||
-        !safe_read(base + kRvaModelOccupiedBitmap, bitmap)) {
+    if (!safe_read_cached(base + kRvaModelSlotArray, slot_base, image_cache) ||
+        !safe_read_cached(base + kRvaModelSlotStride, stride, image_cache) ||
+        !safe_read_cached(base + kRvaModelMaxSlots, max_slots, image_cache) ||
+        !safe_read_cached(base + kRvaModelOccupiedBitmap, bitmap, image_cache)) {
         return out;
     }
     if (slot_base < 0x10000u || stride == 0u || stride > 0x1000u ||
@@ -3170,26 +3177,30 @@ std::vector<LiveModelEntry> enumerate_loaded_ped_models(size_t max_entries) noex
     }
 
     try {
+        ReadableRegionCache bitmap_cache{};
+        ReadableRegionCache slot_cache{};
+        ReadableRegionCache info_cache{};
         std::unordered_set<uint64_t> seen;
         seen.reserve(std::min<size_t>(max_entries, 1024u));
         for (uint32_t s = 0u; s < max_slots && out.size() < max_entries; ++s) {
             uint8_t byte_val = 0u;
-            if (!safe_read(bitmap + static_cast<uintptr_t>(s >> 3u), byte_val)) {
+            if (!safe_read_cached(bitmap + static_cast<uintptr_t>(s >> 3u), byte_val, bitmap_cache)) {
                 break;
             }
             if (((byte_val >> (s & 7u)) & 1u) == 0u) {
                 continue;
             }
             uintptr_t info = 0u;
-            if (!safe_read(slot_base + static_cast<uintptr_t>(s) * stride, info) || info < 0x10000u) {
+            if (!safe_read_cached(slot_base + static_cast<uintptr_t>(s) * stride, info, slot_cache) ||
+                info < 0x10000u) {
                 continue;
             }
             uint8_t type_byte = 0u;
-            if (!safe_read(info + 0x99u, type_byte) || (type_byte & 0x07u) != 6u) {
+            if (!safe_read_cached(info + 0x99u, type_byte, info_cache) || (type_byte & 0x07u) != 6u) {
                 continue;
             }
             uint64_t h = 0u;
-            if (!safe_read(info + 0x60u, h) || h == 0u) {
+            if (!safe_read_cached(info + 0x60u, h, info_cache) || h == 0u) {
                 continue;
             }
             if (!seen.insert(h).second) {
@@ -3223,14 +3234,15 @@ std::vector<LiveModelEntry> enumerate_loaded_object_models(size_t max_entries) n
     if (base == 0u) {
         return out;
     }
+    ReadableRegionCache image_cache{};
     uintptr_t slot_base = 0u;
     uint32_t stride = 0u;
     uint32_t max_slots = 0u;
     uintptr_t bitmap = 0u;
-    if (!safe_read(base + kRvaModelSlotArray, slot_base) ||
-        !safe_read(base + kRvaModelSlotStride, stride) ||
-        !safe_read(base + kRvaModelMaxSlots, max_slots) ||
-        !safe_read(base + kRvaModelOccupiedBitmap, bitmap)) {
+    if (!safe_read_cached(base + kRvaModelSlotArray, slot_base, image_cache) ||
+        !safe_read_cached(base + kRvaModelSlotStride, stride, image_cache) ||
+        !safe_read_cached(base + kRvaModelMaxSlots, max_slots, image_cache) ||
+        !safe_read_cached(base + kRvaModelOccupiedBitmap, bitmap, image_cache)) {
         return out;
     }
     if (slot_base < 0x10000u || stride == 0u || stride > 0x1000u ||
@@ -3239,26 +3251,30 @@ std::vector<LiveModelEntry> enumerate_loaded_object_models(size_t max_entries) n
     }
 
     try {
+        ReadableRegionCache bitmap_cache{};
+        ReadableRegionCache slot_cache{};
+        ReadableRegionCache info_cache{};
         std::unordered_set<uint64_t> seen;
         seen.reserve(std::min<size_t>(max_entries, 1024u));
         for (uint32_t s = 0u; s < max_slots && out.size() < max_entries; ++s) {
             uint8_t byte_val = 0u;
-            if (!safe_read(bitmap + static_cast<uintptr_t>(s >> 3u), byte_val)) {
+            if (!safe_read_cached(bitmap + static_cast<uintptr_t>(s >> 3u), byte_val, bitmap_cache)) {
                 break;
             }
             if (((byte_val >> (s & 7u)) & 1u) == 0u) {
                 continue;
             }
             uintptr_t info = 0u;
-            if (!safe_read(slot_base + static_cast<uintptr_t>(s) * stride, info) || info < 0x10000u) {
+            if (!safe_read_cached(slot_base + static_cast<uintptr_t>(s) * stride, info, slot_cache) ||
+                info < 0x10000u) {
                 continue;
             }
             // Binary-verified 1.0.2.1 _IS_THIS_MODEL_AN_OBJECT (0x04482590):
             // checks (info+0x52 & 2) != 0, excluding vehicles (type==5) and peds (type==6).
             uint8_t flags52 = 0u;
             uint8_t type_byte = 0u;
-            if (!safe_read(info + 0x52u, flags52) || (flags52 & 0x02u) == 0u ||
-                !safe_read(info + 0x99u, type_byte)) {
+            if (!safe_read_cached(info + 0x52u, flags52, info_cache) || (flags52 & 0x02u) == 0u ||
+                !safe_read_cached(info + 0x99u, type_byte, info_cache)) {
                 continue;
             }
             const uint8_t mi_type = static_cast<uint8_t>(type_byte & 0x07u);
@@ -3266,7 +3282,7 @@ std::vector<LiveModelEntry> enumerate_loaded_object_models(size_t max_entries) n
                 continue;
             }
             uint64_t h = 0u;
-            if (!safe_read(info + 0x60u, h) || h == 0u) {
+            if (!safe_read_cached(info + 0x60u, h, info_cache) || h == 0u) {
                 continue;
             }
             if (!seen.insert(h).second) {

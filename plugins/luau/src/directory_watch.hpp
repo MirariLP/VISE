@@ -55,6 +55,12 @@ public:
     explicit DirectoryWatch(std::filesystem::path directory,
                             std::size_t max_scripts = default_max_scripts,
                             std::size_t max_source_bytes = default_max_source_bytes);
+    ~DirectoryWatch() noexcept;
+    DirectoryWatch(const DirectoryWatch&) = delete;
+    DirectoryWatch& operator=(const DirectoryWatch&) = delete;
+    DirectoryWatch(DirectoryWatch&& other) noexcept;
+    DirectoryWatch& operator=(DirectoryWatch&& other) noexcept;
+
     const std::filesystem::path& directory() const noexcept { return directory_; }
     std::size_t max_scripts() const noexcept { return max_scripts_; }
     std::size_t max_source_bytes() const noexcept { return max_source_bytes_; }
@@ -75,7 +81,13 @@ public:
     std::size_t entry_limit() const noexcept;
     // Flat names a package shadows: they are neither read nor counted against
     // max_scripts, so a package copy never costs a second slot.
-    void set_shadowed_names(std::set<std::u8string> names) { shadowed_ = std::move(names); }
+    void set_shadowed_names(std::set<std::u8string> names)
+    {
+        if (shadowed_ != names) {
+            shadowed_ = std::move(names);
+            shadowed_dirty_ = true;
+        }
+    }
 
 private:
     struct Snapshot {
@@ -90,9 +102,16 @@ private:
         std::filesystem::file_time_type last_write_time{};
         std::string content;
         bool oversized = false;
+        std::uint64_t seen_gen = 0;
     };
 
-    std::optional<Snapshot> read_snapshot(bool force_reload);
+    enum class ScanOutcome { failed, unchanged, changed };
+
+    ScanOutcome scan_directory(bool force_reload);
+    void rebuild_observed_from_cache();
+    void close_change_handle() noexcept;
+    bool try_skip_unchanged_scan() noexcept;
+    void ensure_change_handle_before_scan() noexcept;
 
     std::filesystem::path directory_;
     std::size_t max_scripts_ = default_max_scripts;
@@ -103,6 +122,10 @@ private:
     std::vector<char> read_buffer_;
     double until_poll_ = 0;
     bool pending_ = false;
+    bool shadowed_dirty_ = false;
+    bool has_grace_files_ = true;
+    std::uint64_t scan_gen_ = 0;
+    void* change_handle_ = nullptr; // Win32 FindFirstChangeNotificationW handle (nullptr when unused)
     Unavailable unavailable_ = Unavailable::no;
     std::size_t scripts_found_ = 0;
     std::size_t last_content_reads_ = 0;

@@ -4,6 +4,7 @@
 #include "input_nav.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
+#include "plugin_menu_registry.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -2172,6 +2173,7 @@ void OverlayD3D11::thread_main() {
             if (self) {
                 self->running_.store(false, std::memory_order_release);
             }
+            global_overlay_input_state().clear_publisher();
         }
     } cleanup_guard{
         this,
@@ -2187,6 +2189,10 @@ void OverlayD3D11::thread_main() {
 
     // Captured once. Without vise_core.dll (unit tests) settled() is immediate.
     OverlayBootWait boot_wait = OverlayBootWait::capture();
+    HudState cached_hud{};
+    Clock::time_point last_hud_poll{};
+    bool prev_menu_open = false;
+    bool last_any_content = false;
 
     try {
     bool quit = false;
@@ -2223,9 +2229,20 @@ void OverlayD3D11::thread_main() {
         }
 
         // Track the game process's primary visible non-overlay window.
-        if (!target_hwnd || !IsWindow(target_hwnd) || !IsWindowVisible(target_hwnd) ||
-            IsIconic(target_hwnd) || (now - last_window_scan) > std::chrono::milliseconds(500)) {
-            target_hwnd = find_game_window(hwnd);
+        // Cache target_hwnd until !IsWindow(target_hwnd) instead of calling
+        // EnumWindows() every 500 ms while the game window is valid and visible.
+        if (!target_hwnd || !IsWindow(target_hwnd)) {
+            target_hwnd = nullptr;
+            if (last_window_scan == Clock::time_point{} ||
+                (now - last_window_scan) >= std::chrono::milliseconds(500)) {
+                target_hwnd = find_game_window(hwnd);
+                last_window_scan = now;
+            }
+        } else if (!IsWindowVisible(target_hwnd) &&
+                   (now - last_window_scan) >= std::chrono::milliseconds(500)) {
+            if (HWND replacement = find_game_window(hwnd)) {
+                target_hwnd = replacement;
+            }
             last_window_scan = now;
         }
 
@@ -2237,6 +2254,7 @@ void OverlayD3D11::thread_main() {
                                   IsWindowVisible(target_hwnd) && !IsIconic(target_hwnd) &&
                                   get_client_screen_rect(target_hwnd, target_rect);
         const bool game_foreground = target_ready && is_process_foreground();
+        global_overlay_input_state().publish_from_overlay(game_foreground, &InputPoller::vk_down);
 
         if (!target_ready) {
             ui_->apply_open_request(false);
@@ -2295,7 +2313,6 @@ void OverlayD3D11::thread_main() {
         // Poll keyboard/gamepad input and drain queued toasts/settings BEFORE touching
         // any overlay HWND or D3D11 device so idle gameplay stays completely untouched.
         // Guarded against C++ and SEH faults so F4 / Backspace / gamepad toggle stay alive.
-        HudState hud{};
         (void)run_guarded_phase("frame.input", [&]() {
             input.tick(ui_, xinput, current_now_ms);
             ui_->apply_open_request(target_ready);
@@ -2304,13 +2321,22 @@ void OverlayD3D11::thread_main() {
         const bool menu_open_now = ui_->is_open();
         host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active());
         xinput.set_suppress_mask(menu_open_now ? kXInputMenuSuppressMask : 0u);
-        if (hud_provider_) {
+        const bool hud_poll_due =
+            (last_hud_poll == Clock::time_point{}) ||
+            menu_open_now || prev_menu_open || last_any_content ||
+            global_overlay_input_state().fast_hud_poll() ||
+            (now - last_hud_poll) >= std::chrono::milliseconds(250);
+        if (hud_provider_ && hud_poll_due) {
             (void)run_guarded_phase("frame.hud_provider", [&]() {
-                hud = hud_provider_();
+                cached_hud = hud_provider_();
             });
+            last_hud_poll = now;
         }
+        prev_menu_open = menu_open_now;
+        const HudState& hud = cached_hud;
 
         const bool any_content = ui_->has_visible_content(hud);
+        last_any_content = any_content;
         const bool hwnd_fallback = wine_runtime || d3d.mode == RenderMode::HwndFallback;
         const bool ready_for_passive =
             graphics_ready || (now - first_target_ready_time) >= std::chrono::milliseconds(1500);

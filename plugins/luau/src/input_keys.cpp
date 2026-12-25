@@ -147,9 +147,19 @@ struct User32Api {
 
 INIT_ONCE g_user32_once = INIT_ONCE_STATIC_INIT;
 User32Api g_user32_api{};
+DWORD g_current_pid = 0u;
+
+// Per-tick Windows foreground cache: populated lazily on the first key query
+// inside a tick and invalidated at tick boundaries, avoiding repeated
+// GetForegroundWindow + GetWindowThreadProcessId calls when multiple keys are
+// watched, and doing zero Win32 calls on ticks where no script checks keys.
+thread_local bool g_fg_tick_active = false;
+thread_local bool g_fg_cache_valid = false;
+thread_local bool g_fg_cached_value = false;
 
 BOOL CALLBACK init_user32_api(PINIT_ONCE, PVOID, PVOID*) noexcept
 {
+    g_current_pid = ::GetCurrentProcessId();
     HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
     if (!user32)
         user32 = ::LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -164,6 +174,24 @@ BOOL CALLBACK init_user32_api(PINIT_ONCE, PVOID, PVOID*) noexcept
         reinterpret_cast<User32Api::GetWindowThreadProcessIdFn>(
             ::GetProcAddress(user32, "GetWindowThreadProcessId"));
     return TRUE;
+}
+
+bool query_process_foreground_win32() noexcept
+{
+    if (g_fg_tick_active && g_fg_cache_valid)
+        return g_fg_cached_value;
+    const HWND fg = g_user32_api.get_foreground_window();
+    bool is_fg = false;
+    if (fg) {
+        DWORD fg_pid = 0;
+        g_user32_api.get_window_thread_process_id(fg, &fg_pid);
+        is_fg = (fg_pid != 0u && fg_pid == g_current_pid);
+    }
+    if (g_fg_tick_active) {
+        g_fg_cached_value = is_fg;
+        g_fg_cache_valid = true;
+    }
+    return is_fg;
 }
 #endif
 
@@ -255,12 +283,7 @@ bool is_virtual_key_down_foreground(int vk) noexcept
         !g_user32_api.get_window_thread_process_id) {
         return false;
     }
-    const HWND fg = g_user32_api.get_foreground_window();
-    if (!fg)
-        return false;
-    DWORD fg_pid = 0;
-    g_user32_api.get_window_thread_process_id(fg, &fg_pid);
-    if (fg_pid != ::GetCurrentProcessId())
+    if (!query_process_foreground_win32())
         return false;
     return (g_user32_api.get_async_key_state(vk) & 0x8000) != 0;
 #elif defined(__linux__)
@@ -272,14 +295,31 @@ bool is_virtual_key_down_foreground(int vk) noexcept
 
 void poll_input_backend() noexcept
 {
-#if defined(__linux__)
+#ifdef _WIN32
+    g_fg_tick_active = true;
+    g_fg_cache_valid = false;
+    g_fg_cached_value = false;
+#elif defined(__linux__)
     global_linux_evdev_backend().poll();
+#endif
+}
+
+void end_input_backend_tick() noexcept
+{
+#ifdef _WIN32
+    g_fg_tick_active = false;
+    g_fg_cache_valid = false;
+    g_fg_cached_value = false;
 #endif
 }
 
 void shutdown_input_backend() noexcept
 {
-#if defined(__linux__)
+#ifdef _WIN32
+    g_fg_tick_active = false;
+    g_fg_cache_valid = false;
+    g_fg_cached_value = false;
+#elif defined(__linux__)
     global_linux_evdev_backend().shutdown();
 #endif
 }

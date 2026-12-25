@@ -165,6 +165,8 @@ struct MnkRuntime {
     vise_mnk::XInputVirtualBridge bridge{};
     vise_mnk::Sdl3VirtualBridge sdl_bridge{};
     std::atomic<bool> shutting_down{false};
+    std::atomic<bool> enabled_atomic{true};
+    std::atomic<bool> has_core_menu_open_api{false};
     std::atomic<bool> sdl_bridge_logged{false};
     std::atomic<bool> sdl_physical_pad_detected{false};
     std::atomic<bool> xinput_physical_pad_detected{false};
@@ -431,7 +433,7 @@ void poll_thread_main(MnkRuntime* rt) {
         DWORD wait_ms = 0u;
         if (next_step > now) {
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(next_step - now);
-            wait_ms = static_cast<DWORD>(std::clamp<long long>(rem.count(), 1, 8));
+            wait_ms = static_cast<DWORD>(std::clamp<long long>(rem.count(), 1, 50));
         }
 
         const DWORD wait_res = MsgWaitForMultipleObjects(
@@ -604,6 +606,9 @@ void poll_thread_main(MnkRuntime* rt) {
                     rt->sdl_bridge.set_virtual_pad(&*rest, true);
                 }
             }
+            if (!cfg.enabled && !cursor_clipped && !virtual_pad_active && !sdl_virtual_pad_active) {
+                next_step = step_now + std::chrono::milliseconds(50);
+            }
             continue;
         }
         set_raw_mouse_capture(hooks.register_raw_mouse);
@@ -767,6 +772,7 @@ void VISE_CALL menu_on_toggle_enabled(void* user, int32_t enabled) {
         rt->config.enabled = (enabled != 0);
         now_enabled = rt->config.enabled;
     }
+    rt->enabled_atomic.store(now_enabled, std::memory_order_release);
     if (!now_enabled) {
         rt->mouse_look_desired.store(false, std::memory_order_release);
     }
@@ -928,13 +934,16 @@ void VISE_CALL menu_on_reset_defaults(void* user) {
     if (rt == nullptr || rt->shutting_down.load(std::memory_order_acquire)) {
         return;
     }
+    bool now_enabled = true;
     {
         std::lock_guard lock(rt->config_mutex);
         rt->config = vise_mnk::MnkConfig{};
         if (rt->native_mnk_runner_detected) {
             rt->config.enabled = false;
         }
+        now_enabled = rt->config.enabled;
     }
+    rt->enabled_atomic.store(now_enabled, std::memory_order_release);
     rt->mouse_look_desired.store(false, std::memory_order_release);
     persist_config(*rt);
     rt->menu_refresh_needed.store(true, std::memory_order_release);
@@ -1155,11 +1164,47 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     if (rt == nullptr || rt->shutting_down.load(std::memory_order_acquire)) {
         return;
     }
+
+    // Immediate atomic standby fast-path: when a native-MnK runner (e.g. victory-amd.exe)
+    // is active and vise-mnk is disabled, return in <1 us with zero GetModuleHandleW,
+    // zero config_mutex locks, zero cross-DLL calls, and zero string allocations.
+    const bool enabled_now = rt->enabled_atomic.load(std::memory_order_acquire);
+    if (!enabled_now && rt->native_mnk_runner_detected) {
+        if (rt->menu_ext != nullptr) {
+            if (rt->menu_refresh_needed.load(std::memory_order_acquire) &&
+                rt->menu_refresh_needed.exchange(false, std::memory_order_acq_rel)) {
+                rebuild_vise_menu_items(*rt);
+            }
+            if (rt->status_dump_requested.load(std::memory_order_acquire) &&
+                rt->status_dump_requested.exchange(false, std::memory_order_acq_rel)) {
+                log_status_snapshot(*rt);
+            }
+            return;
+        }
+        const uint64_t tick = rt->tick_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const bool menu_probe = (tick <= 300u) ? ((tick % 30u) == 0u) : ((tick % 120u) == 0u);
+        if (menu_probe) {
+            try_attach_vise_menu(*rt);
+        }
+        if (rt->status_dump_requested.load(std::memory_order_acquire) &&
+            rt->status_dump_requested.exchange(false, std::memory_order_acq_rel)) {
+            log_status_snapshot(*rt);
+        }
+        return;
+    }
+
     const uint64_t tick = rt->tick_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
     const bool probe_slot = (tick <= 300u) ? ((tick % 30u) == 0u) : ((tick % 60u) == 0u);
+#ifdef _WIN32
+    const bool poll_active = rt->poll_running.load(std::memory_order_acquire);
+#else
+    const bool poll_active = false;
+#endif
+    // If the user just opted in from native standby, attach bridges immediately instead of waiting.
+    const bool want_bridge_probe = probe_slot || (enabled_now && !poll_active);
 
     // Retry xinput1_4 / SDL3 virtual pad bridge attachment if loaded lazily while poll thread is standby.
-    if (!rt->bridge.available() && probe_slot) {
+    if (!rt->bridge.available() && want_bridge_probe) {
         if (rt->bridge.attach()) {
 #ifdef _WIN32
             start_poll_thread(*rt);
@@ -1168,12 +1213,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             log_msg(rt->host, VISE_LOG_INFO, "[vise-mnk] attached to xinput1_4 virtual pad bridge");
         }
     }
-    if (!rt->sdl_bridge.available() && probe_slot) {
-#ifdef _WIN32
-        const bool poll_active = rt->poll_running.load(std::memory_order_acquire);
-#else
-        const bool poll_active = false;
-#endif
+    if (!rt->sdl_bridge.available() && want_bridge_probe) {
         if (!poll_active && rt->sdl_bridge.try_attach()) {
 #ifdef _WIN32
             start_poll_thread(*rt);
@@ -1181,24 +1221,38 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             log_sdl3_attached_once(*rt);
         }
     }
+#ifdef _WIN32
+    if (enabled_now && !rt->poll_running.load(std::memory_order_acquire) &&
+        (rt->bridge.available() || rt->sdl_bridge.available())) {
+        start_poll_thread(*rt);
+    }
+#endif
 
     // Retry vise-menu extension registration if vise-mnk loaded before vise-menu.
     if (rt->menu_ext == nullptr && probe_slot) {
         try_attach_vise_menu(*rt);
     }
+    const bool core_menu_api = rt->has_core_menu_open_api.load(std::memory_order_relaxed);
 #ifdef _WIN32
-    if (rt->menu_query != nullptr &&
+    // Avoid acquiring LdrpLoaderLock via GetModuleHandleW on every frame; verify module
+    // liveness on the probe cadence or when menu_query fallback is actively needed.
+    if (rt->menu_query != nullptr && (probe_slot || !core_menu_api) &&
         (rt->menu_module == nullptr || GetModuleHandleW(L"vise-menu.asi") != rt->menu_module)) {
         clear_vise_menu_handles(*rt);
         rt->menu_query = nullptr;
     }
 #endif
-    rt->menu_reported_open.store(vise_mnk::menu_ext_reports_open(rt->menu_query),
-                                 std::memory_order_release);
+    if (!core_menu_api) {
+        rt->menu_reported_open.store(vise_mnk::menu_ext_reports_open(rt->menu_query),
+                                     std::memory_order_release);
+    } else if (rt->menu_reported_open.load(std::memory_order_relaxed)) {
+        rt->menu_reported_open.store(false, std::memory_order_release);
+    }
 
     // Keep live status row and numeric values synchronized in vise-menu without per-frame churn.
     if (rt->menu_ext != nullptr) {
-        bool should_rebuild = rt->menu_refresh_needed.exchange(false, std::memory_order_acq_rel);
+        bool should_rebuild = rt->menu_refresh_needed.load(std::memory_order_acquire) &&
+                              rt->menu_refresh_needed.exchange(false, std::memory_order_acq_rel);
         if (!should_rebuild && (tick % 15u) == 0u) {
             const auto cfg = snapshot_config(*rt);
             const std::string cur_status = format_menu_status_label(*rt, cfg);
@@ -1211,7 +1265,8 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         }
     }
 
-    if (rt->status_dump_requested.exchange(false, std::memory_order_acq_rel)) {
+    if (rt->status_dump_requested.load(std::memory_order_acquire) &&
+        rt->status_dump_requested.exchange(false, std::memory_order_acq_rel)) {
         log_status_snapshot(*rt);
     }
 }
@@ -1347,6 +1402,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             rt->native_mnk_runner_reason = native_reason;
         }
 
+        rt->enabled_atomic.store(rt->config.enabled, std::memory_order_release);
+        rt->has_core_menu_open_api.store(
+            host != nullptr &&
+                host->size >= offsetof(vise_host_api_v1, is_menu_open) + sizeof(host->is_menu_open) &&
+                host->is_menu_open != nullptr,
+            std::memory_order_release);
         rt->mouse_look_desired.store(
             rt->config.enabled && rt->config.mouse_look_on_start,
             std::memory_order_release);
@@ -1358,32 +1419,30 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                     "[vise-mnk] standby: " + runner + " provides native mouse and keyboard (" +
                     rt->native_mnk_runner_reason +
                     "). Set enabled=1 or force_enable=1 in vise-mnk.ini to opt in.");
-        }
-
-        const bool bridge_ok = rt->bridge.attach();
-        const bool sdl_ok = rt->sdl_bridge.try_attach();
-        if (bridge_ok || sdl_ok) {
+        } else {
+            const bool bridge_ok = rt->bridge.attach();
+            const bool sdl_ok = rt->sdl_bridge.try_attach();
+            if (bridge_ok || sdl_ok) {
 #ifdef _WIN32
-            start_poll_thread(*rt);
+                start_poll_thread(*rt);
 #endif
-            log_sdl3_attached_once(*rt);
-        }
-        if ((bridge_ok || sdl_ok) && !native_standby) {
-            char buf[360]{};
-            std::snprintf(
-                buf,
-                sizeof(buf),
-                "[vise-mnk] active: universal PC MnK -> virtual XInput/SDL3 gamepad "
-                "(enabled=%s, sens=%.2f, aim_mult=%.2f, dz=%.2f, invert_y=%s, F2=Mouse Look, X=Xbox X QTE fix)",
-                rt->config.enabled ? "on" : "off",
-                static_cast<double>(rt->config.sensitivity),
-                static_cast<double>(rt->config.aim_sens_mult),
-                static_cast<double>(rt->config.deadzone_comp),
-                rt->config.invert_y ? "on" : "off");
-            log_msg(rt->host, VISE_LOG_INFO, buf);
-        } else if (!native_standby) {
-            log_msg(rt->host, VISE_LOG_INFO,
-                    "[vise-mnk] xinput1_4 virtual pad bridge not present (standby mode)");
+                log_sdl3_attached_once(*rt);
+                char buf[360]{};
+                std::snprintf(
+                    buf,
+                    sizeof(buf),
+                    "[vise-mnk] active: universal PC MnK -> virtual XInput/SDL3 gamepad "
+                    "(enabled=%s, sens=%.2f, aim_mult=%.2f, dz=%.2f, invert_y=%s, F2=Mouse Look, X=Xbox X QTE fix)",
+                    rt->config.enabled ? "on" : "off",
+                    static_cast<double>(rt->config.sensitivity),
+                    static_cast<double>(rt->config.aim_sens_mult),
+                    static_cast<double>(rt->config.deadzone_comp),
+                    rt->config.invert_y ? "on" : "off");
+                log_msg(rt->host, VISE_LOG_INFO, buf);
+            } else {
+                log_msg(rt->host, VISE_LOG_INFO,
+                        "[vise-mnk] xinput1_4 virtual pad bridge not present (standby mode)");
+            }
         }
 
         try_attach_vise_menu(*rt);
