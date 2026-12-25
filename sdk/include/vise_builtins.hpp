@@ -2374,3 +2374,96 @@ struct PedLawState {
 }
 
 } // namespace vise::law
+
+namespace vise::doors {
+
+inline constexpr uint64_t get_count_hash = 0x5649534544524354ull;    // "VISEDRCT"
+inline constexpr uint64_t snapshot_hash = 0x564953454452534Eull;     // "VISEDRSN"
+inline constexpr uint64_t snapshot_at_hash = 0x5649534544525341ull;  // "VISEDRSA"
+inline constexpr uint64_t get_info_hash = 0x564953454452494Eull;     // "VISEDRIN"
+inline constexpr uint64_t get_pos_hash = 0x5649534544525053ull;      // "VISEDRPS"
+inline constexpr uint64_t find_nearest_hash = 0x564953454452464Eull; // "VISEDRFN"
+
+struct DoorInfo {
+    uint32_t flags = 0u;
+    float open_ratio = 0.0f;
+    float target_ratio = 0.0f;
+
+    [[nodiscard]] constexpr bool locked() const noexcept { return (flags & 0x1u) != 0u; }
+    [[nodiscard]] constexpr bool broken() const noexcept { return (flags & 0x280000u) == 0x80000u; }
+    [[nodiscard]] constexpr bool permanently_locked() const noexcept
+    {
+        return flags == 0x01000001u;
+    }
+};
+
+// VISE::_DOOR_GET_COUNT() -> i32 live valid world door count.
+[[nodiscard]] inline std::optional<int32_t> get_count(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(get_count_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+// VISE::_DOOR_SNAPSHOT() -> i32 count captured into calling thread's snapshot.
+[[nodiscard]] inline std::optional<int32_t> snapshot(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(snapshot_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+// VISE::_DOOR_SNAPSHOT_AT(index) -> u64 door id (0 if out of range).
+[[nodiscard]] inline std::optional<uint64_t> snapshot_at(vise::Host host, int32_t index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(index))
+        return std::nullopt;
+    if (host.invoke_native(snapshot_at_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_u64();
+}
+
+// VISE::_DOOR_GET_INFO(door_id) -> { flags, open_ratio, target_ratio } (nullopt if not found).
+[[nodiscard]] inline std::optional<DoorInfo> get_info(vise::Host host, uint64_t door_id) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u64(door_id))
+        return std::nullopt;
+    if (host.invoke_native(get_info_hash, call) != VISE_OK || call.ctx.return_count < 4u ||
+        !call.return_bool(0u)) {
+        return std::nullopt;
+    }
+    return DoorInfo{call.return_u32(1u), call.return_f32(2u), call.return_f32(3u)};
+}
+
+// VISE::_DOOR_GET_POS(door_id) -> world position (nullopt if unstreamed/not found).
+[[nodiscard]] inline std::optional<vise::Vec3> get_pos(vise::Host host, uint64_t door_id) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u64(door_id))
+        return std::nullopt;
+    if (host.invoke_native(get_pos_hash, call) != VISE_OK || call.ctx.return_count < 3u ||
+        !call.return_bool(0u)) {
+        return std::nullopt;
+    }
+    return call.return_vec3(1u);
+}
+
+// VISE::_DOOR_FIND_NEAREST(x, y, z, max_radius) -> u64 closest streamed door id (0 if none).
+[[nodiscard]] inline std::optional<uint64_t> find_nearest(vise::Host host, vise::Vec3 position,
+                                                          float max_radius) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_f32(position.x) || !call.push_f32(position.y) || !call.push_f32(position.z) ||
+        !call.push_f32(max_radius)) {
+        return std::nullopt;
+    }
+    if (host.invoke_native(find_nearest_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_u64();
+}
+
+} // namespace vise::doors

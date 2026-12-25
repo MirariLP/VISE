@@ -444,6 +444,36 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x564953454C415749",
         "signature": "h->i32",
     },
+    "VISE::_DOOR_GET_COUNT": {
+        "name": "VISE::_DOOR_GET_COUNT",
+        "hash": "0x5649534544524354",
+        "signature": "->i32",
+    },
+    "VISE::_DOOR_SNAPSHOT": {
+        "name": "VISE::_DOOR_SNAPSHOT",
+        "hash": "0x564953454452534E",
+        "signature": "->i32",
+    },
+    "VISE::_DOOR_SNAPSHOT_AT": {
+        "name": "VISE::_DOOR_SNAPSHOT_AT",
+        "hash": "0x5649534544525341",
+        "signature": "i32->u64",
+    },
+    "VISE::_DOOR_GET_INFO": {
+        "name": "VISE::_DOOR_GET_INFO",
+        "hash": "0x564953454452494E",
+        "signature": "u64->b,u32,f32,f32",
+    },
+    "VISE::_DOOR_GET_POS": {
+        "name": "VISE::_DOOR_GET_POS",
+        "hash": "0x5649534544525053",
+        "signature": "u64->b,v3",
+    },
+    "VISE::_DOOR_FIND_NEAREST": {
+        "name": "VISE::_DOOR_FIND_NEAREST",
+        "hash": "0x564953454452464E",
+        "signature": "f32,f32,f32,f32->u64",
+    },
     "VISE::_GIVE_ITEM_TO_PED": {
         "name": "VISE::_GIVE_ITEM_TO_PED",
         "hash": "0x5649534547495631",

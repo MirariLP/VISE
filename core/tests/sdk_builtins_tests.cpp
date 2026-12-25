@@ -2,6 +2,7 @@
 
 #include <vise/cash.hpp>
 #include <vise/clothing_inventory.hpp>
+#include <vise/door_natives.hpp>
 #include <vise/entity_pools.hpp>
 #include <vise/frag_breaking.hpp>
 #include <vise/gps_route.hpp>
@@ -222,12 +223,19 @@ static_assert(vise::law::get_max_wanted_hash == vise::core::law_get_max_wanted_h
 static_assert(vise::law::get_threat_state_hash == vise::core::law_get_threat_state_hash);
 static_assert(vise::law::get_ped_incident_id_hash == vise::core::law_get_ped_incident_id_hash);
 
+static_assert(vise::doors::get_count_hash == vise::core::door_get_count_hash);
+static_assert(vise::doors::snapshot_hash == vise::core::door_snapshot_hash);
+static_assert(vise::doors::snapshot_at_hash == vise::core::door_snapshot_at_hash);
+static_assert(vise::doors::get_info_hash == vise::core::door_get_info_hash);
+static_assert(vise::doors::get_pos_hash == vise::core::door_get_pos_hash);
+static_assert(vise::doors::find_nearest_hash == vise::core::door_find_nearest_hash);
+
 struct BuiltinSpec {
     const char* name;
     uint64_t hash;
 };
 
-constexpr std::array<BuiltinSpec, 150> kAllBuiltins{{
+constexpr std::array<BuiltinSpec, 156> kAllBuiltins{{
     // vise::subtitle (2)
     {"VISE::_SHOW_SUBTITLE", vise::subtitle::show_native_hash},
     {"VISE::_CLEAR_SUBTITLE", vise::subtitle::clear_native_hash},
@@ -398,6 +406,13 @@ constexpr std::array<BuiltinSpec, 150> kAllBuiltins{{
     {"VISE::_LAW_GET_MAX_WANTED", vise::law::get_max_wanted_hash},
     {"VISE::_LAW_GET_THREAT_STATE", vise::law::get_threat_state_hash},
     {"VISE::_LAW_GET_PED_INCIDENT_ID", vise::law::get_ped_incident_id_hash},
+    // vise::doors (6)
+    {"VISE::_DOOR_GET_COUNT", vise::doors::get_count_hash},
+    {"VISE::_DOOR_SNAPSHOT", vise::doors::snapshot_hash},
+    {"VISE::_DOOR_SNAPSHOT_AT", vise::doors::snapshot_at_hash},
+    {"VISE::_DOOR_GET_INFO", vise::doors::get_info_hash},
+    {"VISE::_DOOR_GET_POS", vise::doors::get_pos_hash},
+    {"VISE::_DOOR_FIND_NEAREST", vise::doors::find_nearest_hash},
 }};
 
 struct MockState {
@@ -950,6 +965,31 @@ vise_status_t mock_dispatch(void* user, vise::core::NativeCallContext& ctx) noex
     } else if constexpr (Hash == vise::law::get_ped_incident_id_hash) {
         CHECK(ctx.arg_count == 2u);
         ctx.set_return_i32(9001);
+    } else if constexpr (Hash == vise::doors::get_count_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_i32(1250);
+    } else if constexpr (Hash == vise::doors::snapshot_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_i32(25);
+    } else if constexpr (Hash == vise::doors::snapshot_at_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 0);
+        ctx.set_return_u64(0x01A24DFED7FA000Bull);
+    } else if constexpr (Hash == vise::doors::get_info_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_u64(0) == 0x01A24DFED7FA000Bull);
+        ctx.set_return_u64(1u, 0u);
+        ctx.set_return_u64(0x010010C3u, 1u);
+        ctx.set_return_f32(0.5f, 2u);
+        ctx.set_return_f32(1.0f, 3u);
+    } else if constexpr (Hash == vise::doors::get_pos_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_u64(0) == 0x01A24DFED7FA000Bull);
+        ctx.set_return_u64(1u, 0u);
+        const uint64_t xy = static_cast<uint64_t>(std::bit_cast<uint32_t>(1.5f)) |
+                            (static_cast<uint64_t>(std::bit_cast<uint32_t>(2.5f)) << 32u);
+        ctx.set_return_u64(xy, 1u);
+        ctx.set_return_u64(static_cast<uint64_t>(std::bit_cast<uint32_t>(3.5f)), 2u);
+    } else if constexpr (Hash == vise::doors::find_nearest_hash) {
+        CHECK(ctx.arg_count == 4u && approx_eq(ctx.arg_f32(3), 50.0f));
+        ctx.set_return_u64(0x01A24DFED7FA000Bull);
     }
 
     return VISE_OK;
@@ -1281,6 +1321,22 @@ void run_wrapper_checks(vise::Host host)
     CHECK(vise::law::get_max_wanted(host) == 6);
     CHECK(vise::law::get_threat_state(host, ped) == 2);
     CHECK(vise::law::get_ped_incident_id(host, ped) == 9001);
+
+    // 21. vise::doors (6)
+    CHECK(vise::doors::get_count(host) == 1250);
+    CHECK(vise::doors::snapshot(host) == 25);
+    CHECK(vise::doors::snapshot_at(host, 0) == 0x01A24DFED7FA000Bull);
+    {
+        const auto info = vise::doors::get_info(host, 0x01A24DFED7FA000Bull);
+        CHECK(info.has_value() && info->locked() && !info->permanently_locked() &&
+              approx_eq(info->open_ratio, 0.5f) && approx_eq(info->target_ratio, 1.0f));
+    }
+    {
+        const auto p = vise::doors::get_pos(host, 0x01A24DFED7FA000Bull);
+        CHECK(p.has_value() && approx_eq(p->x, 1.5f) && approx_eq(p->y, 2.5f) &&
+              approx_eq(p->z, 3.5f));
+    }
+    CHECK(vise::doors::find_nearest(host, pos, 50.0f) == 0x01A24DFED7FA000Bull);
 }
 
 struct TestPluginContext {

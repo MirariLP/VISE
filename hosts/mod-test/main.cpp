@@ -6,6 +6,7 @@
 // The exit code is 0 when every test passed, 1 when one failed, 2 when the run could not start.
 
 #include <vise/cash.hpp>
+#include <vise/door_natives.hpp>
 #include <vise/entity_pools.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/gps_route.hpp>
@@ -531,6 +532,12 @@ constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
     {vise::core::weapon_info_set_u32_hash, vise::core::weapon_info_set_u32_name},
     {vise::core::weapon_info_reset_hash, vise::core::weapon_info_reset_name},
     {vise::core::weapon_info_reset_all_hash, vise::core::weapon_info_reset_all_name},
+    {vise::core::door_get_count_hash, vise::core::door_get_count_name},
+    {vise::core::door_snapshot_hash, vise::core::door_snapshot_name},
+    {vise::core::door_snapshot_at_hash, vise::core::door_snapshot_at_name},
+    {vise::core::door_get_info_hash, vise::core::door_get_info_name},
+    {vise::core::door_get_pos_hash, vise::core::door_get_pos_name},
+    {vise::core::door_find_nearest_hash, vise::core::door_find_nearest_name},
     {vise::story::flow_run_hash, "VISE::_FLOW_RUN"},
     {vise::story::mission_active_hash, "VISE::_IS_MISSION_ACTIVE"},
     {vise::story::flow_status_hash, "VISE::_FLOW_STATUS"},

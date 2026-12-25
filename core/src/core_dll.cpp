@@ -48,6 +48,7 @@
 #include <vise/tracked_spawn.hpp>
 #include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
+#include <vise/door_natives.hpp>
 #include <vise/entity_pools.hpp>
 #include <vise/weather_wind_natives.hpp>
 #include <vise/law_natives.hpp>
@@ -1876,6 +1877,29 @@ void log_law_natives_fault(const char* step,
     } catch (...) {
     }
 }
+
+// VISE::_DOOR_* turns itself off after an unexpected hardware fault; this says where.
+void log_door_natives_fault(const char* step,
+                            const void* target,
+                            const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string("VISE::_DOOR_*: ") + step +
+                              " faulted; world door introspection is off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
+std::atomic<uint64_t> g_door_natives_image_base{0u};
+std::atomic<uint32_t> g_door_natives_image_size{0u};
+
+bool door_natives_is_exec(uintptr_t addr) noexcept
+{
+    const uint64_t base = g_door_natives_image_base.load(std::memory_order_acquire);
+    const uint32_t size = g_door_natives_image_size.load(std::memory_order_acquire);
+    return base != 0u && size != 0u && is_exec_in_image_bounds(addr, base, size);
+}
 // VISE::_GIVE_ITEM_TO_PED turns itself off after a fault; this says where.
 void log_item_give_fault(const char* step,
                          const void* target,
@@ -3090,6 +3114,36 @@ std::string offer_law_natives(uint64_t image_base,
     state.disabled.store(false, std::memory_order_release);
 
     if (vise::core::register_law_natives(registry, state) != VISE_OK) {
+        state.game = {};
+        return "it could not be registered";
+    }
+    return {};
+}
+
+std::string offer_door_natives(uint64_t image_base,
+                               uint32_t image_size,
+                               vise::core::DoorNativesState& state,
+                               vise::core::NativeRegistry& registry)
+{
+    vise::core::DoorNativesGame game{};
+    if (!vise::core::resolve_door_natives(image_base, image_size, game))
+        return "image bounds do not cover 1.0.2.1 world doors registry";
+
+    if (!is_readable_addr(game.door_table_addr, sizeof(vise::core::RawDoorTableHeader)) ||
+        !is_readable_addr(game.object_pool_ptr_addr, sizeof(uintptr_t))) {
+        return "world door registry or object pool globals are not readable";
+    }
+
+    g_door_natives_image_base.store(image_base, std::memory_order_release);
+    g_door_natives_image_size.store(image_size, std::memory_order_release);
+    state.game = game;
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.read_bytes = nullptr;
+    state.is_exec = &door_natives_is_exec;
+    state.on_fault = &log_door_natives_fault;
+    state.disabled.store(false, std::memory_order_release);
+
+    if (vise::core::register_door_natives(registry, state) != VISE_OK) {
         state.game = {};
         return "it could not be registered";
     }
@@ -8591,6 +8645,7 @@ private:
             vise::core::EntityPoolsNative entity_pools_state{};
             vise::core::WeatherWindNativesState weather_wind_natives_state{};
             vise::core::LawNativesState law_natives_state{};
+            vise::core::DoorNativesState door_natives_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::SubtitleNative subtitle_state{};
             vise::core::SocialFeed social_feed;
@@ -9520,6 +9575,23 @@ private:
             } else {
                 log(VISE_LOG_INFO,
                     "VISE::_LAW_* not offered: only verified for build 1.0.2.1");
+            }
+
+            // Guarded RAGE9 Swiss-table world doors introspection & nearest lookup.
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused =
+                    offer_door_natives(matched_base, match->identity.image_size,
+                                       door_natives_state, native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO,
+                        "VISE::_DOOR_GET_COUNT / _DOOR_SNAPSHOT* / _DOOR_GET_INFO / _DOOR_GET_POS / _DOOR_FIND_NEAREST ready");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "VISE::_DOOR_* not offered: " + refused);
+                }
+            } else {
+                log(VISE_LOG_INFO,
+                    "VISE::_DOOR_* not offered: only verified for build 1.0.2.1");
             }
 
             // Record the 1.0.2.1 handlers now. The first enabled spawn filter or rule
