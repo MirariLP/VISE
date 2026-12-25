@@ -1767,6 +1767,22 @@
   };
 
   function bindEvents() {
+    const topbar = $(".topbar");
+    if (topbar) {
+      // Keep interactive controls clickable without triggering pywebview's
+      // document.body mousedown drag handler, while making the whole topbar draggable.
+      topbar.addEventListener("mousedown", (ev) => {
+        if (ev.target && ev.target.closest("button, a, input, select, textarea")) {
+          ev.stopPropagation();
+        }
+      });
+      topbar.addEventListener("dblclick", (ev) => {
+        if (!ev.target || !ev.target.closest("button, a, input, select, textarea")) {
+          callApi("window_toggle_maximize");
+        }
+      });
+    }
+
     $("#win-min").onclick = () => callApi("window_minimize");
     $("#win-max").onclick = () => callApi("window_toggle_maximize");
     $("#win-close").onclick = () => callApi("window_close");

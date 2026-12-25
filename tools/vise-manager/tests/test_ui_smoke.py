@@ -41,10 +41,11 @@ def test_web_assets_exist_and_are_nonempty() -> None:
     assert 'id="preset-groups"' in html and 'id="conflict-toggle"' in html
     assert "page-config" in html
     assert "page-logs" in html
-    assert "pywebview-drag-region" in html
+    assert '<header class="topbar pywebview-drag-region">' in html
     js = (root / "app.js").read_text(encoding="utf-8")
     assert "getGamepads" in js
     assert "gamepadconnected" in js
+    assert "window_toggle_maximize" in js
 
 
 def test_cli_version_and_self_test_subprocess(tmp_path: Path) -> None:
