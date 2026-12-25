@@ -231,6 +231,57 @@ void note_cycle_once(std::atomic<bool>& flag, const char* message) noexcept
         OutputDebugStringA(message);
 }
 
+void append_vise_log_line(std::string_view line) noexcept
+{
+    try {
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&append_vise_log_line),
+                                &module)) {
+            return;
+        }
+        wchar_t module_path[1024]{};
+        const DWORD length = GetModuleFileNameW(module, module_path, 1024u);
+        if (length == 0u || length >= 1024u)
+            return;
+
+        std::filesystem::path dir = std::filesystem::path(module_path).parent_path();
+        std::filesystem::path chosen;
+        for (int hop = 0; hop < 4 && !dir.empty(); ++hop) {
+            std::error_code ec;
+            const std::filesystem::path candidate = dir / L"vise.log";
+            if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+                chosen = candidate;
+                break;
+            }
+            dir = dir.parent_path();
+        }
+        if (chosen.empty())
+            chosen = std::filesystem::path(module_path).parent_path() / L"vise.log";
+
+        FILE* file = nullptr;
+        if (_wfopen_s(&file, chosen.c_str(), L"ab") != 0 || file == nullptr)
+            return;
+        if (!line.empty())
+            (void)std::fwrite(line.data(), 1u, line.size(), file);
+        (void)std::fputc('\n', file);
+        (void)std::fclose(file);
+    } catch (...) {
+    }
+}
+
+void note_overlay_log_once(std::atomic<bool>& flag, const char* message) noexcept
+{
+    bool expected = false;
+    if (message == nullptr ||
+        !flag.compare_exchange_strong(expected, true, std::memory_order_relaxed))
+        return;
+    OutputDebugStringA(message);
+    OutputDebugStringA("\n");
+    append_vise_log_line(message);
+}
+
 bool address_in_loaded_module(const void* address, HMODULE module) noexcept
 {
     if (address == nullptr || module == nullptr)
@@ -1555,9 +1606,21 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
 
     target_swap_chain_ = probe ? nullptr : swap_chain;
     target_command_queue_ = command_queue;
-    hook_chain_ = std::move(retained_chain);
-    hook_queue_ = std::move(retained_queue);
+    // Only keep strong refs to temporary probe objects when their vtable does
+    // not live inside a pinned module. Keeping a dummy probe swapchain alive
+    // after ScopedTempWindow destroys its HWND leaves a zombie flip-model
+    // swapchain attached to a dead window for the rest of the process.
+    const bool keep_chain_ref = (probe == nullptr) || (pinned_swapchain_module_ == nullptr);
+    const bool keep_queue_ref = (probe == nullptr) || (pinned_queue_module_ == nullptr);
+    hook_chain_ = keep_chain_ref ? std::move(retained_chain) : ComPtr<IDXGISwapChain3>{};
+    hook_queue_ = keep_queue_ref ? std::move(retained_queue) : ComPtr<ID3D12CommandQueue>{};
     observed_queue_ = std::move(observed);
+    last_bound_present_ms_ = 0u;
+    rebind_candidate_ = nullptr;
+    rebind_candidate_hits_ = 0u;
+    cross_thread_queue_wait_presents_ = 0u;
+    dual_swapchain_noted_.store(false, std::memory_order_relaxed);
+    gpu_wait_timeout_noted_.store(false, std::memory_order_relaxed);
     frames_rendered_.store(0u, std::memory_order_relaxed);
     present_calls_.store(0u, std::memory_order_relaxed);
     execute_lists_calls_.store(0u, std::memory_order_relaxed);
@@ -1642,6 +1705,10 @@ void Dx12ImGuiOverlay::uninstall() noexcept
     queue_latched_.store(false, std::memory_order_release);
     queue_rebind_pending_.store(false, std::memory_order_release);
     present_queue_authoritative_ = false;
+    last_bound_present_ms_ = 0u;
+    rebind_candidate_ = nullptr;
+    rebind_candidate_hits_ = 0u;
+    cross_thread_queue_wait_presents_ = 0u;
     hook_chain_.Reset();
     hook_queue_.Reset();
 
@@ -2388,6 +2455,7 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
         // No second queue or CPU wait is needed inside Present.
         command_list_->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
         command_list_->ResourceBarrier(1u, &barrier);
+        frame_recorded_upload_ = true;
     }
 
     float draw_h = h;
@@ -3055,14 +3123,16 @@ void Dx12ImGuiOverlay::retire_canvas_locked(std::vector<LiveCanvas>::iterator it
     canvases_.erase(it);
 }
 
-void Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
+bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     (void)frame_slot;
+    return false;
 #else
     if (!command_list_ || frame_slot >= max_buffers)
-        return;
+        return false;
 
+    bool recorded_commands = false;
     const UINT64 completed = fence_ ? fence_->GetCompletedValue() : 0u;
     std::lock_guard<std::mutex> lock(canvas_mutex_);
 
@@ -3108,6 +3178,7 @@ void Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
 
                 command_list_->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
                 retired.resource_is_psr = false;
+                recorded_commands = true;
             }
             if (!retired.resource_is_psr) {
                 D3D12_RESOURCE_BARRIER to_psr{};
@@ -3118,6 +3189,7 @@ void Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
                 to_psr.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                 command_list_->ResourceBarrier(1u, &to_psr);
                 retired.resource_is_psr = true;
+                recorded_commands = true;
             }
             retired.staging.clear();
             retired.needs_flush = false;
@@ -3194,9 +3266,11 @@ void Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
 
         canvas.resource_is_psr = true;
         canvas.dirty = false;
+        recorded_commands = true;
         if (canvas.static_atlas)
             std::vector<uint8_t>().swap(canvas.staging);
     }
+    return recorded_commands;
 #endif
 }
 
@@ -3641,7 +3715,13 @@ HRESULT Dx12ImGuiOverlay::wait_for_fence_value(UINT64 target_value) noexcept
         const HRESULT hr = fence_->SetEventOnCompletion(target_value, fence_event_);
         if (FAILED(hr))
             return hr;
-        const DWORD wait_result = WaitForSingleObject(fence_event_, INFINITE);
+        const DWORD wait_result = WaitForSingleObject(fence_event_, kOverlayGpuWaitTimeoutMs);
+        if (wait_result == WAIT_TIMEOUT) {
+            note_overlay_log_once(
+                gpu_wait_timeout_noted_,
+                "VISE: DX12 overlay GPU fence wait timed out; continuing without stalling Present/ResizeBuffers");
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
         if (wait_result != WAIT_OBJECT_0)
             return last_win32_hr();
     }
@@ -3656,15 +3736,21 @@ HRESULT Dx12ImGuiOverlay::wait_for_gpu() noexcept
         if (is_dxgi_device_lost(reason))
             return reason;
     }
-    if (!command_queue_ || !fence_ || !fence_event_ || !next_fence_value_.load(std::memory_order_acquire))
+    const UINT64 latest = next_fence_value_.load(std::memory_order_acquire);
+    if (!command_queue_ || !fence_ || !fence_event_ || latest == 0u)
         return S_OK;
 
-    const UINT64 target = next_fence_value_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    HRESULT hr = command_queue_->Signal(fence_.Get(), target);
-    if (FAILED(hr))
-        return hr;
+    // Every submitted overlay command list already signaled `latest` on
+    // command_queue_. When the GPU has already reached `latest`, return
+    // immediately without injecting a new Signal onto a paused or resizing
+    // frame-gen proxy queue.
+    const UINT64 completed = fence_->GetCompletedValue();
+    if (completed == (std::numeric_limits<UINT64>::max)())
+        return device_ ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+    if (completed >= latest)
+        return S_OK;
 
-    return wait_for_fence_value(target);
+    return wait_for_fence_value(latest);
 }
 
 HRESULT Dx12ImGuiOverlay::create_render_targets(uint32_t new_buffer_count) noexcept
@@ -3851,6 +3937,8 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     hr = swap_chain->GetDesc1(&desc1);
     if (FAILED(hr))
         return hr;
+    if (!accept_backbuffer_extent(desc1.Width, desc1.Height))
+        return E_INVALIDARG;
 
     const uint32_t resolved_count =
         resolve_swapchain_buffer_count(desc1.BufferCount, 0u, max_buffers);
@@ -4227,57 +4315,6 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
 }
 
 namespace {
-
-void append_vise_log_line(std::string_view line) noexcept
-{
-    try {
-        HMODULE module = nullptr;
-        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                reinterpret_cast<LPCWSTR>(&append_vise_log_line),
-                                &module)) {
-            return;
-        }
-        wchar_t module_path[1024]{};
-        const DWORD length = GetModuleFileNameW(module, module_path, 1024u);
-        if (length == 0u || length >= 1024u)
-            return;
-
-        std::filesystem::path dir = std::filesystem::path(module_path).parent_path();
-        std::filesystem::path chosen;
-        for (int hop = 0; hop < 4 && !dir.empty(); ++hop) {
-            std::error_code ec;
-            const std::filesystem::path candidate = dir / L"vise.log";
-            if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
-                chosen = candidate;
-                break;
-            }
-            dir = dir.parent_path();
-        }
-        if (chosen.empty())
-            chosen = std::filesystem::path(module_path).parent_path() / L"vise.log";
-
-        FILE* file = nullptr;
-        if (_wfopen_s(&file, chosen.c_str(), L"ab") != 0 || file == nullptr)
-            return;
-        if (!line.empty())
-            (void)std::fwrite(line.data(), 1u, line.size(), file);
-        (void)std::fputc('\n', file);
-        (void)std::fclose(file);
-    } catch (...) {
-    }
-}
-
-void note_overlay_log_once(std::atomic<bool>& flag, const char* message) noexcept
-{
-    bool expected = false;
-    if (message == nullptr ||
-        !flag.compare_exchange_strong(expected, true, std::memory_order_relaxed))
-        return;
-    OutputDebugStringA(message);
-    OutputDebugStringA("\n");
-    append_vise_log_line(message);
-}
 
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
 // Kept in lockstep with overlay_hdr.cpp (sRGB, Rec.709 to Rec.2020, ST.2084).
@@ -4838,6 +4875,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     if (FAILED(hr))
         return hr;
 
+    bool has_gpu_work = false;
     {
         CriticalSectionGuard imgui_guard(imgui_lock_);
         ImGui::SetCurrentContext(imgui_ctx_);
@@ -4896,6 +4934,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
 
         ImGui::NewFrame();
         imgui_in_frame_ = true;
+        frame_recorded_upload_ = false;
         font_push_depth_ = 0;
         clip_push_depth_ = 0;
         clip_push_stack_.clear();
@@ -4916,7 +4955,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         ImGui::Render();
         imgui_in_frame_ = false;
 
-        flush_live_canvases(imgui_slot);
+        const bool canvases_flushed = flush_live_canvases(imgui_slot);
 
         ImDrawData* draw_data = ImGui::GetDrawData();
         if (draw_data != nullptr && scale_xform.scale_draw_data) {
@@ -4939,7 +4978,8 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
             draw_data->FramebufferScale = ImVec2(1.0f, 1.0f);
         }
 
-        const bool draw_hdr = hdr && draw_data != nullptr && draw_data->TotalVtxCount > 0;
+        const bool has_draw_work = draw_data != nullptr && draw_data->TotalVtxCount > 0;
+        const bool draw_hdr = hdr && has_draw_work;
         if (draw_hdr) {
             const HRESULT pipe_hr = ensure_hdr_pipeline(rtv_format_);
             const HRESULT target_hr = SUCCEEDED(pipe_hr)
@@ -5028,7 +5068,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
             restore[2].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
             restore[2].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
             command_list_->ResourceBarrier(3u, restore);
-        } else if (!hdr) {
+        } else if (!hdr && has_draw_work) {
             D3D12_RESOURCE_BARRIER to_rt{};
             to_rt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             to_rt.Transition.pResource = back_buffer;
@@ -5049,11 +5089,18 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
             to_present.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
             command_list_->ResourceBarrier(1u, &to_present);
         }
+
+        has_gpu_work = has_draw_work || canvases_flushed || frame_recorded_upload_;
     }
 
     hr = command_list_->Close();
     if (FAILED(hr))
         return hr;
+
+    // Leave the swapchain backbuffer and command queue completely untouched on
+    // idle HUD frames where nothing drew vertices or uploaded GPU resources.
+    if (!has_gpu_work)
+        return S_OK;
 
     ID3D12CommandList* lists[] = {command_list_.Get()};
     command_queue_->ExecuteCommandLists(1u, lists);
@@ -5147,6 +5194,10 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
     imgui_frames_in_flight_ = 0u;
     imgui_render_index_ = 0u;
     buffers_need_recreate_ = false;
+    last_bound_present_ms_ = 0u;
+    rebind_candidate_ = nullptr;
+    rebind_candidate_hits_ = 0u;
+    cross_thread_queue_wait_presents_ = 0u;
 }
 
 void Dx12ImGuiOverlay::on_execute_command_lists(ID3D12CommandQueue* queue) noexcept
@@ -5227,12 +5278,37 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
 
     if (!matches_swap_chain(swap_chain)) {
         // In auto-hook mode, runners or wrappers (e.g. VODKA + ReShade 6.8+) can
-        // recreate the swapchain for the same output window after boot. Rebind
-        // cleanly instead of staying pinned to the retired swapchain forever.
+        // recreate the swapchain for the same output window after boot, whereas
+        // frame-generation interposers (DLSS-G / FSR3 FG) present both an outer
+        // proxy swapchain and an inner real swapchain targeting the same HWND on
+        // different threads. Only tear down and rebind once the currently bound
+        // swapchain has gone quiet (or its HWND is gone), never mid-ping-pong.
         if (target_swap_chain_ == nullptr && renderer_ready_.load(std::memory_order_acquire) &&
             hwnd_ != nullptr && swap_chain != nullptr) {
             DXGI_SWAP_CHAIN_DESC sc_desc{};
             if (SUCCEEDED(swap_chain->GetDesc(&sc_desc)) && sc_desc.OutputWindow == hwnd_) {
+                if (rebind_candidate_ == swap_chain) {
+                    if (rebind_candidate_hits_ < (std::numeric_limits<uint32_t>::max)())
+                        ++rebind_candidate_hits_;
+                } else {
+                    rebind_candidate_ = swap_chain;
+                    rebind_candidate_hits_ = 1u;
+                }
+                const bool bound_hwnd_valid = (IsWindow(hwnd_) != FALSE);
+                const uint64_t quiet_ms =
+                    (last_bound_present_ms_ != 0u && now_ms >= last_bound_present_ms_)
+                        ? static_cast<uint64_t>(now_ms - last_bound_present_ms_)
+                        : 0u;
+                if (classify_swapchain_rebind(bound_hwnd_valid, quiet_ms, rebind_candidate_hits_) ==
+                    SwapChainRebindAction::ignore) {
+                    note_overlay_log_once(
+                        dual_swapchain_noted_,
+                        "VISE: ignored a concurrent secondary swapchain on the game window "
+                        "(frame generation / proxy interposer)");
+                    return;
+                }
+                rebind_candidate_ = nullptr;
+                rebind_candidate_hits_ = 0u;
                 unhook_wndproc();
                 shutdown_renderer();
             } else {
@@ -5241,6 +5317,10 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
         } else {
             return;
         }
+    } else if (renderer_ready_.load(std::memory_order_acquire)) {
+        last_bound_present_ms_ = now_ms;
+        rebind_candidate_ = nullptr;
+        rebind_candidate_hits_ = 0u;
     }
 
     if (swap_chain != nullptr && renderer_ready_.load(std::memory_order_acquire)) {
@@ -5283,9 +5363,27 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
     }
 
     if (!renderer_ready_.load(std::memory_order_acquire)) {
-        ID3D12CommandQueue* queue = observed_queue_.Get();
+        const OverlayInitQueueChoice queue_choice = choose_overlay_init_queue(
+            present_queue_authoritative_ && observed_queue_ != nullptr,
+            g_tls_direct_queue != nullptr,
+            observed_queue_ != nullptr,
+            cross_thread_queue_wait_presents_);
+        if (queue_choice == OverlayInitQueueChoice::wait) {
+            if (observed_queue_ != nullptr &&
+                cross_thread_queue_wait_presents_ < (std::numeric_limits<uint32_t>::max)()) {
+                ++cross_thread_queue_wait_presents_;
+            }
+            return;
+        }
+
+        ID3D12CommandQueue* queue =
+            (queue_choice == OverlayInitQueueChoice::use_same_thread)
+                ? g_tls_direct_queue
+                : observed_queue_.Get();
         if (queue == nullptr)
             return;
+        if (observed_queue_.Get() != queue)
+            observed_queue_ = queue;
 
         ComPtr<IDXGISwapChain3> sc3;
         const HRESULT qi_hr = swap_chain->QueryInterface(IID_PPV_ARGS(&sc3));
@@ -5298,8 +5396,19 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
         last_hr_.store(init_hr, std::memory_order_relaxed);
         if (is_dxgi_device_lost(init_hr))
             handle_device_lost(init_hr);
-        if (FAILED(init_hr))
+        if (FAILED(init_hr)) {
+            if (!present_queue_authoritative_) {
+                if (observed_queue_.Get() == queue)
+                    observed_queue_.Reset();
+                if (g_tls_direct_queue == queue)
+                    g_tls_direct_queue = nullptr;
+            }
             return;
+        }
+        cross_thread_queue_wait_presents_ = 0u;
+        last_bound_present_ms_ = now_ms;
+        rebind_candidate_ = nullptr;
+        rebind_candidate_hits_ = 0u;
         if (!present_queue_authoritative_ && g_tls_direct_queue == command_queue_.Get())
             queue_latched_.store(true, std::memory_order_release);
         else if (present_queue_authoritative_)

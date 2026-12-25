@@ -11110,7 +11110,7 @@ private:
                     log(VISE_LOG_INFO,
                         "Frame generation stack detected while in-process overlay consumers are active; "
                         "keeping DX12 overlay enabled (set frame_gen_compat = safe in vise.ini to "
-                        "prioritize DLSS/FSR Frame Generation over in-process ViceHook overlays)");
+                        "prioritize DLSS/FSR Frame Generation over in-process overlays)");
                 }
                 overlay.set_render_fn([&core]() {
                     std::unique_lock<std::mutex> core_lock(g_core_dispatch_mutex, std::try_to_lock);

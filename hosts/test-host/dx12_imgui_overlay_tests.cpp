@@ -743,8 +743,44 @@ int test_swapchain_edge_policy()
         !same_swap_chain_identity(&bound_marker, &incoming_marker, &bound_marker, &bound_marker))
         return fail("swapchain identity must follow the pointer or the IUnknown identity");
 
+    // Concurrent dual-swapchain (Streamline DLSS-G / FSR3 FG / 4x MFG) must not
+    // tear down and rebind while the bound swapchain is still active.
+    using vise::core::OverlayInitQueueChoice;
+    using vise::core::SwapChainRebindAction;
+    using vise::core::choose_overlay_init_queue;
+    using vise::core::classify_swapchain_rebind;
+    using vise::core::kProvisionalCrossThreadWaitPresents;
+    using vise::core::kSwapChainRebindConfirmCount;
+    using vise::core::kSwapChainRebindQuietMs;
+
+    if (classify_swapchain_rebind(true, 0u, 10u) != SwapChainRebindAction::ignore ||
+        classify_swapchain_rebind(true, kSwapChainRebindQuietMs - 1u, kSwapChainRebindConfirmCount) !=
+            SwapChainRebindAction::ignore ||
+        classify_swapchain_rebind(true, kSwapChainRebindQuietMs, kSwapChainRebindConfirmCount - 1u) !=
+            SwapChainRebindAction::ignore)
+        return fail("concurrent secondary swapchain must be ignored while bound swapchain is active");
+    if (classify_swapchain_rebind(true, kSwapChainRebindQuietMs, kSwapChainRebindConfirmCount) !=
+            SwapChainRebindAction::rebind ||
+        classify_swapchain_rebind(false, 0u, 1u) != SwapChainRebindAction::rebind)
+        return fail("retired swapchain or destroyed bound HWND must rebind");
+
+    // Init queue selection: authoritative > same-thread > bounded cross-thread fallback.
+    if (choose_overlay_init_queue(true, false, false, 0u) !=
+            OverlayInitQueueChoice::use_authoritative ||
+        choose_overlay_init_queue(true, true, true, 0u) !=
+            OverlayInitQueueChoice::use_authoritative ||
+        choose_overlay_init_queue(false, true, true, 0u) !=
+            OverlayInitQueueChoice::use_same_thread ||
+        choose_overlay_init_queue(false, false, false, 10u) != OverlayInitQueueChoice::wait ||
+        choose_overlay_init_queue(false, false, true, kProvisionalCrossThreadWaitPresents - 1u) !=
+            OverlayInitQueueChoice::wait ||
+        choose_overlay_init_queue(false, false, true, kProvisionalCrossThreadWaitPresents) !=
+            OverlayInitQueueChoice::use_cross_thread_fallback)
+        return fail("overlay init queue policy mismatch");
+
     std::printf("VISE DX12 swapchain edge policy: buffer-count, device-lost, "
-                "client clamp, aspect-ratio scale, present-queue, and output-window retarget passed\n");
+                "client clamp, aspect-ratio scale, present-queue, dual-swapchain rebind, "
+                "and output-window retarget passed\n");
     return 0;
 }
 
@@ -1127,6 +1163,45 @@ int run()
     if (wheel_result != 1 || back_result != 1 || wheel_delta != -120 || key_calls != 0)
         return fail("HUD wheel or Escape escaped the input filter");
 
+    // Idle HUD consumer regression test (#385): when a plugin registers a HUD
+    // callback (e.g. vi-emotes-pose) that draws zero vertices while closed,
+    // Present must leave the backbuffer and command queue untouched (0 frames
+    // submitted) and still render immediately once the HUD draws geometry.
+    {
+        std::atomic<uint32_t> hud_calls{0u};
+        std::atomic<bool> hud_draw_rect{false};
+        overlay.set_hud_fn([&]() {
+            hud_calls.fetch_add(1u, std::memory_order_relaxed);
+            if (hud_draw_rect.load(std::memory_order_acquire)) {
+                const vise_draw_api_v1 draw = vise::core::make_public_overlay_draw_api(&overlay);
+                draw.draw_rect(draw.ctx, 12.0f, 12.0f, 40.0f, 20.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f);
+            }
+        });
+        for (int i = 0; i < 3; ++i) {
+            hr = dx12.swap_chain->Present(0u, 0u);
+            if (FAILED(hr))
+                return fail_hr("Present (idle HUD no-op frame)", hr);
+        }
+        if (const int rc = verify_device_healthy(dx12.device.Get(), "idle HUD no-op"); rc != 0)
+            return rc;
+        if (hud_calls.load() != 3u || overlay.stats().frames_rendered != 0u)
+            return fail("idle HUD callback with zero vertices should not submit GPU overlay work");
+
+        hud_draw_rect.store(true, std::memory_order_release);
+        hr = dx12.swap_chain->Present(0u, 0u);
+        if (FAILED(hr))
+            return fail_hr("Present (active HUD rect frame)", hr);
+        if (const int rc = verify_device_healthy(dx12.device.Get(), "active HUD rect"); rc != 0)
+            return rc;
+        if (overlay.stats().frames_rendered != 1u)
+            return fail("active HUD rect should submit an overlay frame");
+
+        overlay.set_hud_fn({});
+        hr = dx12.wait_for_gpu();
+        if (FAILED(hr))
+            return fail_hr("wait_for_gpu after HUD test", hr);
+    }
+
     // Press VK_INSERT to show overlay; verify it toggles visible and is consumed.
     (void)SendMessageW(window.hwnd, WM_KEYDOWN, VK_INSERT, 0);
     if (!overlay.visible() || g_msg_counts.keydown_insert != 0u)
@@ -1146,7 +1221,7 @@ int run()
 
     {
         const Dx12ImGuiStats s = overlay.stats();
-        if (s.frames_rendered != 1u || FAILED(s.last_hr) ||
+        if (s.frames_rendered != 2u || FAILED(s.last_hr) ||
             state.c_render_callbacks != 1u || state.cpp_render_callbacks != 1u ||
             state.observed_offline_ui != 1u || state.frame_logs != 1u || !state.image_drawn ||
             !state.utf8_image_drawn || !state.abs_image_drawn || !state.abs_image_rel_rejected) {
@@ -1204,7 +1279,7 @@ int run()
 
     {
         const Dx12ImGuiStats s = overlay.stats();
-        if (s.frames_rendered != 2u || s.width != kResizedWidth ||
+        if (s.frames_rendered != 3u || s.width != kResizedWidth ||
             s.height != kResizedHeight || s.buffer_count != kBufferCount ||
             FAILED(s.last_hr) ||
             state.c_render_callbacks != 2u || state.cpp_render_callbacks != 2u ||
@@ -1259,7 +1334,7 @@ int run()
     hr = dx12.swap_chain->Present(0u, 0u);
     if (FAILED(hr))
         return fail_hr("Present (hidden between frames 2 and 3)", hr);
-    if (overlay.stats().frames_rendered != 2u || state.c_render_callbacks != 2u)
+    if (overlay.stats().frames_rendered != 3u || state.c_render_callbacks != 2u)
         return fail("overlay rendered while hidden after VK_F2");
 
     // Disabling Insert toggle lets VK_INSERT pass straight through without toggling visibility.
@@ -1293,7 +1368,7 @@ int run()
 
     {
         const Dx12ImGuiStats s = overlay.stats();
-        if (s.frames_rendered != 3u || FAILED(s.last_hr) ||
+        if (s.frames_rendered != 4u || FAILED(s.last_hr) ||
             state.c_render_callbacks != 3u || state.cpp_render_callbacks != 3u ||
             state.observed_offline_ui != 3u || state.frame_logs != 3u ||
             !state.canvas_destroyed) {

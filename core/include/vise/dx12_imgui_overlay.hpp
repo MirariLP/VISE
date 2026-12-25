@@ -274,6 +274,65 @@ constexpr bool same_swap_chain_identity(const void* bound,
     return bound_unknown == incoming_unknown;
 }
 
+// Bounded GPU fence wait so ResizeBuffers or renderer teardown can never hang
+// the game render thread indefinitely on a stalled or frame-gen proxy queue.
+inline constexpr uint32_t kOverlayGpuWaitTimeoutMs = 1500u;
+
+// Frame-generation interposers (Streamline DLSS-G, FSR3 FG) present both an
+// outer proxy swapchain and an inner DXGI swapchain targeting the same HWND on
+// separate threads. Only tear down and rebind when the currently bound
+// swapchain has gone quiet (or its HWND was destroyed), not while both
+// swapchains are actively presenting concurrently.
+inline constexpr uint64_t kSwapChainRebindQuietMs = 500u;
+inline constexpr uint32_t kSwapChainRebindConfirmCount = 4u;
+
+enum class SwapChainRebindAction : std::uint8_t {
+    ignore = 0,
+    rebind,
+};
+
+constexpr SwapChainRebindAction classify_swapchain_rebind(
+    bool bound_hwnd_valid,
+    uint64_t ms_since_bound_present,
+    uint32_t consecutive_candidate_hits) noexcept
+{
+    if (!bound_hwnd_valid)
+        return SwapChainRebindAction::rebind;
+    if (ms_since_bound_present >= kSwapChainRebindQuietMs &&
+        consecutive_candidate_hits >= kSwapChainRebindConfirmCount)
+        return SwapChainRebindAction::rebind;
+    return SwapChainRebindAction::ignore;
+}
+
+// Wait briefly for the Present thread's own DIRECT ExecuteCommandLists
+// sighting before falling back to a provisional queue observed on another
+// thread. Prevents latching a background/async/helper direct queue on the
+// first Present after deferred hook installation.
+inline constexpr uint32_t kProvisionalCrossThreadWaitPresents = 4u;
+
+enum class OverlayInitQueueChoice : std::uint8_t {
+    wait = 0,
+    use_authoritative,
+    use_same_thread,
+    use_cross_thread_fallback,
+};
+
+constexpr OverlayInitQueueChoice choose_overlay_init_queue(
+    bool have_authoritative,
+    bool have_same_thread_queue,
+    bool have_cross_thread_queue,
+    uint32_t presents_seen_while_waiting) noexcept
+{
+    if (have_authoritative)
+        return OverlayInitQueueChoice::use_authoritative;
+    if (have_same_thread_queue)
+        return OverlayInitQueueChoice::use_same_thread;
+    if (have_cross_thread_queue &&
+        presents_seen_while_waiting >= kProvisionalCrossThreadWaitPresents)
+        return OverlayInitQueueChoice::use_cross_thread_fallback;
+    return OverlayInitQueueChoice::wait;
+}
+
 // C-ABI-compatible UI draw bridge backed by Dear ImGui.
 // Can be passed to plugins (e.g. vise-luau.asi) so they can render custom
 // windows, widgets, and screen-space HUD elements without linking ImGui.
@@ -727,7 +786,7 @@ private:
     bool ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept;
     uint32_t next_canvas_id_locked() noexcept;
     void retire_canvas_locked(std::vector<LiveCanvas>::iterator it);
-    void flush_live_canvases(uint32_t frame_slot) noexcept;
+    bool flush_live_canvases(uint32_t frame_slot) noexcept;
     void release_canvas_gpu_resources() noexcept;
     void process_pending_screenshot() noexcept;
     void abort_pending_screenshot(const char* reason) noexcept;
@@ -853,6 +912,7 @@ private:
     bool fonts_dirty_ = false;
     bool keep_font_srv_slot_ = false;
     bool imgui_in_frame_ = false;
+    bool frame_recorded_upload_ = false;
     float ui_scale_ = 1.0f;
     float font_ui_scale_ = 1.0f;
     int font_push_depth_ = 0;
@@ -874,6 +934,12 @@ private:
     std::atomic<bool> extent_rejected_noted_{false};
     std::atomic<bool> queue_adopt_noted_{false};
     std::atomic<bool> list_busy_noted_{false};
+    std::atomic<bool> dual_swapchain_noted_{false};
+    std::atomic<bool> gpu_wait_timeout_noted_{false};
+    ULONGLONG last_bound_present_ms_ = 0u;
+    IDXGISwapChain* rebind_candidate_ = nullptr;
+    uint32_t rebind_candidate_hits_ = 0u;
+    uint32_t cross_thread_queue_wait_presents_ = 0u;
 
     std::atomic<bool> installed_{false};
     std::atomic<bool> renderer_ready_{false};
