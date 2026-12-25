@@ -309,6 +309,77 @@ void CompatOverlayState::add_line(float x1, float y1, float x2, float y2, float 
     (void)push(std::move(cmd));
 }
 
+void CompatOverlayState::add_gradient(float x, float y, float w, float h, uint32_t from, uint32_t to,
+                                      int across, float radius, float line) noexcept
+{
+    if (((from & 0xFFu) == 0u && (to & 0xFFu) == 0u) ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+        !std::isfinite(radius) || !std::isfinite(line) || w <= 0.0f || h <= 0.0f) {
+        return;
+    }
+    DrawCommand cmd{};
+    cmd.kind = CommandKind::gradient;
+    cmd.x = x;
+    cmd.y = y;
+    cmd.w = w;
+    cmd.h = h;
+    cmd.rgba = from;
+    cmd.rgba_secondary = to;
+    cmd.gradient_across = across != 0 ? 1 : 0;
+    cmd.corner_radius = radius > 0.0f ? radius : 0.0f;
+    cmd.stroke_width = line > 0.0f ? line : 0.0f;
+    (void)push(std::move(cmd));
+}
+
+void CompatOverlayState::begin_clip(float x, float y, float w, float h) noexcept
+{
+    DrawCommand cmd{};
+    cmd.kind = CommandKind::clip_begin;
+    cmd.rgba = 0xFFu;
+    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(w) && std::isfinite(h)) {
+        cmd.x = x;
+        cmd.y = y;
+        cmd.w = w > 0.0f ? w : 0.0f;
+        cmd.h = h > 0.0f ? h : 0.0f;
+    }
+    (void)push(std::move(cmd));
+}
+
+void CompatOverlayState::end_clip() noexcept
+{
+    DrawCommand cmd{};
+    cmd.kind = CommandKind::clip_end;
+    cmd.rgba = 0xFFu;
+    (void)push(std::move(cmd));
+}
+
+void CompatOverlayState::add_text_styled(std::string_view utf8, float x, float y, float w, float h,
+                                         int32_t style_id, uint32_t fallback_rgba, float fallback_size,
+                                         int32_t fallback_align) noexcept
+{
+    if (utf8.empty() || style_id < 0 || !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(w) || !std::isfinite(h)) {
+        return;
+    }
+    DrawCommand cmd{};
+    cmd.kind = CommandKind::text_styled;
+    cmd.x = x;
+    cmd.y = y;
+    cmd.w = w > 0.0f ? w : 0.0f;
+    cmd.h = h > 0.0f ? h : 0.0f;
+    cmd.rgba = fallback_rgba;
+    cmd.size_or_opacity = std::isfinite(fallback_size) && fallback_size > 0.0f ? fallback_size : 0.0f;
+    cmd.align = clamp_align(fallback_align);
+    cmd.text_style_id = style_id;
+    cmd.text_scale = 1.0f;
+    try {
+        cmd.text.assign(utf8.data(), std::min<std::size_t>(utf8.size(), 4096u));
+    } catch (...) {
+        return;
+    }
+    (void)push(std::move(cmd));
+}
+
 void CompatOverlayState::begin_mask(const uint8_t* alpha, int w, int h) noexcept
 {
     if (!alpha || w <= 0 || h <= 0 || w > max_mask_dim || h > max_mask_dim)
@@ -392,6 +463,32 @@ void CompatOverlayState::append_transformed(const std::vector<DrawCommand>& comm
             case CommandKind::mask_begin:
             case CommandKind::mask_end:
                 // Per ViceHook spec: a mask's grid doesn't move with layerDraw offset.
+                break;
+            case CommandKind::gradient:
+                cmd.x = ox + cmd.x * sx;
+                cmd.y = oy + cmd.y * sy;
+                cmd.w *= sx;
+                cmd.h *= sy;
+                cmd.corner_radius *= sy;
+                cmd.stroke_width *= sy;
+                break;
+            case CommandKind::clip_begin:
+                cmd.x = ox + cmd.x * sx;
+                cmd.y = oy + cmd.y * sy;
+                cmd.w *= sx;
+                cmd.h *= sy;
+                break;
+            case CommandKind::clip_end:
+                break;
+            case CommandKind::text_styled:
+                cmd.x = ox + cmd.x * sx;
+                cmd.y = oy + cmd.y * sy;
+                if (cmd.w > 0.0f)
+                    cmd.w *= sx;
+                if (cmd.h > 0.0f)
+                    cmd.h *= sy;
+                cmd.size_or_opacity *= sy;
+                cmd.text_scale *= sy;
                 break;
             }
             pending_.push_back(std::move(cmd));
@@ -701,7 +798,58 @@ void CompatOverlayState::render(const vise_draw_api_v1* draw,
     };
     std::array<Canvas, max_memory_textures> canvases{};
     std::vector<uint8_t> rgba;
+    const bool has_abi110_grad =
+        draw->size >= offsetof(vise_draw_api_v1, draw_rect_gradient) + sizeof(draw->draw_rect_gradient) &&
+        draw->draw_rect_gradient != nullptr;
+    const bool has_abi110_clip =
+        draw->size >= offsetof(vise_draw_api_v1, pop_clip_rect) + sizeof(draw->pop_clip_rect) &&
+        draw->push_clip_rect != nullptr && draw->pop_clip_rect != nullptr;
+    int clip_depth = 0;
+
     for (const auto& cmd : commands) {
+        if (cmd.kind == CommandKind::clip_begin) {
+            if (has_abi110_clip) {
+                draw->push_clip_rect(draw->ctx, cmd.x * vw, cmd.y * vh, cmd.w * vw, cmd.h * vh);
+                ++clip_depth;
+            }
+            continue;
+        }
+        if (cmd.kind == CommandKind::clip_end) {
+            if (clip_depth > 0 && has_abi110_clip) {
+                draw->pop_clip_rect(draw->ctx);
+                --clip_depth;
+            }
+            continue;
+        }
+        if (cmd.kind == CommandKind::gradient) {
+            float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f, a0 = 0.0f;
+            float r1 = 0.0f, g1 = 0.0f, b1 = 0.0f, a1 = 0.0f;
+            unpack_rgba(cmd.rgba, r0, g0, b0, a0);
+            unpack_rgba(cmd.rgba_secondary, r1, g1, b1, a1);
+            if (a0 <= 0.0f && a1 <= 0.0f)
+                continue;
+            const float rx = cmd.x * vw;
+            const float ry = cmd.y * vh;
+            const float rw = cmd.w * vw;
+            const float rh = cmd.h * vh;
+            if (cmd.stroke_width > 0.0f && draw->draw_rect_outline) {
+                const float r = a0 > 0.0f ? r0 : r1;
+                const float g = a0 > 0.0f ? g0 : g1;
+                const float b = a0 > 0.0f ? b0 : b1;
+                const float a = std::max(a0, a1);
+                draw->draw_rect_outline(draw->ctx, rx, ry, rw, rh, r, g, b, a,
+                                        cmd.corner_radius * vh, std::max(1.0f, cmd.stroke_width * vh));
+            } else if (has_abi110_grad) {
+                draw->draw_rect_gradient(
+                    draw->ctx, rx, ry, rw, rh, r0, g0, b0, a0, r1, g1, b1, a1,
+                    cmd.gradient_across != 0 ? VISE_GRADIENT_HORIZONTAL : VISE_GRADIENT_VERTICAL);
+            } else if (draw->draw_rect) {
+                draw->draw_rect(draw->ctx, rx, ry, rw, rh, r0, g0, b0, std::max(a0, a1),
+                                cmd.corner_radius * vh);
+            }
+            continue;
+        }
+
         float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
         unpack_rgba(cmd.rgba, r, g, b, a);
         if (a <= 0.0f)
@@ -710,11 +858,19 @@ void CompatOverlayState::render(const vise_draw_api_v1* draw,
         if (cmd.kind == CommandKind::rect && draw->draw_rect) {
             draw->draw_rect(draw->ctx, cmd.x * vw, cmd.y * vh, cmd.w * vw, cmd.h * vh,
                             r, g, b, a, 0.0f);
-        } else if (cmd.kind == CommandKind::text && draw->draw_text) {
+        } else if ((cmd.kind == CommandKind::text || cmd.kind == CommandKind::text_styled) &&
+                   draw->draw_text) {
             // VISE draw_text uses font_scale relative to ~16px base font.
             const float font_scale = std::max(0.25f, (cmd.size_or_opacity * vh) / 16.0f);
             const vise_str_view_t view{cmd.text.data(), cmd.text.size()};
-            draw->draw_text(draw->ctx, cmd.x * vw, cmd.y * vh, view, font_scale,
+            float draw_x = cmd.x * vw;
+            if (cmd.kind == CommandKind::text_styled && cmd.w > 0.0f) {
+                if (cmd.align == VISE_TEXT_ALIGN_CENTER)
+                    draw_x += 0.5f * cmd.w * vw;
+                else if (cmd.align == VISE_TEXT_ALIGN_RIGHT)
+                    draw_x += cmd.w * vw;
+            }
+            draw->draw_text(draw->ctx, draw_x, cmd.y * vh, view, font_scale,
                             r, g, b, a, cmd.align);
         } else if (cmd.kind == CommandKind::line && draw->draw_line) {
             if (cmd.points.size() == 4u) {
@@ -774,6 +930,9 @@ void CompatOverlayState::render(const vise_draw_api_v1* draw,
             }
         }
     }
+
+    while (clip_depth-- > 0 && has_abi110_clip)
+        draw->pop_clip_rect(draw->ctx);
 
     for (const auto& canvas : canvases) {
         if (canvas.id)

@@ -237,6 +237,228 @@ void add_image(uint8_t* dst_bytes, uint32_t stride, int W, int H, const Pixels& 
 constexpr uint64_t kGifFrameBudget = 64ull * 1024ull * 1024ull;
 constexpr uint64_t kGifFileReadCap = 64ull * 1024ull * 1024ull;
 constexpr int kMaxCustomFonts = 64;
+constexpr std::size_t kMaxTextStyles = 256u;
+
+struct TextStyleRegistry {
+    std::mutex mu;
+    std::vector<ViceHookTextStyle> styles;
+};
+
+TextStyleRegistry& text_style_registry()
+{
+    static TextStyleRegistry registry;
+    return registry;
+}
+
+float normalize_zero(float v) noexcept
+{
+    return v == 0.0f ? 0.0f : v;
+}
+
+// Fast separable 3-pass box blur on premultiplied BGRA8 (approximates Gaussian).
+void blur_pbgra_3pass(std::vector<uint32_t>& px, int w, int h, int radius)
+{
+    if (radius <= 0 || w <= 0 || h <= 0 || px.size() < static_cast<std::size_t>(w) * static_cast<std::size_t>(h))
+        return;
+    std::vector<uint32_t> tmp(px.size(), 0u);
+    const int diam = 2 * radius + 1;
+    const uint32_t half = static_cast<uint32_t>(diam / 2);
+    for (int pass = 0; pass < 3; ++pass) {
+        // Horizontal pass: px -> tmp
+        for (int y = 0; y < h; ++y) {
+            const uint32_t* src = px.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+            uint32_t* dst = tmp.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+            uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+            for (int k = -radius; k <= radius; ++k) {
+                if (k >= 0 && k < w) {
+                    const uint32_t c = src[k];
+                    s0 += c & 0xFFu;
+                    s1 += (c >> 8u) & 0xFFu;
+                    s2 += (c >> 16u) & 0xFFu;
+                    s3 += (c >> 24u) & 0xFFu;
+                }
+            }
+            for (int x = 0; x < w; ++x) {
+                dst[x] = ((s0 + half) / static_cast<uint32_t>(diam)) |
+                         (((s1 + half) / static_cast<uint32_t>(diam)) << 8u) |
+                         (((s2 + half) / static_cast<uint32_t>(diam)) << 16u) |
+                         (((s3 + half) / static_cast<uint32_t>(diam)) << 24u);
+                const int out_x = x - radius;
+                if (out_x >= 0 && out_x < w) {
+                    const uint32_t c = src[out_x];
+                    s0 -= c & 0xFFu;
+                    s1 -= (c >> 8u) & 0xFFu;
+                    s2 -= (c >> 16u) & 0xFFu;
+                    s3 -= (c >> 24u) & 0xFFu;
+                }
+                const int in_x = x + radius + 1;
+                if (in_x >= 0 && in_x < w) {
+                    const uint32_t c = src[in_x];
+                    s0 += c & 0xFFu;
+                    s1 += (c >> 8u) & 0xFFu;
+                    s2 += (c >> 16u) & 0xFFu;
+                    s3 += (c >> 24u) & 0xFFu;
+                }
+            }
+        }
+        // Vertical pass: tmp -> px
+        for (int x = 0; x < w; ++x) {
+            uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+            for (int k = -radius; k <= radius; ++k) {
+                if (k >= 0 && k < h) {
+                    const uint32_t c = tmp[static_cast<std::size_t>(k) * static_cast<std::size_t>(w) +
+                                           static_cast<std::size_t>(x)];
+                    s0 += c & 0xFFu;
+                    s1 += (c >> 8u) & 0xFFu;
+                    s2 += (c >> 16u) & 0xFFu;
+                    s3 += (c >> 24u) & 0xFFu;
+                }
+            }
+            for (int y = 0; y < h; ++y) {
+                px[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] =
+                    ((s0 + half) / static_cast<uint32_t>(diam)) |
+                    (((s1 + half) / static_cast<uint32_t>(diam)) << 8u) |
+                    (((s2 + half) / static_cast<uint32_t>(diam)) << 16u) |
+                    (((s3 + half) / static_cast<uint32_t>(diam)) << 24u);
+                const int out_y = y - radius;
+                if (out_y >= 0 && out_y < h) {
+                    const uint32_t c = tmp[static_cast<std::size_t>(out_y) * static_cast<std::size_t>(w) +
+                                           static_cast<std::size_t>(x)];
+                    s0 -= c & 0xFFu;
+                    s1 -= (c >> 8u) & 0xFFu;
+                    s2 -= (c >> 16u) & 0xFFu;
+                    s3 -= (c >> 24u) & 0xFFu;
+                }
+                const int in_y = y + radius + 1;
+                if (in_y >= 0 && in_y < h) {
+                    const uint32_t c = tmp[static_cast<std::size_t>(in_y) * static_cast<std::size_t>(w) +
+                                           static_cast<std::size_t>(x)];
+                    s0 += c & 0xFFu;
+                    s1 += (c >> 8u) & 0xFFu;
+                    s2 += (c >> 16u) & 0xFFu;
+                    s3 += (c >> 24u) & 0xFFu;
+                }
+            }
+        }
+    }
+}
+
+class GlyphOutlineCollector final : public IDWriteTextRenderer {
+public:
+    explicit GlyphOutlineCollector(ID2D1Factory* factory) noexcept : d2d_(factory) {}
+
+    STDMETHOD(QueryInterface)(REFIID riid, void** ppv) noexcept override
+    {
+        if (!ppv)
+            return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWritePixelSnapping) ||
+            riid == __uuidof(IDWriteTextRenderer)) {
+            *ppv = static_cast<IDWriteTextRenderer*>(this);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHOD_(ULONG, AddRef)() noexcept override { return 1u; }
+    STDMETHOD_(ULONG, Release)() noexcept override { return 1u; }
+
+    STDMETHOD(IsPixelSnappingDisabled)(void*, BOOL* is_disabled) noexcept override
+    {
+        if (!is_disabled)
+            return E_POINTER;
+        *is_disabled = TRUE;
+        return S_OK;
+    }
+    STDMETHOD(GetCurrentTransform)(void*, DWRITE_MATRIX* transform) noexcept override
+    {
+        if (!transform)
+            return E_POINTER;
+        *transform = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        return S_OK;
+    }
+    STDMETHOD(GetPixelsPerDip)(void*, FLOAT* pixels_per_dip) noexcept override
+    {
+        if (!pixels_per_dip)
+            return E_POINTER;
+        *pixels_per_dip = 1.0f;
+        return S_OK;
+    }
+
+    STDMETHOD(DrawGlyphRun)(void*,
+                            FLOAT baseline_x,
+                            FLOAT baseline_y,
+                            DWRITE_MEASURING_MODE,
+                            DWRITE_GLYPH_RUN const* glyph_run,
+                            DWRITE_GLYPH_RUN_DESCRIPTION const*,
+                            IUnknown*) noexcept override
+    {
+        if (!d2d_ || !glyph_run || !glyph_run->fontFace || glyph_run->glyphCount == 0u)
+            return S_OK;
+        ComPtr<ID2D1PathGeometry> path;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(d2d_->CreatePathGeometry(&path)) || FAILED(path->Open(&sink)))
+            return S_OK;
+        const HRESULT hr = glyph_run->fontFace->GetGlyphRunOutline(
+            glyph_run->fontEmSize,
+            glyph_run->glyphIndices,
+            glyph_run->glyphAdvances,
+            glyph_run->glyphOffsets,
+            glyph_run->glyphCount,
+            glyph_run->isSideways,
+            (glyph_run->bidiLevel & 1u) != 0u,
+            sink.Get());
+        if (FAILED(sink->Close()) || FAILED(hr))
+            return S_OK;
+        ComPtr<ID2D1TransformedGeometry> moved;
+        if (SUCCEEDED(d2d_->CreateTransformedGeometry(
+                path.Get(), D2D1::Matrix3x2F::Translation(baseline_x, baseline_y), &moved)) &&
+            moved) {
+            try {
+                geometries_.push_back(moved);
+            } catch (...) {
+                return E_OUTOFMEMORY;
+            }
+        }
+        return S_OK;
+    }
+
+    STDMETHOD(DrawUnderline)(void*, FLOAT, FLOAT, DWRITE_UNDERLINE const*, IUnknown*) noexcept override
+    {
+        return S_OK;
+    }
+    STDMETHOD(DrawStrikethrough)(void*, FLOAT, FLOAT, DWRITE_STRIKETHROUGH const*, IUnknown*) noexcept override
+    {
+        return S_OK;
+    }
+    STDMETHOD(DrawInlineObject)(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) noexcept override
+    {
+        return S_OK;
+    }
+
+    ComPtr<ID2D1GeometryGroup> build_group() const noexcept
+    {
+        if (!d2d_ || geometries_.empty())
+            return nullptr;
+        std::vector<ID2D1Geometry*> raw;
+        try {
+            raw.reserve(geometries_.size());
+            for (const auto& g : geometries_)
+                raw.push_back(g.Get());
+        } catch (...) {
+            return nullptr;
+        }
+        ComPtr<ID2D1GeometryGroup> group;
+        if (FAILED(d2d_->CreateGeometryGroup(D2D1_FILL_MODE_WINDING, raw.data(),
+                                             static_cast<UINT32>(raw.size()), &group))) {
+            return nullptr;
+        }
+        return group;
+    }
+
+private:
+    ID2D1Factory* d2d_ = nullptr;
+    std::vector<ComPtr<ID2D1Geometry>> geometries_;
+};
 
 struct ComInit {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -928,6 +1150,51 @@ int gif_index_at(const GifAnim& anim, std::chrono::steady_clock::time_point star
 
 } // namespace
 
+int vicehook_create_text_style(const ViceHookTextStyle& style) noexcept
+{
+    if (!std::isfinite(style.text_size) || !std::isfinite(style.outline) ||
+        !std::isfinite(style.shadow_x) || !std::isfinite(style.shadow_y) ||
+        !std::isfinite(style.shadow_blur) || !std::isfinite(style.tracking) ||
+        !std::isfinite(style.line_spacing)) {
+        return -1;
+    }
+    ViceHookTextStyle norm = style;
+    norm.text_size = normalize_zero(norm.text_size);
+    norm.outline = normalize_zero(norm.outline);
+    norm.shadow_x = normalize_zero(norm.shadow_x);
+    norm.shadow_y = normalize_zero(norm.shadow_y);
+    norm.shadow_blur = normalize_zero(norm.shadow_blur);
+    norm.tracking = normalize_zero(norm.tracking);
+    norm.line_spacing = normalize_zero(norm.line_spacing);
+    try {
+        auto& reg = text_style_registry();
+        std::lock_guard lock(reg.mu);
+        for (std::size_t i = 0; i < reg.styles.size(); ++i) {
+            if (reg.styles[i] == norm)
+                return static_cast<int>(i);
+        }
+        if (reg.styles.size() >= kMaxTextStyles)
+            return -1;
+        reg.styles.push_back(norm);
+        return static_cast<int>(reg.styles.size() - 1u);
+    } catch (...) {
+        return -1;
+    }
+}
+
+bool vicehook_get_text_style(int id, ViceHookTextStyle& out) noexcept
+{
+    if (id < 0)
+        return false;
+    auto& reg = text_style_registry();
+    std::lock_guard lock(reg.mu);
+    const auto idx = static_cast<std::size_t>(id);
+    if (idx >= reg.styles.size())
+        return false;
+    out = reg.styles[idx];
+    return true;
+}
+
 int vicehook_create_font(const wchar_t* file_path, const char* family_utf8, int weight, bool italic) noexcept
 {
     if (weight < 0 || weight > 999)
@@ -1030,6 +1297,23 @@ struct ViceHookRaster::Impl {
         auto operator<=>(const SdfKey&) const = default;
     };
 
+    struct StyledTextKey {
+        std::string text;
+        int32_t style_id = -1;
+        uint32_t box_w = 0u;
+        uint32_t box_h = 0u;
+        uint32_t scale = 0u;
+        auto operator<=>(const StyledTextKey&) const = default;
+    };
+
+    struct StyledTextEntry {
+        ComPtr<ID2D1Bitmap> bitmap;
+        float offset_x = 0.0f;
+        float offset_y = 0.0f;
+        float width_px = 0.0f;
+        float height_px = 0.0f;
+    };
+
     static uint32_t float_bits(float v) noexcept
     {
         uint32_t bits = 0u;
@@ -1043,12 +1327,14 @@ struct ViceHookRaster::Impl {
     ComPtr<IWICBitmap> picture;
     ComPtr<ID2D1RenderTarget> rt;
     ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<ID2D1StrokeStyle> round_stroke;
     uint32_t width = 0u;
     uint32_t height = 0u;
     std::map<std::string, Texture> textures;
     std::map<std::weak_ptr<const Pixels>, ComPtr<ID2D1Bitmap>, std::owner_less<>> memory_bitmaps;
     std::map<std::string, GifPlay> plays;
     std::map<SdfKey, ComPtr<ID2D1Bitmap>> sdf_cache;
+    std::map<StyledTextKey, StyledTextEntry> styled_text_cache;
     std::map<std::pair<int32_t, float>, ComPtr<IDWriteTextFormat>> formats;
     std::vector<uint8_t> rgba;
     int anim_wait_ = -1;
@@ -1057,6 +1343,10 @@ struct ViceHookRaster::Impl {
     {
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.ReleaseAndGetAddressOf())))
             return false;
+        const D2D1_STROKE_STYLE_PROPERTIES stroke_props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND, 1.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
+        (void)d2d->CreateStrokeStyle(stroke_props, nullptr, 0u, round_stroke.ReleaseAndGetAddressOf());
         dw = shared_dwrite();
         if (!dw)
             return false;
@@ -1081,6 +1371,7 @@ struct ViceHookRaster::Impl {
         }
         memory_bitmaps.clear();
         sdf_cache.clear();
+        styled_text_cache.clear();
         width = height = 0u;
         if (FAILED(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &picture)))
             return false;
@@ -1388,6 +1679,309 @@ struct ViceHookRaster::Impl {
         return true;
     }
 
+    bool build_styled_text(const Command& cmd, const ViceHookTextStyle& style, StyledTextEntry& out)
+    {
+        out = {};
+        const float w = static_cast<float>(width);
+        const float h = static_cast<float>(height);
+        const float scale = (std::isfinite(cmd.text_scale) && cmd.text_scale > 0.0f) ? cmd.text_scale : 1.0f;
+        const float base_px = style.text_size * h * scale;
+        if (!std::isfinite(base_px) || base_px <= 0.0f)
+            return false;
+        const bool has_fill = ((style.rgba & 0xFFu) != 0u) || ((style.rgba_bottom & 0xFFu) != 0u);
+        const float outline_px = (style.outline > 0.0f && (style.outline_rgba & 0xFFu) != 0u)
+                                     ? std::clamp(style.outline * h * scale, 0.0f, 16.0f)
+                                     : 0.0f;
+        const bool has_shadow = (style.shadow_rgba & 0xFFu) != 0u;
+        if (!has_fill && outline_px <= 0.0f && !has_shadow)
+            return false;
+
+        const std::wstring wide = widen(cmd.text);
+        if (wide.empty())
+            return false;
+
+        const bool has_box_w = cmd.w > 0.0f;
+        const bool has_box_h = cmd.h > 0.0f;
+        const float no_box_w = std::max(w * 4.0f, 16384.0f);
+        const float box_w_px = has_box_w ? cmd.w * w : no_box_w;
+        const float box_h_px = has_box_h ? cmd.h * h : std::max(h * 4.0f, 16384.0f);
+        const DWRITE_TEXT_ALIGNMENT dw_align =
+            style.align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER
+            : style.align == 2 ? DWRITE_TEXT_ALIGNMENT_TRAILING
+                               : DWRITE_TEXT_ALIGNMENT_LEADING;
+        const DWRITE_WORD_WRAPPING dw_wrap =
+            (has_box_w && (style.fit == 1 || style.fit == 2)) ? DWRITE_WORD_WRAPPING_WRAP
+                                                              : DWRITE_WORD_WRAPPING_NO_WRAP;
+        const ResolvedFont face = resolve_font(style.font);
+
+        const auto make_layout = [&](float px) -> ComPtr<IDWriteTextLayout> {
+            const float use_px = std::max(6.0f, px);
+            ComPtr<IDWriteTextFormat> fmt;
+            if (FAILED(dw->CreateTextFormat(face.family.c_str(), face.collection.Get(), face.weight, face.style,
+                                            face.stretch, use_px, L"en-us", &fmt)) ||
+                !fmt) {
+                return nullptr;
+            }
+            (void)fmt->SetTextAlignment(dw_align);
+            (void)fmt->SetWordWrapping(dw_wrap);
+            ComPtr<IDWriteTextLayout> layout;
+            if (FAILED(dw->CreateTextLayout(wide.c_str(), static_cast<UINT32>(wide.size()), fmt.Get(),
+                                            box_w_px, box_h_px, &layout)) ||
+                !layout) {
+                return nullptr;
+            }
+            ComPtr<IDWriteTextLayout1> layout1;
+            if (SUCCEEDED(layout.As(&layout1)) && layout1) {
+                const DWRITE_TEXT_RANGE all{0u, static_cast<UINT32>(wide.size())};
+                if (style.tracking != 0.0f)
+                    (void)layout1->SetCharacterSpacing(0.0f, style.tracking * use_px, 0.0f, all);
+                if (style.no_kerning != 0)
+                    (void)layout1->SetPairKerning(FALSE, all);
+            }
+            if (style.line_spacing > 0.0f && std::fabs(style.line_spacing - 1.0f) > 1.0e-4f) {
+                ComPtr<IDWriteTextLayout3> layout3;
+                if (SUCCEEDED(layout.As(&layout3)) && layout3) {
+                    DWRITE_LINE_SPACING ls{};
+                    ls.method = DWRITE_LINE_SPACING_METHOD_PROPORTIONAL;
+                    ls.height = style.line_spacing;
+                    ls.baseline = style.line_spacing;
+                    ls.leadingBefore = 0.0f;
+                    ls.fontLineGapUsage = DWRITE_FONT_LINE_GAP_USAGE_DEFAULT;
+                    (void)layout3->SetLineSpacing(&ls);
+                }
+            }
+            return layout;
+        };
+
+        float chosen_px = std::max(6.0f, base_px);
+        ComPtr<IDWriteTextLayout> layout = make_layout(chosen_px);
+        if (!layout)
+            return false;
+
+        if (style.fit == 2 && has_box_w && has_box_h && chosen_px > 6.0f) {
+            DWRITE_TEXT_METRICS m{};
+            if (SUCCEEDED(layout->GetMetrics(&m)) && (m.height > box_h_px || m.width > box_w_px)) {
+                float lo = 6.0f;
+                float hi = chosen_px;
+                ComPtr<IDWriteTextLayout> best = make_layout(lo);
+                for (int iter = 0; iter < 8; ++iter) {
+                    const float mid = 0.5f * (lo + hi);
+                    ComPtr<IDWriteTextLayout> probe = make_layout(mid);
+                    DWRITE_TEXT_METRICS pm{};
+                    if (probe && SUCCEEDED(probe->GetMetrics(&pm)) &&
+                        pm.height <= box_h_px && pm.width <= box_w_px) {
+                        lo = mid;
+                        best = probe;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if (best)
+                    layout = best;
+            }
+        }
+
+        GlyphOutlineCollector collector(d2d.Get());
+        if (FAILED(layout->Draw(nullptr, &collector, 0.0f, 0.0f)))
+            return false;
+        const ComPtr<ID2D1GeometryGroup> group = collector.build_group();
+        if (!group)
+            return true; // Whitespace-only text: cache empty bitmap cleanly.
+
+        D2D1_RECT_F ink{};
+        if (FAILED(group->GetBounds(D2D1::IdentityMatrix(), &ink)) ||
+            ink.right <= ink.left || ink.bottom <= ink.top) {
+            return true;
+        }
+
+        const float shadow_dx = has_shadow ? style.shadow_x * h * scale : 0.0f;
+        const float shadow_dy = has_shadow ? style.shadow_y * h * scale : 0.0f;
+        const float shadow_blur_px = has_shadow ? std::clamp(style.shadow_blur * h * scale, 0.0f, 32.0f) : 0.0f;
+        const int blur_radius = shadow_blur_px >= 0.5f
+                                    ? std::clamp(static_cast<int>(std::lround(shadow_blur_px * 0.5f)), 1, 16)
+                                    : 0;
+        const float blur_pad = blur_radius > 0 ? static_cast<float>(blur_radius * 3 + 2) : 0.0f;
+        const float stroke_pad = outline_px + 2.0f;
+
+        float min_x = ink.left - stroke_pad;
+        float min_y = ink.top - stroke_pad;
+        float max_x = ink.right + stroke_pad;
+        float max_y = ink.bottom + stroke_pad;
+        if (has_shadow) {
+            min_x = std::min(min_x, ink.left - stroke_pad + shadow_dx - blur_pad);
+            min_y = std::min(min_y, ink.top - stroke_pad + shadow_dy - blur_pad);
+            max_x = std::max(max_x, ink.right + stroke_pad + shadow_dx + blur_pad);
+            max_y = std::max(max_y, ink.bottom + stroke_pad + shadow_dy + blur_pad);
+        }
+
+        const float pad_x = std::floor(min_x);
+        const float pad_y = std::floor(min_y);
+        const int bmp_w = static_cast<int>(std::ceil(max_x - pad_x));
+        const int bmp_h = static_cast<int>(std::ceil(max_y - pad_y));
+        if (bmp_w <= 0 || bmp_h <= 0 || bmp_w > 4096 || bmp_h > 4096)
+            return false;
+
+        ComPtr<IWICBitmap> off_pic;
+        ComPtr<ID2D1RenderTarget> off_rt;
+        const auto rt_props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+        if (FAILED(wic->CreateBitmap(static_cast<UINT>(bmp_w), static_cast<UINT>(bmp_h),
+                                     GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &off_pic)) ||
+            FAILED(d2d->CreateWicBitmapRenderTarget(off_pic.Get(), rt_props, &off_rt))) {
+            return false;
+        }
+        off_rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        ComPtr<ID2D1Bitmap> shadow_bmp;
+        float shadow_off_x = 0.0f;
+        float shadow_off_y = 0.0f;
+        if (has_shadow) {
+            const float s_pad_x = std::floor(ink.left - stroke_pad - blur_pad);
+            const float s_pad_y = std::floor(ink.top - stroke_pad - blur_pad);
+            const int sw = static_cast<int>(std::ceil(ink.right + stroke_pad + blur_pad - s_pad_x));
+            const int sh = static_cast<int>(std::ceil(ink.bottom + stroke_pad + blur_pad - s_pad_y));
+            if (sw > 0 && sh > 0 && sw <= 4096 && sh <= 4096) {
+                ComPtr<IWICBitmap> sh_pic;
+                ComPtr<ID2D1RenderTarget> sh_rt;
+                ComPtr<ID2D1SolidColorBrush> sh_brush;
+                if (SUCCEEDED(wic->CreateBitmap(static_cast<UINT>(sw), static_cast<UINT>(sh),
+                                                GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &sh_pic)) &&
+                    SUCCEEDED(d2d->CreateWicBitmapRenderTarget(sh_pic.Get(), rt_props, &sh_rt)) &&
+                    SUCCEEDED(sh_rt->CreateSolidColorBrush(colour(style.shadow_rgba), &sh_brush))) {
+                    sh_rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    sh_rt->BeginDraw();
+                    sh_rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                    sh_rt->SetTransform(D2D1::Matrix3x2F::Translation(-s_pad_x, -s_pad_y));
+                    if (outline_px > 0.0f)
+                        sh_rt->DrawGeometry(group.Get(), sh_brush.Get(), outline_px * 2.0f, round_stroke.Get());
+                    sh_rt->FillGeometry(group.Get(), sh_brush.Get());
+                    if (SUCCEEDED(sh_rt->EndDraw())) {
+                        if (blur_radius > 0) {
+                            const WICRect all{0, 0, sw, sh};
+                            ComPtr<IWICBitmapLock> lock;
+                            UINT stride = 0u, sz = 0u;
+                            BYTE* bits = nullptr;
+                            if (SUCCEEDED(sh_pic->Lock(&all, WICBitmapLockRead | WICBitmapLockWrite, &lock)) &&
+                                SUCCEEDED(lock->GetStride(&stride)) &&
+                                SUCCEEDED(lock->GetDataPointer(&sz, &bits)) && bits) {
+                                std::vector<uint32_t> buf(static_cast<std::size_t>(sw) * static_cast<std::size_t>(sh));
+                                for (int row = 0; row < sh; ++row) {
+                                    std::memcpy(buf.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(sw),
+                                                bits + static_cast<std::size_t>(row) * stride,
+                                                static_cast<std::size_t>(sw) * 4u);
+                                }
+                                blur_pbgra_3pass(buf, sw, sh, blur_radius);
+                                for (int row = 0; row < sh; ++row) {
+                                    std::memcpy(bits + static_cast<std::size_t>(row) * stride,
+                                                buf.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(sw),
+                                                static_cast<std::size_t>(sw) * 4u);
+                                }
+                            }
+                        }
+                        if (SUCCEEDED(off_rt->CreateBitmapFromWicBitmap(sh_pic.Get(), nullptr, &shadow_bmp))) {
+                            shadow_off_x = (s_pad_x + shadow_dx) - pad_x;
+                            shadow_off_y = (s_pad_y + shadow_dy) - pad_y;
+                        }
+                    }
+                }
+            }
+        }
+
+        off_rt->BeginDraw();
+        off_rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        if (shadow_bmp) {
+            const D2D1_SIZE_F ssz = shadow_bmp->GetSize();
+            off_rt->DrawBitmap(shadow_bmp.Get(),
+                               D2D1::RectF(shadow_off_x, shadow_off_y,
+                                           shadow_off_x + ssz.width, shadow_off_y + ssz.height),
+                               1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+        off_rt->SetTransform(D2D1::Matrix3x2F::Translation(-pad_x, -pad_y));
+        if (outline_px > 0.0f) {
+            ComPtr<ID2D1SolidColorBrush> out_brush;
+            if (SUCCEEDED(off_rt->CreateSolidColorBrush(colour(style.outline_rgba), &out_brush)))
+                off_rt->DrawGeometry(group.Get(), out_brush.Get(), outline_px * 2.0f, round_stroke.Get());
+        }
+        if (has_fill) {
+            if (style.rgba_bottom != 0u) {
+                const D2D1_GRADIENT_STOP stops[2] = {
+                    {0.0f, colour(style.rgba)},
+                    {1.0f, colour(style.rgba_bottom)},
+                };
+                ComPtr<ID2D1GradientStopCollection> stop_col;
+                ComPtr<ID2D1LinearGradientBrush> grad_brush;
+                if (SUCCEEDED(off_rt->CreateGradientStopCollection(
+                        stops, 2u, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &stop_col)) &&
+                    SUCCEEDED(off_rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, ink.top),
+                                                            D2D1::Point2F(0.0f, ink.bottom)),
+                        stop_col.Get(), &grad_brush))) {
+                    off_rt->FillGeometry(group.Get(), grad_brush.Get());
+                }
+            } else {
+                ComPtr<ID2D1SolidColorBrush> fill_brush;
+                if (SUCCEEDED(off_rt->CreateSolidColorBrush(colour(style.rgba), &fill_brush)))
+                    off_rt->FillGeometry(group.Get(), fill_brush.Get());
+            }
+        }
+        if (FAILED(off_rt->EndDraw()))
+            return false;
+
+        ComPtr<ID2D1Bitmap> cached_bmp;
+        if (FAILED(rt->CreateBitmapFromWicBitmap(off_pic.Get(), nullptr, &cached_bmp)) || !cached_bmp)
+            return false;
+        out.bitmap = std::move(cached_bmp);
+        out.offset_x = pad_x;
+        out.offset_y = pad_y;
+        out.width_px = static_cast<float>(bmp_w);
+        out.height_px = static_cast<float>(bmp_h);
+        return true;
+    }
+
+    void draw_styled_text(const Command& cmd)
+    {
+        ViceHookTextStyle style{};
+        if (cmd.text.empty() || !vicehook_get_text_style(cmd.text_style_id, style))
+            return;
+        const float w = static_cast<float>(width);
+        const float h = static_cast<float>(height);
+        const float scale = (std::isfinite(cmd.text_scale) && cmd.text_scale > 0.0f) ? cmd.text_scale : 1.0f;
+        const StyledTextKey key{
+            cmd.text, cmd.text_style_id,
+            float_bits(cmd.w > 0.0f ? cmd.w : 0.0f),
+            float_bits(cmd.h > 0.0f ? cmd.h : 0.0f),
+            float_bits(scale),
+        };
+        auto it = styled_text_cache.find(key);
+        if (it == styled_text_cache.end()) {
+            StyledTextEntry entry{};
+            if (!build_styled_text(cmd, style, entry))
+                return;
+            if (styled_text_cache.size() >= 256u)
+                styled_text_cache.clear();
+            it = styled_text_cache.emplace(key, std::move(entry)).first;
+        }
+        const StyledTextEntry& entry = it->second;
+        if (!entry.bitmap)
+            return;
+        const bool has_box_w = cmd.w > 0.0f;
+        const float no_box_w = std::max(w * 4.0f, 16384.0f);
+        float origin_x = cmd.x * w;
+        if (!has_box_w) {
+            if (style.align == 1)
+                origin_x -= 0.5f * no_box_w;
+            else if (style.align == 2)
+                origin_x -= no_box_w;
+        }
+        const float origin_y = cmd.y * h;
+        const float dx = origin_x + entry.offset_x;
+        const float dy = origin_y + entry.offset_y;
+        rt->DrawBitmap(entry.bitmap.Get(),
+                       D2D1::RectF(dx, dy, dx + entry.width_px, dy + entry.height_px),
+                       1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+
     void paint(const std::vector<Command>& commands, std::chrono::steady_clock::time_point now)
     {
         std::erase_if(memory_bitmaps, [](const auto& entry) { return entry.first.expired(); });
@@ -1396,7 +1990,8 @@ struct ViceHookRaster::Impl {
         const float h = static_cast<float>(height);
         rt->BeginDraw();
         rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-        int layers = 0;
+        enum class ScopeKind : uint8_t { mask, clip };
+        std::vector<ScopeKind> scopes;
         for (const Command& cmd : commands) {
             switch (cmd.kind) {
             case Kind::mask_begin: {
@@ -1425,18 +2020,44 @@ struct ViceHookRaster::Impl {
                                                         D2D1::IdentityMatrix(), 1.0f, mask.Get(),
                                                         D2D1_LAYER_OPTIONS_NONE),
                                   layer.Get());
-                    ++layers;
+                    scopes.push_back(ScopeKind::mask);
                 }
                 break;
             }
             case Kind::mask_end:
-                if (layers > 0) {
+                if (!scopes.empty() && scopes.back() == ScopeKind::mask) {
                     rt->PopLayer();
-                    --layers;
+                    scopes.pop_back();
                 }
                 break;
+            case Kind::clip_begin: {
+                const float cx0 = cmd.x * w;
+                const float cy0 = cmd.y * h;
+                const float cx1 = (cmd.x + std::max(0.0f, cmd.w)) * w;
+                const float cy1 = (cmd.y + std::max(0.0f, cmd.h)) * h;
+                rt->PushAxisAlignedClip(D2D1::RectF(cx0, cy0, cx1, cy1), D2D1_ANTIALIAS_MODE_ALIASED);
+                scopes.push_back(ScopeKind::clip);
+                break;
+            }
+            case Kind::clip_end: {
+                const bool has_clip = std::any_of(scopes.begin(), scopes.end(),
+                                                  [](ScopeKind s) { return s == ScopeKind::clip; });
+                if (has_clip) {
+                    while (!scopes.empty()) {
+                        const ScopeKind top = scopes.back();
+                        scopes.pop_back();
+                        if (top == ScopeKind::mask) {
+                            rt->PopLayer();
+                        } else {
+                            rt->PopAxisAlignedClip();
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
             case Kind::image_additive:
-                if (layers == 0 && !add_light(cmd, now)) {
+                if (scopes.empty() && !add_light(cmd, now)) {
                     rt.Reset();
                     return;
                 }
@@ -1522,6 +2143,51 @@ struct ViceHookRaster::Impl {
                 rt->FillRectangle(D2D1::RectF(cmd.x * w, cmd.y * h, (cmd.x + cmd.w) * w, (cmd.y + cmd.h) * h),
                                   brush.Get());
                 break;
+            case Kind::gradient: {
+                const float gx = cmd.x * w;
+                const float gy = cmd.y * h;
+                const float gw = cmd.w * w;
+                const float gh = cmd.h * h;
+                if (gw <= 0.0f || gh <= 0.0f)
+                    break;
+                const D2D1_GRADIENT_STOP stops[2] = {
+                    {0.0f, colour(cmd.rgba)},
+                    {1.0f, colour(cmd.rgba_secondary)},
+                };
+                ComPtr<ID2D1GradientStopCollection> stop_col;
+                if (FAILED(rt->CreateGradientStopCollection(stops, 2u, D2D1_GAMMA_2_2,
+                                                            D2D1_EXTEND_MODE_CLAMP, &stop_col))) {
+                    break;
+                }
+                const D2D1_POINT_2F p0 = D2D1::Point2F(gx, gy);
+                const D2D1_POINT_2F p1 = cmd.gradient_across != 0 ? D2D1::Point2F(gx + gw, gy)
+                                                                  : D2D1::Point2F(gx, gy + gh);
+                ComPtr<ID2D1LinearGradientBrush> grad;
+                if (FAILED(rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(p0, p1), stop_col.Get(), &grad))) {
+                    break;
+                }
+                const float max_r = std::min(gw, gh) * 0.5f;
+                const float rad = std::clamp(cmd.corner_radius * h, 0.0f, max_r);
+                const float line_px = cmd.stroke_width > 0.0f ? cmd.stroke_width * h : 0.0f;
+                if (line_px > 0.0f && line_px < std::min(gw, gh)) {
+                    const float inset = line_px * 0.5f;
+                    const D2D1_RECT_F rc = D2D1::RectF(gx + inset, gy + inset, gx + gw - inset, gy + gh - inset);
+                    if (rad > 0.0f) {
+                        const float ir = std::max(0.0f, rad - inset);
+                        rt->DrawRoundedRectangle(D2D1::RoundedRect(rc, ir, ir), grad.Get(), line_px);
+                    } else {
+                        rt->DrawRectangle(rc, grad.Get(), line_px);
+                    }
+                } else {
+                    const D2D1_RECT_F rc = D2D1::RectF(gx, gy, gx + gw, gy + gh);
+                    if (rad > 0.0f)
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(rc, rad, rad), grad.Get());
+                    else
+                        rt->FillRectangle(rc, grad.Get());
+                }
+                break;
+            }
             case Kind::text: {
                 const float px = std::max(6.0f, cmd.size_or_opacity * h);
                 IDWriteTextFormat* fmt = format(cmd.font, px);
@@ -1540,10 +2206,19 @@ struct ViceHookRaster::Impl {
                 rt->DrawText(text.c_str(), static_cast<UINT32>(text.size()), fmt, box, brush.Get());
                 break;
             }
+            case Kind::text_styled:
+                draw_styled_text(cmd);
+                break;
             }
         }
-        while (layers-- > 0)
-            rt->PopLayer();
+        while (!scopes.empty()) {
+            const ScopeKind top = scopes.back();
+            scopes.pop_back();
+            if (top == ScopeKind::mask)
+                rt->PopLayer();
+            else
+                rt->PopAxisAlignedClip();
+        }
         if (FAILED(rt->EndDraw()))
             rt.Reset();
     }

@@ -34,6 +34,31 @@ namespace vise::compat {
 // Family weight 0 is 400. File weight 0 keeps the face's own weight. Id >= 64, or -1.
 int vicehook_create_font(const wchar_t* file_path, const char* family_utf8, int weight, bool italic) noexcept;
 
+// Styled text descriptor matching ViceHook's 0.21.0 VhTextStyle (minus the leading size field).
+struct ViceHookTextStyle {
+    int font = 0;
+    float text_size = 0.0f;
+    uint32_t rgba = 0u;
+    uint32_t rgba_bottom = 0u;
+    float outline = 0.0f;
+    uint32_t outline_rgba = 0u;
+    float shadow_x = 0.0f;
+    float shadow_y = 0.0f;
+    float shadow_blur = 0.0f;
+    uint32_t shadow_rgba = 0u;
+    float tracking = 0.0f;
+    int no_kerning = 0;
+    int align = 0;
+    int fit = 0;
+    float line_spacing = 0.0f;
+
+    bool operator==(const ViceHookTextStyle&) const = default;
+};
+
+// Registers a deduplicated text style (0..255), or -1 on invalid floats / 256-style cap.
+int vicehook_create_text_style(const ViceHookTextStyle& style) noexcept;
+bool vicehook_get_text_style(int id, ViceHookTextStyle& out) noexcept;
+
 // Still pictures: frames = 1, duration_ms = 0. False when the file cannot be read.
 bool vicehook_image_info(const std::string& utf8_path, int& width, int& height, int& frames,
                          int& duration_ms) noexcept;

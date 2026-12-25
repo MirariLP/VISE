@@ -183,6 +183,16 @@ if(WIN32 AND TARGET vise_compat_vicehook)
     add_test(NAME vise.compat.vicehook_0170 COMMAND vise_vicehook_0170_tests)
     set_tests_properties(vise.compat.vicehook_0170 PROPERTIES TIMEOUT 30)
 
+    add_executable(vise_vicehook_0300_wave2_tests vicehook_0300_wave2_tests.cpp ../vicehook/src/vicehook_raster.cpp)
+    target_include_directories(vise_vicehook_0300_wave2_tests PRIVATE "${PROJECT_SOURCE_DIR}/compat/common")
+    target_link_libraries(vise_vicehook_0300_wave2_tests PRIVATE vise::offline_core vise::compat_vicehook vise_compat_common d2d1 dwrite windowscodecs)
+    vise_compat_warnings(vise_vicehook_0300_wave2_tests)
+    add_custom_command(TARGET vise_vicehook_0300_wave2_tests POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE:vise_compat_vicehook>" "$<TARGET_FILE_DIR:vise_vicehook_0300_wave2_tests>")
+    add_test(NAME vise.compat.vicehook_0300_wave2 COMMAND vise_vicehook_0300_wave2_tests)
+    set_tests_properties(vise.compat.vicehook_0300_wave2 PROPERTIES TIMEOUT 30)
+
     add_executable(vise_vicehook_0200_tests vicehook_0200_tests.cpp ../vicehook/src/vicehook_raster.cpp)
     target_include_directories(vise_vicehook_0200_tests PRIVATE "${PROJECT_SOURCE_DIR}/compat/common")
     target_link_libraries(vise_vicehook_0200_tests PRIVATE vise::offline_core vise::compat_vicehook vise_compat_common d2d1 dwrite windowscodecs)

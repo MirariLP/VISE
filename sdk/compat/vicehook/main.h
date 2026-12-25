@@ -130,6 +130,32 @@ VH_API void layerEnd(void);
 VH_API void layerDraw(int layer, float dx, float dy);
 VH_API void layerFree(int layer);
 
+/* Styled text (0.21.0) */
+#define VH_TEXT_ONE_LINE 0
+#define VH_TEXT_WRAP 1
+#define VH_TEXT_SHRINK 2
+typedef struct VhTextStyle {
+    uint32_t size;
+    int font;
+    float textSize;
+    uint32_t rgba, rgbaBottom;
+    float outline;
+    uint32_t outlineRgba;
+    float shadowX, shadowY, shadowBlur;
+    uint32_t shadowRgba;
+    float tracking;
+    int noKerning, align, fit;
+    float lineSpacing;
+} VhTextStyle;
+VH_API int textStyleCreate(const VhTextStyle* style);
+VH_API void drawTextStyled(const char* utf8, float x, float y, float w, float h, int style);
+
+/* Linear gradient rectangles and nested clip rectangles (0.24.0) */
+VH_API void drawGradient(float x, float y, float w, float h, uint32_t from, uint32_t to,
+                         int across, float radius, float line);
+VH_API void clipBegin(float x, float y, float w, float h);
+VH_API void clipEnd(void);
+
 /* World spawning and weapon helpers */
 VH_API BOOL spawnObject(uint64_t modelKey, Vector3 pos, Object* out);
 VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle* out);
@@ -140,6 +166,42 @@ VH_API int getVehicleParts(Vehicle vehicle, uint32_t* out, int cap);
 VH_API int vehicleModFits(Vehicle vehicle, uint32_t part);
 VH_API BOOL addVehiclePart(Vehicle vehicle, uint32_t part);
 VH_API BOOL removeVehiclePart(Vehicle vehicle, uint32_t part);
+
+/* Per-vehicle handling fields (0.22.0 - 0.30.0) */
+#define VH_HANDLING_MASS 0x4BC594CBu
+#define VH_HANDLING_TOP_SPEED 0xB52D7A76u
+#define VH_HANDLING_SPEED_CAP 0x03F0E258u
+#define VH_HANDLING_TURN_CAP 0xA53EB712u
+#define VH_HANDLING_UPSHIFT 0x138D6563u
+#define VH_HANDLING_GEAR_COUNT 0xF74439D3u
+#define VH_HANDLING_GEAR_RATIO(n) (0x1A356EF1u + (uint32_t)(n))
+#define VH_HANDLING_GRIP 0x6FAD1258u
+#define VH_HANDLING_BRAKE_FORCE 0x16AA4AD2u
+#define VH_HANDLING_TRACTION_BIAS 0x5AE5DD39u
+#define VH_HANDLING_LOW_SPEED_TRACTION_LOSS 0x320358FFu
+#define VH_HANDLING_STEERING_LOCK 0x4E509B0Du
+#define VH_HANDLING_HANDBRAKE_FORCE 0x69876089u
+#define VH_HANDLING_WHEEL_MASS 0x80EFA1C7u
+#define VH_HANDLING_BRAKE_BIAS 0xDE308644u
+VH_API BOOL vehicleHandlingSet(Vehicle vehicle, uint32_t field, float value);
+VH_API BOOL vehicleHandlingGet(Vehicle vehicle, uint32_t field, float* out);
+VH_API void vehicleHandlingReset(Vehicle vehicle);
+
+/* Entity pool capacity and per-script mission entity counts (0.21.0 - 0.22.0) */
+#ifndef VH_WORLD_PEDS
+#  define VH_WORLD_PEDS 0
+#  define VH_WORLD_VEHICLES 1
+#  define VH_WORLD_OBJECTS 2
+#  define VH_WORLD_PICKUPS 3
+#endif
+VH_API BOOL poolCapacity(int kind, int* used, int* max);
+typedef struct VhScriptSpawns {
+    uint32_t thread;
+    uint32_t script;
+    int vehicles, peds, objects;
+} VhScriptSpawns;
+VH_API BOOL scriptSpawnCount(int kind, int* count, int* limit);
+VH_API int scriptSpawnCounts(VhScriptSpawns* out, int cap);
 
 /* Story helpers */
 VH_API BOOL addStoryCash(void);

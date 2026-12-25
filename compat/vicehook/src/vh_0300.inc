@@ -104,6 +104,18 @@ struct WheelItemRec {
     bool was_selected = false;
 };
 
+struct PoolCacheEntry {
+    bool valid = false;
+    int used = 0;
+    int capacity = 0;
+};
+
+struct HandlingVehicleRec {
+    uint64_t a = 0u;
+    uint64_t b = 0u;
+    HMODULE owner = nullptr;
+};
+
 struct Extended030State {
     std::mutex mutex;
 
@@ -159,6 +171,16 @@ struct Extended030State {
     std::vector<uint32_t> pending_item_price_removes;
     std::vector<WheelItemRec> wheel_items;
     std::vector<uint32_t> pending_wheel_removals;
+
+    // Entity pool capacity cache (allows any-thread poolCapacity calls on live game).
+    std::array<PoolCacheEntry, 3> pool_cache{};
+    bool pool_cache_seeded = false;
+    bool pool_cache_requested = false;
+    uint64_t last_pool_refresh_ms = 0u;
+
+    // Tracked vehicle handling overrides (for vehicleHandlingReset(null) and plugin unload).
+    std::vector<HandlingVehicleRec> handling_vehicles;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_handling_resets;
 };
 
 Extended030State& ext030_state()
@@ -466,6 +488,81 @@ bool layer_record_mask(const uint8_t* alpha, int w, int h, bool end) noexcept
         } catch (...) {
             return true;
         }
+    }
+    return layer_push_cmd(std::move(cmd));
+}
+
+bool layer_record_gradient(float x, float y, float w, float h, uint32_t from, uint32_t to,
+                           int across, float radius, float line) noexcept
+{
+    if (g_layer_tls.active_layer <= 0)
+        return false;
+    if (((from & 0xFFu) == 0u && (to & 0xFFu) == 0u) ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+        !std::isfinite(radius) || !std::isfinite(line) || w <= 0.0f || h <= 0.0f) {
+        return true;
+    }
+    vise::compat::CompatOverlayState::DrawCommand cmd{};
+    cmd.kind = vise::compat::CompatOverlayState::CommandKind::gradient;
+    cmd.x = x;
+    cmd.y = y;
+    cmd.w = w;
+    cmd.h = h;
+    cmd.rgba = from;
+    cmd.rgba_secondary = to;
+    cmd.gradient_across = across != 0 ? 1 : 0;
+    cmd.corner_radius = radius > 0.0f ? radius : 0.0f;
+    cmd.stroke_width = line > 0.0f ? line : 0.0f;
+    return layer_push_cmd(std::move(cmd));
+}
+
+bool layer_record_clip(float x, float y, float w, float h, bool end) noexcept
+{
+    if (g_layer_tls.active_layer <= 0)
+        return false;
+    vise::compat::CompatOverlayState::DrawCommand cmd{};
+    cmd.rgba = 0xFFu;
+    if (end) {
+        cmd.kind = vise::compat::CompatOverlayState::CommandKind::clip_end;
+    } else {
+        cmd.kind = vise::compat::CompatOverlayState::CommandKind::clip_begin;
+        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(w) && std::isfinite(h)) {
+            cmd.x = x;
+            cmd.y = y;
+            cmd.w = w > 0.0f ? w : 0.0f;
+            cmd.h = h > 0.0f ? h : 0.0f;
+        }
+    }
+    return layer_push_cmd(std::move(cmd));
+}
+
+bool layer_record_text_styled(std::string_view utf8, float x, float y, float w, float h,
+                              int32_t style_id, uint32_t fallback_rgba, float fallback_size,
+                              int32_t fallback_align) noexcept
+{
+    if (g_layer_tls.active_layer <= 0)
+        return false;
+    if (utf8.empty() || style_id < 0 || !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(w) || !std::isfinite(h)) {
+        return true;
+    }
+    vise::compat::CompatOverlayState::DrawCommand cmd{};
+    cmd.kind = vise::compat::CompatOverlayState::CommandKind::text_styled;
+    cmd.x = x;
+    cmd.y = y;
+    cmd.w = w > 0.0f ? w : 0.0f;
+    cmd.h = h > 0.0f ? h : 0.0f;
+    cmd.rgba = fallback_rgba;
+    cmd.size_or_opacity = std::isfinite(fallback_size) && fallback_size > 0.0f ? fallback_size : 0.0f;
+    cmd.align = (fallback_align == VISE_TEXT_ALIGN_CENTER || fallback_align == VISE_TEXT_ALIGN_RIGHT)
+                    ? fallback_align
+                    : VISE_TEXT_ALIGN_LEFT;
+    cmd.text_style_id = style_id;
+    cmd.text_scale = 1.0f;
+    try {
+        cmd.text.assign(utf8.data(), std::min<size_t>(utf8.size(), 4096u));
+    } catch (...) {
+        return true;
     }
     return layer_push_cmd(std::move(cmd));
 }
@@ -1282,6 +1379,51 @@ void extended030_tick() noexcept
                 }
             }
         }
+        // 9. Drain deferred vehicle handling resets and refresh pool capacity cache.
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> handling_resets;
+            bool refresh_pools = false;
+            {
+                std::scoped_lock lock(st.mutex);
+                handling_resets.swap(st.pending_handling_resets);
+                if (!st.pool_cache_seeded ||
+                    (st.pool_cache_requested && now_ms - st.last_pool_refresh_ms >= 100u)) {
+                    refresh_pools = true;
+                }
+            }
+            if (!handling_resets.empty() && nativeExists(vise::core::reset_vehicle_handling_hash)) {
+                for (const auto& [va, vb] : handling_resets)
+                    (void)invoke_bool(vise::core::reset_vehicle_handling_hash, {va, vb});
+            }
+            if (refresh_pools && nativeExists(vise::core::pool_get_capacity_hash) &&
+                nativeExists(vise::core::pool_get_count_hash)) {
+                std::array<PoolCacheEntry, 3> next_cache{};
+                bool any_ok = false;
+                for (int k = VH_WORLD_PEDS; k <= VH_WORLD_OBJECTS; ++k) {
+                    vise_native_ctx_v1 cap_call{};
+                    vise_native_ctx_v1 cnt_call{};
+                    if (invoke_game_ctx(vise::core::pool_get_capacity_hash,
+                                        {static_cast<uint64_t>(static_cast<uint32_t>(k))}, cap_call) &&
+                        cap_call.return_count > 0u &&
+                        invoke_game_ctx(vise::core::pool_get_count_hash,
+                                        {static_cast<uint64_t>(static_cast<uint32_t>(k))}, cnt_call) &&
+                        cnt_call.return_count > 0u) {
+                        const int max_val = static_cast<int>(static_cast<int32_t>(cap_call.returns[0]));
+                        const int used_val = static_cast<int>(static_cast<int32_t>(cnt_call.returns[0]));
+                        if (max_val > 0 && used_val >= 0) {
+                            next_cache[static_cast<size_t>(k)] = PoolCacheEntry{true, used_val, max_val};
+                            any_ok = true;
+                        }
+                    }
+                }
+                std::scoped_lock lock(st.mutex);
+                st.last_pool_refresh_ms = now_ms;
+                if (any_ok) {
+                    st.pool_cache = next_cache;
+                    st.pool_cache_seeded = true;
+                }
+            }
+        }
     } catch (...) {
     }
 }
@@ -1310,6 +1452,7 @@ void extended030_cleanup(HMODULE owner) noexcept
         std::vector<uint32_t> item_infos_drop;
         std::vector<uint32_t> item_prices_drop;
         std::vector<uint32_t> wheel_drop;
+        std::vector<std::pair<uint64_t, uint64_t>> handling_drop;
         bool release_phone_overlay = false;
 
         {
@@ -1439,6 +1582,18 @@ void extended030_cleanup(HMODULE owner) noexcept
                     ++it;
                 }
             }
+            // Vehicle handling overrides owned by this plugin.
+            for (auto it = st.handling_vehicles.begin(); it != st.handling_vehicles.end();) {
+                if (!owner || it->owner == owner) {
+                    const std::pair<uint64_t, uint64_t> key{it->a, it->b};
+                    if (std::ranges::find(handling_drop, key) == handling_drop.end())
+                        handling_drop.push_back(key);
+                    it = st.handling_vehicles.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
             if (!owner) {
                 st.pending_page_closes.clear();
                 st.pending_pause_ui_removes.clear();
@@ -1448,6 +1603,11 @@ void extended030_cleanup(HMODULE owner) noexcept
                 st.pending_item_info_removes.clear();
                 st.pending_item_price_removes.clear();
                 st.pending_wheel_removals.clear();
+                st.pending_handling_resets.clear();
+                st.pool_cache = {};
+                st.pool_cache_seeded = false;
+                st.pool_cache_requested = false;
+                st.last_pool_refresh_ms = 0u;
             }
         }
 
@@ -1522,7 +1682,12 @@ void extended030_cleanup(HMODULE owner) noexcept
                         (void)remove_weapon_key_from_ped(ped, k);
                 }
             }
-        } else if (owner && (!wheel_drop.empty() || !item_infos_drop.empty() || !item_prices_drop.empty())) {
+            if (!handling_drop.empty() && nativeExists(vise::core::reset_vehicle_handling_hash)) {
+                for (const auto& [va, vb] : handling_drop)
+                    (void)invoke_bool(vise::core::reset_vehicle_handling_hash, {va, vb});
+            }
+        } else if (owner && (!wheel_drop.empty() || !item_infos_drop.empty() ||
+                             !item_prices_drop.empty() || !handling_drop.empty())) {
             std::scoped_lock lock(st.mutex);
             st.pending_item_info_removes.insert(st.pending_item_info_removes.end(),
                                                 item_infos_drop.begin(), item_infos_drop.end());
@@ -1530,6 +1695,8 @@ void extended030_cleanup(HMODULE owner) noexcept
                                                  item_prices_drop.begin(), item_prices_drop.end());
             st.pending_wheel_removals.insert(st.pending_wheel_removals.end(),
                                              wheel_drop.begin(), wheel_drop.end());
+            st.pending_handling_resets.insert(st.pending_handling_resets.end(),
+                                              handling_drop.begin(), handling_drop.end());
         }
     } catch (...) {
     }
@@ -1542,11 +1709,51 @@ int extended030_feature(const char* name) noexcept
     // Pure host services (always available when loaded as ViceHook.dll).
     if (!std::strcmp(name, "layerBegin") || !std::strcmp(name, "layerEnd") ||
         !std::strcmp(name, "layerDraw") || !std::strcmp(name, "layerFree") ||
+        !std::strcmp(name, "drawGradient") || !std::strcmp(name, "clipBegin") ||
+        !std::strcmp(name, "clipEnd") || !std::strcmp(name, "textStyleCreate") ||
+        !std::strcmp(name, "drawTextStyled") ||
         !std::strcmp(name, "inputOwnerPush") || !std::strcmp(name, "inputOwnerPop") ||
         !std::strcmp(name, "inputOwnerIsTop") || !std::strcmp(name, "inputOwnerTop") ||
         !std::strcmp(name, "entityOwnerSet") || !std::strcmp(name, "entityOwnerGet") ||
         !std::strcmp(name, "entitiesOwnedBy")) {
         return 1;
+    }
+    if (!std::strcmp(name, "worldGetAll")) {
+        return nativeExists(vise::core::pool_snapshot_hash) &&
+                       nativeExists(vise::core::pool_snapshot_at_hash)
+                   ? 1
+                   : 0;
+    }
+    if (!std::strcmp(name, "poolCapacity")) {
+        return nativeExists(vise::core::pool_get_capacity_hash) &&
+                       nativeExists(vise::core::pool_get_count_hash)
+                   ? 1
+                   : 0;
+    }
+    if (!std::strcmp(name, "scriptSpawnCount")) {
+        const bool have_owner_check =
+            (nativeExists(vise::natives::ENTITY::GET_ENTITY_SCRIPT) &&
+             nativeExists(vise::natives::SCRIPT::GET_ID_OF_THIS_THREAD)) ||
+            nativeExists(vise::natives::ENTITY::DOES_ENTITY_BELONG_TO_THIS_SCRIPT);
+        return nativeExists(vise::core::pool_snapshot_hash) &&
+                       nativeExists(vise::core::pool_snapshot_at_hash) && have_owner_check
+                   ? 1
+                   : 0;
+    }
+    if (!std::strcmp(name, "scriptSpawnCounts")) {
+        return nativeExists(vise::core::pool_snapshot_hash) &&
+                       nativeExists(vise::core::pool_snapshot_at_hash) &&
+                       nativeExists(vise::natives::ENTITY::GET_ENTITY_SCRIPT)
+                   ? 1
+                   : 0;
+    }
+    if (!std::strcmp(name, "vehicleHandlingGet") || !std::strcmp(name, "vehicleHandlingSet") ||
+        !std::strcmp(name, "vehicleHandlingReset")) {
+        return nativeExists(vise::core::get_vehicle_handling_f32_hash) &&
+                       nativeExists(vise::core::set_vehicle_handling_f32_hash) &&
+                       nativeExists(vise::core::reset_vehicle_handling_hash)
+                   ? 1
+                   : 0;
     }
     if (!std::strcmp(name, "pedBoneTransformSet") || !std::strcmp(name, "pedBoneTransformClear")) {
         return anim_pose_api() != nullptr && nativeExists(vise::natives::PED::GET_PED_BONE_INDEX) ? 1 : 0;
@@ -1727,6 +1934,9 @@ VH_API void layerDraw(int layer, float dx, float dy)
             case vise::compat::CompatOverlayState::CommandKind::image_additive:
             case vise::compat::CompatOverlayState::CommandKind::image_part:
             case vise::compat::CompatOverlayState::CommandKind::image_part_sdf:
+            case vise::compat::CompatOverlayState::CommandKind::gradient:
+            case vise::compat::CompatOverlayState::CommandKind::clip_begin:
+            case vise::compat::CompatOverlayState::CommandKind::text_styled:
                 cmd.x += dx;
                 cmd.y += dy;
                 break;
@@ -1739,6 +1949,7 @@ VH_API void layerDraw(int layer, float dx, float dy)
                 break;
             case vise::compat::CompatOverlayState::CommandKind::mask_begin:
             case vise::compat::CompatOverlayState::CommandKind::mask_end:
+            case vise::compat::CompatOverlayState::CommandKind::clip_end:
                 break;
             }
             try {
@@ -3201,4 +3412,412 @@ VH_API BOOL wheelItemHas(uint32_t key)
     }
     const Ped ped = local_player_ped();
     return ped.valid() && ped_has_weapon_key(ped, key) ? TRUE : FALSE;
+}
+
+// ---- Styled text, gradients & clip rectangles (0.21.0 / 0.24.0) ------------
+
+VH_API int textStyleCreate(const VhTextStyle* style)
+{
+    if (!style || style->size < 8u)
+        return -1;
+    VhTextStyle copy{};
+    const size_t copy_bytes = std::min<size_t>(style->size, sizeof(VhTextStyle));
+    std::memcpy(&copy, style, copy_bytes);
+    vise::compat::ViceHookTextStyle norm{};
+    norm.font = copy.font;
+    norm.text_size = copy.textSize;
+    norm.rgba = copy.rgba;
+    norm.rgba_bottom = copy.rgbaBottom;
+    norm.outline = copy.outline;
+    norm.outline_rgba = copy.outlineRgba;
+    norm.shadow_x = copy.shadowX;
+    norm.shadow_y = copy.shadowY;
+    norm.shadow_blur = copy.shadowBlur;
+    norm.shadow_rgba = copy.shadowRgba;
+    norm.tracking = copy.tracking;
+    norm.no_kerning = copy.noKerning;
+    norm.align = copy.align;
+    norm.fit = copy.fit;
+    norm.line_spacing = copy.lineSpacing;
+    return vise::compat::vicehook_create_text_style(norm);
+}
+
+VH_API void drawTextStyled(const char* utf8, float x, float y, float w, float h, int style)
+{
+    if (!utf8 || utf8[0] == '\0' || style < 0)
+        return;
+    vise::compat::ViceHookTextStyle desc{};
+    if (!vise::compat::vicehook_get_text_style(style, desc))
+        return;
+    const uint32_t fallback_rgba = (desc.rgba & 0xFFu) != 0u ? desc.rgba : desc.rgba_bottom;
+    if (layer_record_text_styled(utf8, x, y, w, h, static_cast<int32_t>(style),
+                                 fallback_rgba, desc.text_size, static_cast<int32_t>(desc.align))) {
+        return;
+    }
+    runtime().overlay.add_text_styled(utf8, x, y, w, h, static_cast<int32_t>(style),
+                                      fallback_rgba, desc.text_size, static_cast<int32_t>(desc.align));
+}
+
+VH_API void drawGradient(float x, float y, float w, float h, uint32_t from, uint32_t to,
+                         int across, float radius, float line)
+{
+    if (layer_record_gradient(x, y, w, h, from, to, across, radius, line))
+        return;
+    runtime().overlay.add_gradient(x, y, w, h, from, to, across, radius, line);
+}
+
+VH_API void clipBegin(float x, float y, float w, float h)
+{
+    if (layer_record_clip(x, y, w, h, false))
+        return;
+    runtime().overlay.begin_clip(x, y, w, h);
+}
+
+VH_API void clipEnd(void)
+{
+    if (layer_record_clip(0.0f, 0.0f, 0.0f, 0.0f, true))
+        return;
+    runtime().overlay.end_clip();
+}
+
+// ---- Entity pool capacity & per-script spawn counts (0.21.0 / 0.22.0) ------
+
+VH_API BOOL poolCapacity(int kind, int* used, int* max)
+{
+    if (used) *used = 0;
+    if (max) *max = 0;
+    if (kind < VH_WORLD_PEDS || kind > VH_WORLD_OBJECTS)
+        return FALSE;
+    if (!nativeExists(vise::core::pool_get_capacity_hash) ||
+        !nativeExists(vise::core::pool_get_count_hash)) {
+        return FALSE;
+    }
+
+    auto& st = ext030_state();
+    const bool on_script = script_context();
+    if (!on_script) {
+        std::scoped_lock lock(st.mutex);
+        st.pool_cache_requested = true;
+        const auto& cached = st.pool_cache[static_cast<size_t>(kind)];
+        if (cached.valid && cached.capacity > 0) {
+            if (used) *used = cached.used;
+            if (max) *max = cached.capacity;
+            return TRUE;
+        }
+    }
+
+    vise_native_ctx_v1 cap_call{};
+    vise_native_ctx_v1 cnt_call{};
+    if (!invoke_game_ctx(vise::core::pool_get_capacity_hash,
+                         {static_cast<uint64_t>(static_cast<uint32_t>(kind))}, cap_call) ||
+        cap_call.return_count == 0u ||
+        !invoke_game_ctx(vise::core::pool_get_count_hash,
+                         {static_cast<uint64_t>(static_cast<uint32_t>(kind))}, cnt_call) ||
+        cnt_call.return_count == 0u) {
+        return FALSE;
+    }
+    const int max_val = static_cast<int>(static_cast<int32_t>(cap_call.returns[0]));
+    const int used_val = static_cast<int>(static_cast<int32_t>(cnt_call.returns[0]));
+    if (max_val <= 0 || used_val < 0)
+        return FALSE;
+
+    {
+        std::scoped_lock lock(st.mutex);
+        st.pool_cache[static_cast<size_t>(kind)] = PoolCacheEntry{true, used_val, max_val};
+        st.pool_cache_seeded = true;
+        st.last_pool_refresh_ms = GetTickCount64();
+    }
+    if (used) *used = used_val;
+    if (max) *max = max_val;
+    return TRUE;
+}
+
+namespace {
+
+int script_spawn_limit_for_kind(int kind) noexcept
+{
+    switch (kind) {
+    case VH_WORLD_PEDS:
+        return 120;
+    case VH_WORLD_VEHICLES:
+        return 98;
+    case VH_WORLD_OBJECTS:
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+uint32_t query_entity_script_thread(Entity e) noexcept
+{
+    vise_native_ctx_v1 call{};
+    if (!invoke_game_ctx(vise::natives::ENTITY::GET_ENTITY_SCRIPT, {e.a, e.b}, call) ||
+        call.return_count == 0u) {
+        return 0u;
+    }
+    return static_cast<uint32_t>(call.returns[0] & 0xFFFFFFFFu);
+}
+
+uint32_t query_current_script_thread() noexcept
+{
+    if (!nativeExists(vise::natives::SCRIPT::GET_ID_OF_THIS_THREAD))
+        return 0u;
+    vise_native_ctx_v1 call{};
+    if (!invoke_game_ctx(vise::natives::SCRIPT::GET_ID_OF_THIS_THREAD, {}, call) ||
+        call.return_count == 0u) {
+        return 0u;
+    }
+    return static_cast<uint32_t>(call.returns[0] & 0xFFFFFFFFu);
+}
+
+uint32_t query_script_name_hash_by_thread(uint32_t thread_id, uint32_t my_thread) noexcept
+{
+    if (thread_id == 0u)
+        return 0u;
+    if (nativeExists(vise::natives::SCRIPT::GET_NAME_OF_SCRIPT_WITH_THIS_ID)) {
+        vise_native_ctx_v1 call{};
+        if (invoke_game_ctx(vise::natives::SCRIPT::GET_NAME_OF_SCRIPT_WITH_THIS_ID,
+                            {static_cast<uint64_t>(thread_id)}, call) &&
+            call.return_count > 0u) {
+            const uint32_t hash = static_cast<uint32_t>(call.returns[0] & 0xFFFFFFFFu);
+            if (hash != 0u)
+                return hash;
+        }
+    }
+    if (my_thread != 0u && thread_id == my_thread &&
+        nativeExists(vise::natives::SCRIPT::GET_HASH_OF_THIS_SCRIPT_NAME)) {
+        vise_native_ctx_v1 call{};
+        if (invoke_game_ctx(vise::natives::SCRIPT::GET_HASH_OF_THIS_SCRIPT_NAME, {}, call) &&
+            call.return_count > 0u) {
+            return static_cast<uint32_t>(call.returns[0] & 0xFFFFFFFFu);
+        }
+    }
+    return 0u;
+}
+
+} // namespace
+
+VH_API BOOL scriptSpawnCount(int kind, int* count, int* limit)
+{
+    if (count) *count = 0;
+    if (limit) *limit = 0;
+    if (!script_context() || kind < VH_WORLD_PEDS || kind > VH_WORLD_OBJECTS)
+        return FALSE;
+    if (!nativeExists(vise::core::pool_snapshot_hash) ||
+        !nativeExists(vise::core::pool_snapshot_at_hash)) {
+        return FALSE;
+    }
+
+    const bool has_get_script = nativeExists(vise::natives::ENTITY::GET_ENTITY_SCRIPT);
+    const bool has_belongs = nativeExists(vise::natives::ENTITY::DOES_ENTITY_BELONG_TO_THIS_SCRIPT);
+    const uint32_t my_tid = has_get_script ? query_current_script_thread() : 0u;
+    const bool use_tid = has_get_script && my_tid != 0u;
+    if (!use_tid && !has_belongs)
+        return FALSE;
+
+    vise_native_ctx_v1 snap{};
+    if (!invoke_game_ctx(vise::core::pool_snapshot_hash,
+                         {static_cast<uint64_t>(static_cast<uint32_t>(kind))}, snap) ||
+        snap.return_count == 0u) {
+        return FALSE;
+    }
+    const int total = static_cast<int>(static_cast<int32_t>(snap.returns[0]));
+    if (total < 0)
+        return FALSE;
+
+    int owned = 0;
+    for (int i = 0; i < total; ++i) {
+        vise_native_ctx_v1 item{};
+        if (!invoke_game_ctx(vise::core::pool_snapshot_at_hash,
+                             {static_cast<uint64_t>(static_cast<uint32_t>(kind)),
+                              static_cast<uint64_t>(static_cast<uint32_t>(i))}, item) ||
+            item.return_count < 2u) {
+            continue;
+        }
+        const Entity ent{item.returns[0], item.returns[1]};
+        if (!ent.valid())
+            continue;
+        if (use_tid) {
+            if (query_entity_script_thread(ent) == my_tid)
+                ++owned;
+        } else if (invoke_bool(vise::natives::ENTITY::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
+                               {ent.a, ent.b})) {
+            ++owned;
+        }
+    }
+    if (count) *count = owned;
+    if (limit) *limit = script_spawn_limit_for_kind(kind);
+    return TRUE;
+}
+
+VH_API int scriptSpawnCounts(VhScriptSpawns* out, int cap)
+{
+    if (!script_context() || cap < 0 || (cap > 0 && !out))
+        return -1;
+    if (!nativeExists(vise::core::pool_snapshot_hash) ||
+        !nativeExists(vise::core::pool_snapshot_at_hash) ||
+        !nativeExists(vise::natives::ENTITY::GET_ENTITY_SCRIPT)) {
+        return -1;
+    }
+
+    try {
+        struct Counts {
+            int vehicles = 0;
+            int peds = 0;
+            int objects = 0;
+        };
+        std::unordered_map<uint32_t, Counts> by_thread;
+
+        for (int kind = VH_WORLD_PEDS; kind <= VH_WORLD_OBJECTS; ++kind) {
+            vise_native_ctx_v1 snap{};
+            if (!invoke_game_ctx(vise::core::pool_snapshot_hash,
+                                 {static_cast<uint64_t>(static_cast<uint32_t>(kind))}, snap) ||
+                snap.return_count == 0u) {
+                return -1;
+            }
+            const int total = static_cast<int>(static_cast<int32_t>(snap.returns[0]));
+            if (total < 0)
+                return -1;
+            for (int i = 0; i < total; ++i) {
+                vise_native_ctx_v1 item{};
+                if (!invoke_game_ctx(vise::core::pool_snapshot_at_hash,
+                                     {static_cast<uint64_t>(static_cast<uint32_t>(kind)),
+                                      static_cast<uint64_t>(static_cast<uint32_t>(i))}, item) ||
+                    item.return_count < 2u) {
+                    continue;
+                }
+                const Entity ent{item.returns[0], item.returns[1]};
+                if (!ent.valid())
+                    continue;
+                const uint32_t tid = query_entity_script_thread(ent);
+                if (tid == 0u)
+                    continue;
+                auto& entry = by_thread[tid];
+                if (kind == VH_WORLD_PEDS)
+                    ++entry.peds;
+                else if (kind == VH_WORLD_VEHICLES)
+                    ++entry.vehicles;
+                else if (kind == VH_WORLD_OBJECTS)
+                    ++entry.objects;
+            }
+        }
+
+        const uint32_t my_tid = query_current_script_thread();
+        std::vector<VhScriptSpawns> rows;
+        rows.reserve(by_thread.size());
+        for (const auto& [tid, c] : by_thread) {
+            rows.push_back(VhScriptSpawns{
+                tid,
+                query_script_name_hash_by_thread(tid, my_tid),
+                c.vehicles,
+                c.peds,
+                c.objects,
+            });
+        }
+        std::ranges::sort(rows, [](const VhScriptSpawns& a, const VhScriptSpawns& b) {
+            return a.thread < b.thread;
+        });
+
+        const int total_rows = static_cast<int>(rows.size());
+        const int write_n = std::min(total_rows, cap);
+        for (int i = 0; i < write_n; ++i)
+            out[i] = rows[static_cast<size_t>(i)];
+        return total_rows;
+    } catch (...) {
+        return -1;
+    }
+}
+
+// ---- Per-vehicle handling overrides (0.22.0 - 0.30.0) ----------------------
+
+namespace {
+
+constexpr uint32_t kViseHandlingTopSpeedHash = 0xF4AD9F47u; // joaat("fInitialDriveMaxFlatVel")
+
+uint32_t map_vh_handling_field(uint32_t field) noexcept
+{
+    if (field == VH_HANDLING_TOP_SPEED)
+        return kViseHandlingTopSpeedHash;
+    return field;
+}
+
+} // namespace
+
+VH_API BOOL vehicleHandlingGet(Vehicle vehicle, uint32_t field, float* out)
+{
+    if (!out)
+        return FALSE;
+    *out = 0.0f;
+    if (!script_context() || !vehicle.valid() || field == 0u ||
+        !nativeExists(vise::core::get_vehicle_handling_f32_hash)) {
+        return FALSE;
+    }
+    const uint32_t mapped = map_vh_handling_field(field);
+    vise_native_ctx_v1 call{};
+    if (!invoke_game_ctx(vise::core::get_vehicle_handling_f32_hash,
+                         {vehicle.a, vehicle.b, static_cast<uint64_t>(mapped)}, call) ||
+        call.return_count < 2u || call.returns[0] == 0u) {
+        return FALSE;
+    }
+    const float value = bits_to_f32(static_cast<uint32_t>(call.returns[1] & 0xFFFFFFFFu));
+    if (!std::isfinite(value))
+        return FALSE;
+    *out = value;
+    return TRUE;
+}
+
+VH_API BOOL vehicleHandlingSet(Vehicle vehicle, uint32_t field, float value)
+{
+    if (!script_context() || !vehicle.valid() || field == 0u || !std::isfinite(value) ||
+        !nativeExists(vise::core::set_vehicle_handling_f32_hash)) {
+        return FALSE;
+    }
+    const uint32_t mapped = map_vh_handling_field(field);
+    vise_native_ctx_v1 call{};
+    if (!invoke_game_ctx(vise::core::set_vehicle_handling_f32_hash,
+                         {vehicle.a, vehicle.b, static_cast<uint64_t>(mapped),
+                          static_cast<uint64_t>(f32_to_bits(value))}, call) ||
+        call.return_count == 0u || call.returns[0] == 0u) {
+        return FALSE;
+    }
+    const HMODULE owner = caller_owner(_ReturnAddress());
+    try {
+        auto& st = ext030_state();
+        std::scoped_lock lock(st.mutex);
+        const bool exists = std::ranges::any_of(st.handling_vehicles, [&](const HandlingVehicleRec& r) {
+            return r.a == vehicle.a && r.b == vehicle.b && r.owner == owner;
+        });
+        if (!exists && st.handling_vehicles.size() < 512u)
+            st.handling_vehicles.push_back(HandlingVehicleRec{vehicle.a, vehicle.b, owner});
+    } catch (...) {
+    }
+    return TRUE;
+}
+
+VH_API void vehicleHandlingReset(Vehicle vehicle)
+{
+    if (!script_context() || !nativeExists(vise::core::reset_vehicle_handling_hash))
+        return;
+    if (vehicle.valid()) {
+        (void)invoke_bool(vise::core::reset_vehicle_handling_hash, {vehicle.a, vehicle.b});
+        auto& st = ext030_state();
+        std::scoped_lock lock(st.mutex);
+        std::erase_if(st.handling_vehicles, [&](const HandlingVehicleRec& r) {
+            return r.a == vehicle.a && r.b == vehicle.b;
+        });
+        return;
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> all;
+    {
+        auto& st = ext030_state();
+        std::scoped_lock lock(st.mutex);
+        for (const auto& r : st.handling_vehicles) {
+            const std::pair<uint64_t, uint64_t> key{r.a, r.b};
+            if (std::ranges::find(all, key) == all.end())
+                all.push_back(key);
+        }
+        st.handling_vehicles.clear();
+    }
+    for (const auto& [va, vb] : all)
+        (void)invoke_bool(vise::core::reset_vehicle_handling_hash, {va, vb});
 }

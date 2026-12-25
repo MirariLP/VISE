@@ -262,3 +262,14 @@ EXPORTS
     phoneThreads @260
     phoneMessages @261
     phoneMessageState @262
+    poolCapacity @263
+    vehicleHandlingSet @264
+    vehicleHandlingGet @265
+    vehicleHandlingReset @266
+    drawGradient @267
+    clipBegin @268
+    clipEnd @269
+    textStyleCreate @270
+    drawTextStyled @271
+    scriptSpawnCount @272
+    scriptSpawnCounts @273

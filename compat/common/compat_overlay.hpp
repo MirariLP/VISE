@@ -46,6 +46,10 @@ public:
         mask_end = 7,
         image_part = 8,     // sub-rectangle (src_x, src_y, src_w, src_h) in texture pixels
         image_part_sdf = 9, // signed-distance-field sub-rectangle tinted with rgba and sdf_spread
+        gradient = 10,      // linear gradient rect/rounded rect/outline from rgba to rgba_secondary
+        clip_begin = 11,    // push axis-aligned clip rect (x, y, w, h)
+        clip_end = 12,      // pop innermost clip rect (and any masks opened inside it)
+        text_styled = 13,   // styled text rendered using textStyleCreate id (text_style_id)
     };
 
     static constexpr int32_t max_font = 5;
@@ -82,6 +86,12 @@ public:
         float src_w = 0.0f;
         float src_h = 0.0f;
         float sdf_spread = 0.0f;
+        uint32_t rgba_secondary = 0u;
+        float corner_radius = 0.0f;
+        float stroke_width = 0.0f;
+        int32_t gradient_across = 0;
+        int32_t text_style_id = -1;
+        float text_scale = 1.0f;
         uint16_t mask_w = 0u;
         uint16_t mask_h = 0u;
         std::string text;
@@ -139,6 +149,13 @@ public:
                             float x, float y, float w, float h, uint32_t rgba, float spread) noexcept;
     void add_polygon(const float* xy, int count, uint32_t rgba) noexcept;
     void add_line(float x1, float y1, float x2, float y2, float width, uint32_t rgba) noexcept;
+    void add_gradient(float x, float y, float w, float h, uint32_t from, uint32_t to,
+                      int across, float radius, float line) noexcept;
+    void begin_clip(float x, float y, float w, float h) noexcept;
+    void end_clip() noexcept;
+    void add_text_styled(std::string_view utf8, float x, float y, float w, float h,
+                         int32_t style_id, uint32_t fallback_rgba, float fallback_size,
+                         int32_t fallback_align = VISE_TEXT_ALIGN_LEFT) noexcept;
     void begin_mask(const uint8_t* alpha, int w, int h) noexcept;
     void end_mask() noexcept;
     void append_transformed(const std::vector<DrawCommand>& commands,

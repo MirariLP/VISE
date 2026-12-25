@@ -11,10 +11,12 @@
 #include "vh_vehicle_parts.hpp"
 #include <vise/anim_pose.hpp>
 #include <vise/cash.hpp>
+#include <vise/entity_pools.hpp>
 #include <vise/game_ui.hpp>
 #include <vise/object_spawn.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/vehicle_create.hpp>
+#include <vise/vehicle_handling_natives.hpp>
 #include <vise_natives.hpp>
 #include <vise_story.hpp>
 
@@ -1338,7 +1340,7 @@ int probe_hook_feature(const char* name) noexcept
         return runtime().canonical_name ? extended : 0;
 
     static constexpr const char* kUnavailable[] = {
-        "giveItem", "spawnPedOutfit", "worldGetAll",
+        "giveItem", "spawnPedOutfit",
         "mapMarkerSprite", "mapMarkerColour", "mapMarkerScale", "mapMarkerInfo",
         "moneyGet", "moneyAdd",
         "memRead", "memWrite", "hookInstall", "hookRemove", "patternFind", "getGameImage",

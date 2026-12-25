@@ -1,15 +1,17 @@
 # ViceHook compatibility ABI
 
 The bridge reports `getHookVersion() == 0x001E00` (`0.30.0-compat`) and exports
-262 names. Five are VISE host bindings. The remaining 257 cover all 196 SDK
-functions through 0.20.0, 51 bridged functions from 0.21.0 through 0.29.2
-(`vehicleModFits`, overlay layers, input/entity ownership, radio stations,
-phone home/screen/messages, ped bone transforms, pause rows, alerts, Settings
-rows, item info/price cloning, wardrobe listing, and weapon wheel items), and
-the nine `animScene*` functions and `phoneReminders` from 0.30.0. The version
-alone cannot tell a plugin whether every function it imports is available.
+273 names. Five are VISE host bindings. The remaining 268 cover all 196 SDK
+functions through 0.20.0, 62 bridged functions from 0.21.0 through 0.29.2
+(`vehicleModFits`, overlay layers/styled text/gradients/clips, entity pool
+capacity & per-script spawn counts, per-vehicle handling overrides, input/entity
+ownership, radio stations, phone home/screen/messages, ped bone transforms,
+pause rows, alerts, Settings rows, item info/price cloning, wardrobe listing,
+and weapon wheel items), and the nine `animScene*` functions and
+`phoneReminders` from 0.30.0. The version alone cannot tell a plugin whether
+every function it imports is available.
 
-[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 262. The
+[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 273. The
 [0.17.0 list](exports0170.inc) contains 152 names and the
 [0.20.0 list](exports0200.inc) adds 44. The later declarations live in
 [`sdk/compat/vicehook/main.h`](../../sdk/compat/vicehook/main.h).
@@ -31,7 +33,7 @@ imports when delegating because the intended function cannot be verified.
 ## Missing SDK functions through 0.30.0
 
 The [upstream ABI manifest](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/abi/exports.txt)
-lists 316 functions, of which **59** are absent from this bridge. The
+lists 316 functions, of which **48** are absent from this bridge. The
 [release DLL](https://github.com/0x000NULL/vicehook/releases/tag/v0.30.0)
 also exports `vise_menu_get_ext_v1`, a VISE menu integration outside the
 ViceHook SDK. Use the [versioned header](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/inc/main.h)
@@ -39,10 +41,9 @@ for signatures, data layouts and thread requirements.
 
 | First release | Missing | Functions |
 | --- | ---: | --- |
-| 0.21.0 | 19 | `textStyleCreate`, `drawTextStyled`, `drawGameText`, `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `poolCapacity`, `vehiclePlateGet`, `vehiclePlateSet`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList`, `captureScreen`, `captureScreenState`, `getPluginNeeds`, `supportBundle` |
-| 0.22.0 | 7 | `thumbGet`, `thumbGetError`, `vehicleHandlingSet`, `vehicleHandlingGet`, `vehicleHandlingReset`, `scriptSpawnCount`, `scriptSpawnCounts` |
+| 0.21.0 | 16 | `drawGameText`, `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `vehiclePlateGet`, `vehiclePlateSet`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList`, `captureScreen`, `captureScreenState`, `getPluginNeeds`, `supportBundle` |
+| 0.22.0 | 2 | `thumbGet`, `thumbGetError` |
 | 0.23.0 | 1 | `pedsDressed` |
-| 0.24.0 | 3 | `drawGradient`, `clipBegin`, `clipEnd` |
 | 0.25.0 | 4 | `textureSwapAdd`, `textureSwapRemove`, `textureReplace`, `textureSwapReads` |
 | 0.27.0 | 2 | `paintNearest`, `vehiclePaintNearest` |
 | 0.28.1 | 5 | `pedWorn`, `pedWornRemove`, `pedWornRemoveCategories`, `pedBody`, `pedBodySet` |
@@ -62,8 +63,16 @@ loading dictionaries return `-2`, and unavailable pictures return `-1`.
 the Game UI texture-set and picture-binding hooks with per-plugin cleanup on
 reload.
 
-Overlay drawing supports sub-rectangle blitting (`drawImagePart`) and cached
-CPU signed-distance-field rendering (`drawImagePartSdf`) in Direct2D.
+Overlay drawing supports sub-rectangle blitting (`drawImagePart`), cached CPU
+signed-distance-field rendering (`drawImagePartSdf`), linear gradients with
+rounded corners and inside outlines (`drawGradient`), nested axis-aligned clip
+rectangles interleaving with opacity masks (`clipBegin`/`clipEnd`), and cached
+styled text with vertical ink gradients, rounded glyph outlines, blurred drop
+shadows, tracking/kerning controls, proportional line spacing, and
+wrap/shrink-to-fit (`textStyleCreate`/`drawTextStyled`) in Direct2D/DirectWrite
+(with ABI 1.10 gradient/clip fallback on the HUD draw path). `drawBlur` remains
+unbridged because blurring the live game backbuffer behind UI panels requires a
+DX12 backbuffer blur pass rather than an overlay-only Direct2D surface.
 
 The bridge normally submits a single RGBA picture to the DX12 HUD. Kerosene
 v0.14.5-alpha checks for a separate `ViceHookOverlay` window and can report
@@ -111,12 +120,31 @@ with per-plugin unload cleanup. `entityOwnerSet`/`Get` and `entitiesOwnedBy`
 maintain shared entity ownership tags that survive plugin unload and sweep
 removed entities every second.
 
+Entity pool introspection (`poolCapacity`, `worldGetAll`) and per-script
+mission entity counts (`scriptSpawnCount`, `scriptSpawnCounts`) bridge into
+VISE's guarded RAGE9 entity pool natives (`VISE::_POOL_GET_CAPACITY`,
+`VISE::_POOL_GET_COUNT`, `VISE::_POOL_SNAPSHOT`, `VISE::_POOL_SNAPSHOT_AT`)
+together with `ENTITY::GET_ENTITY_SCRIPT`, `SCRIPT::GET_ID_OF_THIS_THREAD`, and
+`SCRIPT::GET_NAME_OF_SCRIPT_WITH_THIS_ID` (`poolCapacity` also maintains a
+tick-refreshed cache for off-script threads; `VH_WORLD_PICKUPS` remains
+unsupported). Per-vehicle handling overrides (`vehicleHandlingGet`/`Set`/`Reset`)
+bridge into `VISE::_GET_VEHICLE_HANDLING_F32`, `VISE::_SET_VEHICLE_HANDLING_F32`,
+and `VISE::_RESET_VEHICLE_HANDLING`, mapping `VH_HANDLING_TOP_SPEED` to
+`fInitialDriveMaxFlatVel` and accepting all 18 verified VISE handling field
+hashes while honestly returning `FALSE` for unmapped `VH_HANDLING_*` fields and
+restoring modified vehicles on `vehicleHandlingReset` or plugin unload.
+`weaponStatGet`/`Set`/`Clear` remain unbridged because upstream targets four
+float aim/recoil fields (`accuracy_spread`, `recoil_accuracy_max`,
+`recoil_error_time`, `recoil_recovery_rate`) that are not yet exposed by
+`VISE::_WEAPON_INFO_*` (which covers verified integer/bitfield `CWeaponInfo`
+fields).
+
 Audio uses Media Foundation and XAudio2, with camera-distance attenuation updated
 on the game thread. Mapped PE images are checked before the optional core handoff.
 
 `getHookFeature` answers only exact export names. As with upstream, a symbol's
 presence does not promise that its game backend is available. Host-specific
-surfaces without a verified VISE backend (entity-pool enumeration, outfit
+surfaces without a verified VISE backend (pickup pool enumeration, outfit
 snapshots, marker introspection, per-plugin timings, arbitrary inline detours,
 present callbacks, vicerpf/streamed atlas jobs, shop/award mutations, raw script
 internals, and engine symbol/field reflection) return their documented

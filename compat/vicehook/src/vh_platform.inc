@@ -131,7 +131,39 @@ VH_API BOOL moneyAdd(int which, int64_t amount)
     return FALSE;
 }
 VH_API BOOL mapMarkerInfo(int, VhMarkerInfo* out) { if (out) *out = {}; return FALSE; }
-VH_API int worldGetAll(int, Entity*, int) { return -1; }
+VH_API int worldGetAll(int kind, Entity* out, int cap)
+{
+    if (!script_context() || cap < 0 || (cap > 0 && !out))
+        return -1;
+    if (kind < VH_WORLD_PEDS || kind > VH_WORLD_OBJECTS)
+        return -1;
+    if (!nativeExists(vise::core::pool_snapshot_hash) ||
+        !nativeExists(vise::core::pool_snapshot_at_hash)) {
+        return -1;
+    }
+    vise_native_ctx_v1 snap{};
+    if (!invoke_game_ctx(vise::core::pool_snapshot_hash,
+                         {static_cast<uint64_t>(static_cast<uint32_t>(kind))}, snap) ||
+        snap.return_count == 0u) {
+        return -1;
+    }
+    const int total = static_cast<int>(static_cast<int32_t>(snap.returns[0]));
+    if (total < 0)
+        return -1;
+    const int limit = std::min(total, cap);
+    for (int i = 0; i < limit; ++i) {
+        vise_native_ctx_v1 item{};
+        if (invoke_game_ctx(vise::core::pool_snapshot_at_hash,
+                            {static_cast<uint64_t>(static_cast<uint32_t>(kind)),
+                             static_cast<uint64_t>(static_cast<uint32_t>(i))}, item) &&
+            item.return_count >= 2u) {
+            out[i] = Entity{item.returns[0], item.returns[1]};
+        } else {
+            out[i] = Entity{};
+        }
+    }
+    return total;
+}
 VH_API uint32_t outfitSave(Ped) { return 0; }
 VH_API BOOL outfitApply(Ped, uint32_t) { return FALSE; }
 VH_API void outfitRelease(uint32_t) {}
