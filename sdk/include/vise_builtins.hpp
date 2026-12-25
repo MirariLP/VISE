@@ -2282,3 +2282,95 @@ inline constexpr uint64_t clock_set_ms_per_min_hash = 0x56495345434C4D53ull;   /
 }
 
 } // namespace vise::weather
+
+namespace vise::law {
+
+inline constexpr uint64_t get_ped_state_hash = 0x564953454C415753ull;       // "VISELAWS"
+inline constexpr uint64_t get_ped_flags_hash = 0x564953454C415746ull;       // "VISELAWF"
+inline constexpr uint64_t set_ped_flag_hash = 0x564953454C415742ull;        // "VISELAWB"
+inline constexpr uint64_t get_max_wanted_hash = 0x564953454C41574Dull;      // "VISELAWM"
+inline constexpr uint64_t get_threat_state_hash = 0x564953454C415754ull;    // "VISELAWT"
+inline constexpr uint64_t get_ped_incident_id_hash = 0x564953454C415749ull; // "VISELAWI"
+
+struct PedLawState {
+    int32_t wanted_level = 0;
+    int32_t wanted_score = 0;
+    int32_t num_pursuers = 0;
+};
+
+// VISE::_LAW_GET_PED_STATE(ped) -> { wanted_level, wanted_score, num_pursuers } (nullopt if absent).
+[[nodiscard]] inline std::optional<PedLawState> get_ped_state(vise::Host host,
+                                                              vise::NativeHandle ped) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(ped))
+        return std::nullopt;
+    if (host.invoke_native(get_ped_state_hash, call) != VISE_OK || call.ctx.return_count < 4u ||
+        !call.return_bool(0u)) {
+        return std::nullopt;
+    }
+    return PedLawState{call.return_i32(1u), call.return_i32(2u), call.return_i32(3u)};
+}
+
+// VISE::_LAW_GET_PED_FLAGS(ped) -> u32 m_lawFlags (nullopt if absent).
+[[nodiscard]] inline std::optional<uint32_t> get_ped_flags(vise::Host host,
+                                                           vise::NativeHandle ped) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(ped))
+        return std::nullopt;
+    if (host.invoke_native(get_ped_flags_hash, call) != VISE_OK || call.ctx.return_count < 2u ||
+        !call.return_bool(0u)) {
+        return std::nullopt;
+    }
+    return call.return_u32(1u);
+}
+
+// VISE::_LAW_SET_PED_FLAG(ped, bit_index, enabled) -> bool (12 verified bits only).
+[[nodiscard]] inline std::optional<bool> set_ped_flag(vise::Host host, vise::NativeHandle ped,
+                                                      int32_t bit_index, bool enabled) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(ped) || !call.push_i32(bit_index) || !call.push_bool(enabled))
+        return std::nullopt;
+    if (host.invoke_native(set_ped_flag_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_bool();
+}
+
+// VISE::_LAW_GET_MAX_WANTED() -> i32 max wanted stars (0..6, or -1 if unavailable).
+[[nodiscard]] inline std::optional<int32_t> get_max_wanted(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(get_max_wanted_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+// VISE::_LAW_GET_THREAT_STATE(ped) -> i32 threat state (-1 if unavailable).
+[[nodiscard]] inline std::optional<int32_t> get_threat_state(vise::Host host,
+                                                             vise::NativeHandle ped) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(ped))
+        return std::nullopt;
+    if (host.invoke_native(get_threat_state_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+// VISE::_LAW_GET_PED_INCIDENT_ID(ped) -> i32 active law incident id (0 if none).
+[[nodiscard]] inline std::optional<int32_t> get_ped_incident_id(vise::Host host,
+                                                                vise::NativeHandle ped) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(ped))
+        return std::nullopt;
+    if (host.invoke_native(get_ped_incident_id_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_i32();
+}
+
+} // namespace vise::law

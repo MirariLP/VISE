@@ -8,6 +8,7 @@
 #include <vise/hud_hint.hpp>
 #include <vise/interaction_text.hpp>
 #include <vise/item_give.hpp>
+#include <vise/law_natives.hpp>
 #include <vise/model_outfits.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/object_spawn.hpp>
@@ -214,12 +215,19 @@ static_assert(vise::weather::clock_get_ms_per_min_hash ==
 static_assert(vise::weather::clock_set_ms_per_min_hash ==
               vise::core::clock_set_ms_per_minute_hash);
 
+static_assert(vise::law::get_ped_state_hash == vise::core::law_get_ped_state_hash);
+static_assert(vise::law::get_ped_flags_hash == vise::core::law_get_ped_flags_hash);
+static_assert(vise::law::set_ped_flag_hash == vise::core::law_set_ped_flag_hash);
+static_assert(vise::law::get_max_wanted_hash == vise::core::law_get_max_wanted_hash);
+static_assert(vise::law::get_threat_state_hash == vise::core::law_get_threat_state_hash);
+static_assert(vise::law::get_ped_incident_id_hash == vise::core::law_get_ped_incident_id_hash);
+
 struct BuiltinSpec {
     const char* name;
     uint64_t hash;
 };
 
-constexpr std::array<BuiltinSpec, 144> kAllBuiltins{{
+constexpr std::array<BuiltinSpec, 150> kAllBuiltins{{
     // vise::subtitle (2)
     {"VISE::_SHOW_SUBTITLE", vise::subtitle::show_native_hash},
     {"VISE::_CLEAR_SUBTITLE", vise::subtitle::clear_native_hash},
@@ -383,6 +391,13 @@ constexpr std::array<BuiltinSpec, 144> kAllBuiltins{{
     {"VISE::_WIND_CLEAR_DIRECTION_OVERRIDE", vise::weather::wind_clear_dir_override_hash},
     {"VISE::_CLOCK_GET_MS_PER_MINUTE", vise::weather::clock_get_ms_per_min_hash},
     {"VISE::_CLOCK_SET_MS_PER_MINUTE", vise::weather::clock_set_ms_per_min_hash},
+    // vise::law (6)
+    {"VISE::_LAW_GET_PED_STATE", vise::law::get_ped_state_hash},
+    {"VISE::_LAW_GET_PED_FLAGS", vise::law::get_ped_flags_hash},
+    {"VISE::_LAW_SET_PED_FLAG", vise::law::set_ped_flag_hash},
+    {"VISE::_LAW_GET_MAX_WANTED", vise::law::get_max_wanted_hash},
+    {"VISE::_LAW_GET_THREAT_STATE", vise::law::get_threat_state_hash},
+    {"VISE::_LAW_GET_PED_INCIDENT_ID", vise::law::get_ped_incident_id_hash},
 }};
 
 struct MockState {
@@ -913,6 +928,28 @@ vise_status_t mock_dispatch(void* user, vise::core::NativeCallContext& ctx) noex
     } else if constexpr (Hash == vise::weather::clock_set_ms_per_min_hash) {
         CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 2000);
         ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::law::get_ped_state_hash) {
+        CHECK(ctx.arg_count == 2u);
+        ctx.set_return_u64(1u, 0u);
+        ctx.set_return_i32(3, 1u);
+        ctx.set_return_i32(450, 2u);
+        ctx.set_return_i32(5, 3u);
+    } else if constexpr (Hash == vise::law::get_ped_flags_hash) {
+        CHECK(ctx.arg_count == 2u);
+        ctx.set_return_u64(1u, 0u);
+        ctx.set_return_u64(0x00000010u, 1u);
+    } else if constexpr (Hash == vise::law::set_ped_flag_hash) {
+        CHECK(ctx.arg_count == 4u && ctx.arg_i32(2) == 4 && ctx.arg_u64(3) == 1u);
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::law::get_max_wanted_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_i32(6);
+    } else if constexpr (Hash == vise::law::get_threat_state_hash) {
+        CHECK(ctx.arg_count == 2u);
+        ctx.set_return_i32(2);
+    } else if constexpr (Hash == vise::law::get_ped_incident_id_hash) {
+        CHECK(ctx.arg_count == 2u);
+        ctx.set_return_i32(9001);
     }
 
     return VISE_OK;
@@ -1232,6 +1269,18 @@ void run_wrapper_checks(vise::Host host)
     CHECK(vise::weather::clear_wind_direction_override(host) == true);
     CHECK(vise::weather::clock_get_ms_per_minute(host) == 5000);
     CHECK(vise::weather::clock_set_ms_per_minute(host, 2000) == true);
+
+    // 20. vise::law (6)
+    {
+        const auto st = vise::law::get_ped_state(host, ped);
+        CHECK(st.has_value() && st->wanted_level == 3 && st->wanted_score == 450 &&
+              st->num_pursuers == 5);
+    }
+    CHECK(vise::law::get_ped_flags(host, ped) == 0x00000010u);
+    CHECK(vise::law::set_ped_flag(host, ped, 4, true) == true);
+    CHECK(vise::law::get_max_wanted(host) == 6);
+    CHECK(vise::law::get_threat_state(host, ped) == 2);
+    CHECK(vise::law::get_ped_incident_id(host, ped) == 9001);
 }
 
 struct TestPluginContext {

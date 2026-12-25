@@ -5,6 +5,7 @@ add_library(vise_offline_core STATIC
     src/core_config.cpp
     src/dev_bridge.cpp
     src/entity_pools.cpp
+    src/law_natives.cpp
     src/shop_catalog.cpp
     src/entry_hook.cpp
     src/fault_guard.cpp

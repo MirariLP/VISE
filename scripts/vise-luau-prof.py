@@ -414,6 +414,36 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345434C4D53",
         "signature": "i32->b",
     },
+    "VISE::_LAW_GET_PED_STATE": {
+        "name": "VISE::_LAW_GET_PED_STATE",
+        "hash": "0x564953454C415753",
+        "signature": "h->b,i32,i32,i32",
+    },
+    "VISE::_LAW_GET_PED_FLAGS": {
+        "name": "VISE::_LAW_GET_PED_FLAGS",
+        "hash": "0x564953454C415746",
+        "signature": "h->b,u32",
+    },
+    "VISE::_LAW_SET_PED_FLAG": {
+        "name": "VISE::_LAW_SET_PED_FLAG",
+        "hash": "0x564953454C415742",
+        "signature": "h,i32,b->b",
+    },
+    "VISE::_LAW_GET_MAX_WANTED": {
+        "name": "VISE::_LAW_GET_MAX_WANTED",
+        "hash": "0x564953454C41574D",
+        "signature": "->i32",
+    },
+    "VISE::_LAW_GET_THREAT_STATE": {
+        "name": "VISE::_LAW_GET_THREAT_STATE",
+        "hash": "0x564953454C415754",
+        "signature": "h->i32",
+    },
+    "VISE::_LAW_GET_PED_INCIDENT_ID": {
+        "name": "VISE::_LAW_GET_PED_INCIDENT_ID",
+        "hash": "0x564953454C415749",
+        "signature": "h->i32",
+    },
     "VISE::_GIVE_ITEM_TO_PED": {
         "name": "VISE::_GIVE_ITEM_TO_PED",
         "hash": "0x5649534547495631",

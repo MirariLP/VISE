@@ -50,6 +50,7 @@
 #include <vise/vehicle_part_params.hpp>
 #include <vise/entity_pools.hpp>
 #include <vise/weather_wind_natives.hpp>
+#include <vise/law_natives.hpp>
 #include <vise/process_scanner.hpp>
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
@@ -1862,6 +1863,19 @@ bool entity_pools_is_exec(uintptr_t addr) noexcept
     const uint32_t size = g_entity_pools_image_size.load(std::memory_order_acquire);
     return base != 0u && size != 0u && is_exec_in_image_bounds(addr, base, size);
 }
+
+// VISE::_LAW_* turns itself off after a fault in game law/ECS/incident helpers; this says where.
+void log_law_natives_fault(const char* step,
+                           const void* target,
+                           const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string("VISE::_LAW_*: game ") + step +
+                              " faulted; law/wanted introspection is off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
 // VISE::_GIVE_ITEM_TO_PED turns itself off after a fault; this says where.
 void log_item_give_fault(const char* step,
                          const void* target,
@@ -3040,6 +3054,42 @@ std::string offer_weather_wind_natives(uint64_t image_base,
     state.disabled.store(false, std::memory_order_release);
 
     if (vise::core::register_weather_wind_natives(registry, state) != VISE_OK) {
+        state.game = {};
+        return "it could not be registered";
+    }
+    return {};
+}
+
+std::string offer_law_natives(uint64_t image_base,
+                              uint32_t image_size,
+                              vise::core::LawNativesState& state,
+                              vise::core::NativeRegistry& registry)
+{
+    vise::core::LawNativesGame game{};
+    if (!vise::core::resolve_law_natives(image_base, image_size, game))
+        return "image bounds do not cover 1.0.2.1 law natives";
+
+    const auto resolve_ped_addr = reinterpret_cast<uintptr_t>(game.resolve_ped);
+    const auto get_c4a_addr = reinterpret_cast<uintptr_t>(game.get_c4a);
+    const auto resolve_incident_addr = reinterpret_cast<uintptr_t>(game.resolve_incident);
+    if (!is_exec_in_image_bounds(resolve_ped_addr, image_base, image_size) ||
+        !is_exec_in_image_bounds(get_c4a_addr, image_base, image_size) ||
+        !is_exec_in_image_bounds(resolve_incident_addr, image_base, image_size)) {
+        return "law helper target is not executable game code";
+    }
+    if (!is_readable_addr(game.max_wanted_level_addr, sizeof(int32_t)) ||
+        !is_readable_addr(game.incident_pool_addr, sizeof(uintptr_t))) {
+        return "law global addresses are not readable";
+    }
+
+    state.game = game;
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.read_bytes = nullptr;
+    state.write_bytes = nullptr;
+    state.on_fault = &log_law_natives_fault;
+    state.disabled.store(false, std::memory_order_release);
+
+    if (vise::core::register_law_natives(registry, state) != VISE_OK) {
         state.game = {};
         return "it could not be registered";
     }
@@ -8540,6 +8590,7 @@ private:
             vise::core::VehicleHandlingNativesState vehicle_handling_natives_state{};
             vise::core::EntityPoolsNative entity_pools_state{};
             vise::core::WeatherWindNativesState weather_wind_natives_state{};
+            vise::core::LawNativesState law_natives_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::SubtitleNative subtitle_state{};
             vise::core::SocialFeed social_feed;
@@ -9400,6 +9451,23 @@ private:
             } else {
                 log(VISE_LOG_INFO,
                     "VISE::_WEATHER_* / _WIND_* / _CLOCK_* not offered: only verified for build 1.0.2.1");
+            }
+
+            // Guarded Law / Wanted / Incident introspection & verified flag control.
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused =
+                    offer_law_natives(matched_base, match->identity.image_size,
+                                      law_natives_state, native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO,
+                        "VISE::_LAW_GET_PED_STATE / _LAW_GET_PED_FLAGS / _LAW_SET_PED_FLAG / _LAW_GET_MAX_WANTED / _LAW_GET_THREAT_STATE / _LAW_GET_PED_INCIDENT_ID ready");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "VISE::_LAW_* not offered: " + refused);
+                }
+            } else {
+                log(VISE_LOG_INFO,
+                    "VISE::_LAW_* not offered: only verified for build 1.0.2.1");
             }
 
             // Record the 1.0.2.1 handlers now. The first enabled spawn filter or rule
