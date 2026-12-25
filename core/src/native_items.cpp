@@ -102,6 +102,7 @@ struct ModItem {
     // said yes; logged once on the script thread.
     std::atomic<uint8_t> flag_seen{0u};
     uint8_t flag_logged = 0u;
+    bool removable = false; // added via native_item_info_add; eligible for native_item_info_remove
 };
 
 // A mod text: what the text lookup hook answers for `hash`.
@@ -203,10 +204,12 @@ void logf(bool warn, const char* fmt, ...) noexcept
 
 uint8_t* find_mod_entry(uint32_t hash) noexcept
 {
+    if (hash == 0u)
+        return nullptr;
     State* s = g_state;
     const uint32_t n = s->item_count.load(std::memory_order_acquire);
     for (uint32_t i = 0u; i < n; ++i) {
-        if (s->items[i].hash.load(std::memory_order_relaxed) == hash)
+        if (s->items[i].hash.load(std::memory_order_acquire) == hash)
             return s->items[i].entry;
     }
     return nullptr;
@@ -214,10 +217,12 @@ uint8_t* find_mod_entry(uint32_t hash) noexcept
 
 ModItem* find_mod_item(uint32_t hash) noexcept
 {
+    if (hash == 0u)
+        return nullptr;
     State* s = g_state;
     const uint32_t n = s->item_count.load(std::memory_order_acquire);
     for (uint32_t i = 0u; i < n; ++i) {
-        if (s->items[i].hash.load(std::memory_order_relaxed) == hash)
+        if (s->items[i].hash.load(std::memory_order_acquire) == hash)
             return &s->items[i];
     }
     return nullptr;
@@ -427,7 +432,8 @@ void refresh_kit(ModItem& item) noexcept
 // otherwise keep_native_items() finds it missing and queues it.
 // 1 = ready (or the game has its own record), 0 = refused, -2 = template
 // not loaded (yet).
-int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now, bool own_kit = false)
+int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now, bool own_kit = false,
+                        bool removable = false)
 {
     State* s = g_state;
     if (s->disabled || s->stopping)
@@ -451,7 +457,14 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now, bool
     if (!c.found_template)
         return -2;
     const uint32_t n = s->item_count.load(std::memory_order_relaxed);
-    if (n >= max_items)
+    uint32_t slot = n;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (s->items[i].hash.load(std::memory_order_relaxed) == 0u) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= max_items)
         return 0;
     auto* entry = static_cast<uint8_t*>(
         ::VirtualAlloc(nullptr, entry_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -474,15 +487,24 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now, bool
     const bool hash_has_kit = kit != KitState::missing && (ui_now || kit != KitState::faulted);
     if (hash_has_kit)
         std::memcpy(entry + 0x08u + 0x28u, &hash, 4u);
-    s->items[n].entry = entry;
-    s->items[n].ui_source = template_hash;
-    s->items[n].template_hash = template_hash;
-    s->items[n].ui_seen = false;
-    s->items[n].kit_pending.store(!ui_now && !hash_has_kit, std::memory_order_relaxed);
-    s->items[n].hash.store(hash, std::memory_order_relaxed);
-    s->item_count.store(n + 1u, std::memory_order_release);
+    s->items[slot].entry = entry;
+    s->items[slot].ui_source = template_hash;
+    s->items[slot].template_hash = template_hash;
+    s->items[slot].name_text = 0u;
+    s->items[slot].icon_from = 0u;
+    s->items[slot].icon_to = 0u;
+    s->items[slot].last_icon_swapped = 0u;
+    s->items[slot].ui_seen = false;
+    s->items[slot].name_dirty = false;
+    s->items[slot].flag_seen.store(0u, std::memory_order_relaxed);
+    s->items[slot].flag_logged = 0u;
+    s->items[slot].removable = removable;
+    s->items[slot].kit_pending.store(!ui_now && !hash_has_kit, std::memory_order_relaxed);
+    s->items[slot].hash.store(hash, std::memory_order_release);
+    if (slot == n)
+        s->item_count.store(n + 1u, std::memory_order_release);
     if (ui_now) {
-        s->items[n].ui_queued = true;
+        s->items[slot].ui_queued = true;
         logf(false, "VISE::_ITEM_INFO_ADD %08X from %08X ready (UI data queued)", hash, template_hash);
     } else {
         logf(false, "VISE item preload %08X from %08X registered (UI data on the next script tick)", hash,
@@ -1662,7 +1684,7 @@ void flush_ui() noexcept
     UiBatch& b = ui_batch;
     b.count = 0u;
     for (uint32_t i = 0u, n = s->item_count.load(std::memory_order_acquire); i < n; ++i) {
-        if (s->items[i].ui_queued)
+        if (s->items[i].ui_queued && s->items[i].hash.load(std::memory_order_relaxed) != 0u)
             b.items[b.count++] = &s->items[i];
     }
     if (b.count == 0u || !run_ui_batch(false))
@@ -1700,6 +1722,8 @@ void keep_thunk(void* user)
     for (uint32_t i = 0u; i < n; ++i) {
         ModItem& it = s->items[i];
         const uint32_t h = it.hash.load(std::memory_order_relaxed);
+        if (h == 0u)
+            continue;
         if (!it.ui_seen || it.name_dirty || !table_find(mgr, ui_table, h) ||
             (it.template_hash != h && !table_find(mgr, tint_table, h) &&
              table_find(mgr, tint_table, it.template_hash)))
@@ -2407,6 +2431,111 @@ bool native_mod_item_known(uint32_t hash) noexcept
     return g_state && !g_state->disabled && !g_state->stopping && find_mod_entry(hash) != nullptr;
 }
 
+bool native_items_info_ready() noexcept
+{
+    return g_state && !g_state->disabled && !g_state->stopping;
+}
+
+int32_t native_item_info_has(uint32_t hash) noexcept
+{
+    if (!ready())
+        return -1;
+    if (hash == 0u)
+        return 0;
+    if (find_mod_entry(hash) != nullptr)
+        return 1;
+    struct HasCall {
+        uintptr_t base;
+        uint32_t hash;
+        bool found;
+    } c{g_state->base, hash, false};
+    const auto report = invoke_guarded(
+        [](void* user) {
+            auto& call = *static_cast<HasCall*>(user);
+            call.found = lookup_info_any(call.base, call.hash) != nullptr;
+        },
+        &c);
+    if (report.faulted) {
+        set_fault("VISE item info lookup", hash, report);
+        return -1;
+    }
+    return c.found ? 1 : 0;
+}
+
+bool native_item_info_add(uint32_t hash, uint32_t clone_hash) noexcept
+{
+    if (hash == 0u || clone_hash == 0u || !ready())
+        return false;
+    const int32_t exists = native_item_info_has(hash);
+    if (exists != 0)
+        return false;
+    try {
+        std::lock_guard<std::mutex> lock(g_state->add_mu);
+        if (find_mod_item(hash) != nullptr)
+            return false;
+        return add_item_locked(hash, clone_hash, true, false, true) == 1;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool native_item_info_remove(uint32_t hash) noexcept
+{
+    if (hash == 0u || !ready())
+        return false;
+    try {
+        std::lock_guard<std::mutex> lock(g_state->add_mu);
+        ModItem* it = find_mod_item(hash);
+        if (!it || !it->removable)
+            return false;
+        it->ui_queued = false;
+        it->name_dirty = false;
+        it->removable = false;
+        it->kit_pending.store(false, std::memory_order_release);
+        it->hash.store(0u, std::memory_order_release);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+int32_t native_wardrobe_items(uint32_t* out, int32_t cap) noexcept
+{
+    if (cap < 0 || (cap > 0 && !out) || !ready())
+        return -1;
+    struct ListCall {
+        uintptr_t base;
+        uint32_t* out;
+        int32_t cap;
+        int32_t count;
+        bool ok;
+    } c{g_state->base, out, cap, 0, false};
+    const auto report = invoke_guarded(
+        [](void* user) {
+            auto& call = *static_cast<ListCall*>(user);
+            Wardrobe w;
+            if (!read_wardrobe(call.base, w))
+                return;
+            call.ok = true;
+            for (uint16_t i = 0u; i < w.count; ++i) {
+                if (!w.items[i])
+                    continue;
+                const uint32_t h = item_hash(w.items[i]);
+                if (h == 0u)
+                    continue;
+                if (call.out && call.count < call.cap)
+                    call.out[call.count] = h;
+                ++call.count;
+            }
+        },
+        &c);
+    if (report.faulted) {
+        set_fault("VISE wardrobe list", 0u, report);
+        return -1;
+    }
+    return c.ok ? c.count : -1;
+}
+
 void restore_native_clothing_arrays(bool discard) noexcept
 {
     native_clothing::restore_arrays(discard);
@@ -2482,6 +2611,8 @@ void keep_native_items() noexcept
     s->last_keep_ms = now;
     for (uint32_t i = 0u, n = s->item_count.load(std::memory_order_acquire); i < n; ++i) {
         ModItem& it = s->items[i];
+        if (it.hash.load(std::memory_order_relaxed) == 0u)
+            continue;
         refresh_kit(it);
         const uint8_t seen = it.flag_seen.load(std::memory_order_relaxed);
         if (seen != 0u && seen != it.flag_logged) {
@@ -2515,6 +2646,11 @@ void keep_native_items() noexcept {}
 void shutdown_native_items() noexcept {}
 void set_native_text_publish(NativeTextPublish) noexcept {}
 bool native_mod_item_known(uint32_t) noexcept { return false; }
+bool native_items_info_ready() noexcept { return false; }
+int32_t native_item_info_has(uint32_t) noexcept { return -1; }
+bool native_item_info_add(uint32_t, uint32_t) noexcept { return false; }
+bool native_item_info_remove(uint32_t) noexcept { return false; }
+int32_t native_wardrobe_items(uint32_t*, int32_t) noexcept { return -1; }
 int32_t native_item_register_labeled(uint32_t, uint32_t, const char*, uint64_t, uint64_t, uint32_t*, uint32_t*) noexcept { return 0; }
 void restore_native_clothing_arrays(bool) noexcept {}
 void free_replaced_item_tables() noexcept {}

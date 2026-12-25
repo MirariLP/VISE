@@ -75,6 +75,12 @@ vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_ba
 // whose table was not loaded when _ITEM_COST_SET or _STORE_ITEM_ADD ran.
 void keep_native_store() noexcept;
 void shutdown_native_store() noexcept;
+bool native_store_prices_ready() noexcept;
+// Script-thread compat helpers for cloning/removing acquire-cost records.
+// native_store_price_has returns 1 if priced, 0 if unpriced, -1 if unavailable/faulted.
+int32_t native_store_price_has(uint32_t item) noexcept;
+bool native_store_price_clone(uint32_t item, uint32_t like) noexcept;
+bool native_store_price_remove(uint32_t item) noexcept;
 
 // Narrows a running _STORE_OPEN_SECTION redirect to the one rack list
 // node_key (the copies in every other list stay hidden). False when no

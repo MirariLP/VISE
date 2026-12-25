@@ -1307,6 +1307,9 @@ void game_ui_phone_hook_install(
     void* text_original) noexcept;
 void game_ui_clear_phone_reminders(GameUiRuntime& runtime) noexcept;
 int game_ui_phone_reminders(GameUiRuntime& runtime, GameUiRuntime::PhoneReminder* out, int cap) noexcept;
+bool game_ui_pause_row_state(GameUiRuntime& runtime, uint32_t row_id,
+                             bool& out_ready, bool& out_in_list, bool& out_focused) noexcept;
+uint32_t game_ui_radio_station_key(GameUiRuntime& runtime, uint32_t station_id) noexcept;
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 // Where the phone's page keys are read (tests). With neither source set: the
 // keyboard's arrow keys (GetAsyncKeyState) and an XInput controller's D-pad

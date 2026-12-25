@@ -1277,6 +1277,19 @@ vise_status_t Core::open_plugins_locked(bool from_child) noexcept
     return VISE_OK;
 }
 
+uint32_t Core::pause_entry_backend_row_id(vise_handle_t handle) const noexcept
+{
+    if (!vise_handle_valid(handle))
+        return 0u;
+    std::scoped_lock lock(pause_mutex_);
+    for (const auto& slot : pause_slots_) {
+        const vise_handle_t slot_h = pause_handle_for_slot(slot);
+        if (slot.owner && slot_h.id == handle.id && slot_h.generation == handle.generation)
+            return slot.backend_row_id;
+    }
+    return 0u;
+}
+
 bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
 {
     Plugin* owner = nullptr;

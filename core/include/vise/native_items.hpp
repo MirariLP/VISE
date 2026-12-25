@@ -100,6 +100,13 @@ void set_native_text_publish(NativeTextPublish publish) noexcept;
 void keep_native_items() noexcept;
 void shutdown_native_items() noexcept;
 bool native_mod_item_known(uint32_t hash) noexcept;
+bool native_items_info_ready() noexcept;
+// Script-thread compat helpers for item info cloning/querying and wardrobe listing.
+// native_item_info_has returns 1 if known, 0 if unknown, -1 if unavailable/faulted.
+int32_t native_item_info_has(uint32_t hash) noexcept;
+bool native_item_info_add(uint32_t hash, uint32_t clone_hash) noexcept;
+bool native_item_info_remove(uint32_t hash) noexcept;
+int32_t native_wardrobe_items(uint32_t* out, int32_t cap) noexcept;
 
 // Programmatic item setup for the weapon registry (script thread, live game):
 // adds `hash` as a copy of `template_hash`'s item record and clones its UI

@@ -114,6 +114,7 @@ struct State {
     std::array<StoreItem, max_items> items{};
     std::atomic<uint32_t> item_count{0u};
     std::map<uint32_t, ItemCost> costs;
+    std::map<uint32_t, uint32_t> cloned_prices; // item -> like template hash (script thread only)
     uint64_t last_keep_ms = 0u;
     // Protect a redirect as one coherent snapshot. Only the serialized script
     // dispatch edits the arrays, and source-list calls never read game memory here.
@@ -1360,7 +1361,7 @@ void shutdown_native_store() noexcept
 void keep_native_store() noexcept
 {
     State* s = g_state;
-    if (!s || !s->price_ok || !ready() || s->costs.empty())
+    if (!s || !s->price_ok || !ready() || (s->costs.empty() && s->cloned_prices.empty()))
         return;
     const uint64_t now = ::GetTickCount64();
     if (now - s->last_keep_ms < 1000u)
@@ -1372,6 +1373,39 @@ void keep_native_store() noexcept
             cost.store->on_sale.store(true, std::memory_order_release);
         if (r < 0)
             logf(true, "VISE store price %08X: %d", hash, r);
+        if (s->disabled)
+            return;
+    }
+    for (const auto& [item, like] : s->cloned_prices) {
+        if (native_store_price_has(item) == 0) {
+            struct RecloneCall {
+                uintptr_t base;
+                uint32_t item;
+                uint32_t like;
+            } rc{s->base, item, like};
+            const FaultReport r = invoke_guarded(
+                [](void* user) {
+                    auto& c = *static_cast<RecloneCall*>(user);
+                    auto* db = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(c.base + cost_db_rva));
+                    const uint16_t n = sane_ptr(db) ? rd<uint16_t>(db + cost_table_count) : 0u;
+                    const auto* arr = n ? rd<uint8_t*>(db + cost_table_ptr) : nullptr;
+                    if (!sane_ptr(arr) || n == 0xFFFFu || find_record(arr, n, c.item))
+                        return;
+                    const uint8_t* src = find_record(arr, n, c.like);
+                    if (!src)
+                        return;
+                    alignas(16) uint8_t rec[cost_record_size];
+                    std::memcpy(rec, src, cost_record_size);
+                    std::memcpy(rec, &c.item, 4u);
+                    (void)edit_cost(c.base, db, arr, n, c.item, false, rec);
+                },
+                &rc);
+            if (r.faulted) {
+                s->disabled = true;
+                logf(true, "VISE store price clone maintenance faulted; store natives off");
+                return;
+            }
+        }
         if (s->disabled)
             return;
     }
@@ -1418,6 +1452,131 @@ void keep_native_store() noexcept
     }
 }
 
+bool native_store_prices_ready() noexcept
+{
+    return g_state && g_state->price_ok && !g_state->disabled && !g_state->stopping;
+}
+
+int32_t native_store_price_has(uint32_t item) noexcept
+{
+    State* s = g_state;
+    if (!s || !s->price_ok || !ready())
+        return -1;
+    if (item == 0u)
+        return 0;
+    struct HasCall {
+        uintptr_t base;
+        uint32_t item;
+        int32_t result;
+    } c{s->base, item, 0};
+    const FaultReport r = invoke_guarded(
+        [](void* user) {
+            auto& call = *static_cast<HasCall*>(user);
+            auto* db = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(call.base + cost_db_rva));
+            const uint16_t n = sane_ptr(db) ? rd<uint16_t>(db + cost_table_count) : 0u;
+            const auto* arr = n ? rd<uint8_t*>(db + cost_table_ptr) : nullptr;
+            if (!sane_ptr(arr)) {
+                call.result = 0;
+                return;
+            }
+            call.result = find_record(arr, n, call.item) != nullptr ? 1 : 0;
+        },
+        &c);
+    if (r.faulted) {
+        s->disabled = true;
+        logf(true, "VISE item price lookup %08X faulted; store natives off", item);
+        return -1;
+    }
+    return c.result;
+}
+
+bool native_store_price_clone(uint32_t item, uint32_t like) noexcept
+{
+    State* s = g_state;
+    if (!s || !s->price_ok || !ready() || item == 0u || like == 0u || item == like)
+        return false;
+    if (s->cloned_prices.contains(item) || s->costs.contains(item))
+        return false;
+    struct CloneCall {
+        uintptr_t base;
+        uint32_t item;
+        uint32_t like;
+        bool ok;
+    } c{s->base, item, like, false};
+    const FaultReport r = invoke_guarded(
+        [](void* user) {
+            auto& call = *static_cast<CloneCall*>(user);
+            auto* db = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(call.base + cost_db_rva));
+            const uint16_t n = sane_ptr(db) ? rd<uint16_t>(db + cost_table_count) : 0u;
+            const auto* arr = n ? rd<uint8_t*>(db + cost_table_ptr) : nullptr;
+            if (!sane_ptr(arr) || n == 0xFFFFu)
+                return;
+            if (find_record(arr, n, call.item) != nullptr)
+                return;
+            const uint8_t* src = find_record(arr, n, call.like);
+            if (!src)
+                return;
+            alignas(16) uint8_t rec[cost_record_size];
+            std::memcpy(rec, src, cost_record_size);
+            std::memcpy(rec, &call.item, 4u);
+            call.ok = edit_cost(call.base, db, arr, n, call.item, false, rec);
+        },
+        &c);
+    if (r.faulted) {
+        s->disabled = true;
+        logf(true, "VISE item price clone %08X from %08X faulted; store natives off", item, like);
+        return false;
+    }
+    if (!c.ok)
+        return false;
+    try {
+        s->cloned_prices[item] = like;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool native_store_price_remove(uint32_t item) noexcept
+{
+    State* s = g_state;
+    if (!s || !s->price_ok || !ready() || item == 0u)
+        return false;
+    const auto it = s->cloned_prices.find(item);
+    if (it == s->cloned_prices.end())
+        return false;
+    struct RemoveCall {
+        uintptr_t base;
+        uint32_t item;
+        bool ok;
+    } c{s->base, item, false};
+    const FaultReport r = invoke_guarded(
+        [](void* user) {
+            auto& call = *static_cast<RemoveCall*>(user);
+            auto* db = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(call.base + cost_db_rva));
+            const uint16_t n = sane_ptr(db) ? rd<uint16_t>(db + cost_table_count) : 0u;
+            const auto* arr = n ? rd<uint8_t*>(db + cost_table_ptr) : nullptr;
+            if (!sane_ptr(arr)) {
+                call.ok = true;
+                return;
+            }
+            if (!find_record(arr, n, call.item)) {
+                call.ok = true;
+                return;
+            }
+            call.ok = edit_cost(call.base, db, arr, n, call.item, true, nullptr);
+        },
+        &c);
+    if (r.faulted) {
+        s->disabled = true;
+        logf(true, "VISE item price remove %08X faulted; store natives off", item);
+        return false;
+    }
+    if (c.ok)
+        s->cloned_prices.erase(it);
+    return c.ok;
+}
+
 } // namespace vise::core
 #else
 namespace vise::core {
@@ -1425,6 +1584,10 @@ vise_status_t register_native_store(NativeRegistry&, uintptr_t, uint32_t, Native
                                     NativeStoreLog) noexcept { return VISE_ERR_UNAVAILABLE; }
 void keep_native_store() noexcept {}
 void shutdown_native_store() noexcept {}
+bool native_store_prices_ready() noexcept { return false; }
+int32_t native_store_price_has(uint32_t) noexcept { return -1; }
+bool native_store_price_clone(uint32_t, uint32_t) noexcept { return false; }
+bool native_store_price_remove(uint32_t) noexcept { return false; }
 bool store_redirect_only(uint32_t) noexcept { return false; }
 uint32_t store_redirect_heading(uint32_t) noexcept { return 0u; }
 } // namespace vise::core

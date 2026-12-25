@@ -20191,6 +20191,39 @@ int game_ui_phone_reminders(GameUiRuntime& runtime, GameUiRuntime::PhoneReminder
     return count;
 }
 
+bool game_ui_pause_row_state(GameUiRuntime& runtime, uint32_t row_id,
+                             bool& out_ready, bool& out_in_list, bool& out_focused) noexcept
+{
+    out_ready = runtime.pause_ready.load(std::memory_order_acquire);
+    out_in_list = false;
+    out_focused = false;
+    if (row_id == 0u)
+        return false;
+    std::lock_guard lock(runtime.pause_mutex);
+    for (std::size_t i = 0u; i < runtime.pause_rows.size(); ++i) {
+        const auto& row = runtime.pause_rows[i];
+        if (row.active && row.id == row_id) {
+            out_in_list = row.widget != nullptr;
+            out_focused = runtime.pause_focus_live &&
+                          runtime.pause_focused == static_cast<int32_t>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t game_ui_radio_station_key(GameUiRuntime& runtime, uint32_t station_id) noexcept
+{
+    if (station_id == 0u)
+        return 0u;
+    std::lock_guard lock(runtime.radio_mutex);
+    for (const auto& station : runtime.radio_stations) {
+        if (station.id == station_id)
+            return station.station_name;
+    }
+    return 0u;
+}
+
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept
 {
     runtime.phone_ready.store(runtime.phone_symbols_ok && hooks_installed, std::memory_order_release);

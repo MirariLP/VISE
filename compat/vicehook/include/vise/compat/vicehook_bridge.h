@@ -111,6 +111,17 @@ typedef struct vise_vh_compat_services_v1 {
     int (VISE_CALL *scene_pin)(void* ctx, uintptr_t object, vise_vh_scene_v1* out);
     uintptr_t (VISE_CALL *scene_target)(void* ctx, uintptr_t lease);
     void (VISE_CALL *scene_release)(void* ctx, uintptr_t lease);
+    /* Optional v0.29.2 compat hooks appended for binary compatibility. */
+    int (VISE_CALL *pause_row_state)(void* ctx, uint64_t handle,
+                                     int* out_ready, int* out_in_list, int* out_focused);
+    uint32_t (VISE_CALL *radio_station_key)(void* ctx, uint32_t station_id);
+    int (VISE_CALL *item_info_add)(void* ctx, uint32_t new_key, uint32_t clone_key);
+    int (VISE_CALL *item_info_remove)(void* ctx, uint32_t key);
+    int (VISE_CALL *item_info_has)(void* ctx, uint32_t key);
+    int (VISE_CALL *item_price_add)(void* ctx, uint32_t item, uint32_t like);
+    int (VISE_CALL *item_price_remove)(void* ctx, uint32_t item);
+    int (VISE_CALL *item_price_has)(void* ctx, uint32_t item);
+    int (VISE_CALL *wardrobe_items)(void* ctx, uint32_t* out, int cap);
 } vise_vh_compat_services_v1;
 
 typedef void (VISE_CALL *vise_vh_on_load_fn)(void);

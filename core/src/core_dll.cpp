@@ -11015,6 +11015,55 @@ private:
                     return count;
                 };
             }
+            if (g_game_ui.pause_ready.load(std::memory_order_acquire)) {
+                vicehook_options.pause_row_state =
+                    [](void* ctx, uint64_t handle, int* out_ready, int* out_in_list, int* out_focused) -> int {
+                        const auto& services = *static_cast<ViceHookServices*>(ctx);
+                        const vise_handle_t packed{
+                            static_cast<uint32_t>(handle & 0xFFFFFFFFu),
+                            static_cast<uint32_t>(handle >> 32u)};
+                        uint32_t row_id = services.core.pause_entry_backend_row_id(packed);
+                        if (row_id == 0u && handle <= 0xFFFFFFFFull)
+                            row_id = static_cast<uint32_t>(handle);
+                        bool ready = false, in_list = false, focused = false;
+                        const bool found = vise::core::game_ui_pause_row_state(
+                            g_game_ui, row_id, ready, in_list, focused);
+                        if (out_ready) *out_ready = ready ? 1 : 0;
+                        if (out_in_list) *out_in_list = in_list ? 1 : 0;
+                        if (out_focused) *out_focused = focused ? 1 : 0;
+                        return found ? 1 : 0;
+                    };
+            }
+            if (g_game_ui.radio_ready.load(std::memory_order_acquire)) {
+                vicehook_options.radio_station_key = [](void*, uint32_t station_id) -> uint32_t {
+                    return vise::core::game_ui_radio_station_key(g_game_ui, station_id);
+                };
+            }
+            if (vise::core::native_items_info_ready()) {
+                vicehook_options.item_info_add = [](void*, uint32_t new_key, uint32_t clone_key) -> int {
+                    return vise::core::native_item_info_add(new_key, clone_key) ? 1 : 0;
+                };
+                vicehook_options.item_info_remove = [](void*, uint32_t key) -> int {
+                    return vise::core::native_item_info_remove(key) ? 1 : 0;
+                };
+                vicehook_options.item_info_has = [](void*, uint32_t key) -> int {
+                    return vise::core::native_item_info_has(key);
+                };
+                vicehook_options.wardrobe_items = [](void*, uint32_t* out, int cap) -> int {
+                    return vise::core::native_wardrobe_items(out, cap);
+                };
+            }
+            if (vise::core::native_store_prices_ready()) {
+                vicehook_options.item_price_add = [](void*, uint32_t item, uint32_t like) -> int {
+                    return vise::core::native_store_price_clone(item, like) ? 1 : 0;
+                };
+                vicehook_options.item_price_remove = [](void*, uint32_t item) -> int {
+                    return vise::core::native_store_price_remove(item) ? 1 : 0;
+                };
+                vicehook_options.item_price_has = [](void*, uint32_t item) -> int {
+                    return vise::core::native_store_price_has(item);
+                };
+            }
             vicehook_options.set_flow_running = [](void*, int run) -> int {
                 if (!g_script_bridge.story || g_active_script_thread == 0u || g_in_story_tick)
                     return 0;
