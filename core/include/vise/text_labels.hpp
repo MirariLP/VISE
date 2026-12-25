@@ -97,6 +97,12 @@ struct TextLabelsGame {
 // no step.
 bool text_labels_from_located(const LocatorResult& located, TextLabelsHook& out);
 
+// Fills `out` from a partial locate_code() result that already located
+// text_lock, lock, unlock, and get_words, supplying a separately verified
+// find_entry RVA (used when an external mod hooks words_of or find_entry).
+bool text_labels_from_partial_located(const LocatorResult& located, uint32_t find_entry_rva,
+                                      TextLabelsHook& out);
+
 // Fills `out` with the hook's addresses relative to `image_base`. False when
 // any of them is 0 or lies outside the image.
 bool resolve_text_labels(const TextLabelsHook& hook, uint64_t image_base, uint32_t image_size,

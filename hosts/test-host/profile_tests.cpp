@@ -136,7 +136,7 @@ bool test_load_sample_profile()
     CHECK(p.text_labels->find_entry == 0u);
     CHECK(p.text_labels->locate.size() == 7u);
     CHECK(p.text_labels->locate.front().name == "exists");
-    CHECK(p.text_labels->locate.back().name == "get_words");
+    CHECK(p.text_labels->locate.back().name == "find_entry");
     CHECK(p.text_messages.has_value());
     CHECK(p.text_messages->new_array == 0u);
     CHECK(p.text_messages->locate.size() == 16u);

@@ -170,7 +170,7 @@ answers `VISE_ERR_UNAVAILABLE` elsewhere; it then keeps one slot for the
 session. Later sets work on any thread: each slot has two buffers, so the
 words before stay intact until the set after for a title thread still reading
 them. `VISE_ERR_INVALID_ARG` answers hash `0`, a hash the title has a text
-under and VISE's own hashes, so no stock text is replaced. At most 512 hashes
+under and VISE's own hashes, so no stock text is replaced. At most 4096 hashes
 get a slot per session, then `text_set` returns `VISE_ERR_OUT_OF_MEMORY` for
 new hashes while claimed ones keep working. `text_clear` stops serving a hash
 (`VISE_ERR_NOT_FOUND` if it is not served); a later `text_set` serves it

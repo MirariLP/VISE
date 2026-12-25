@@ -1868,9 +1868,40 @@ uint32_t joaat(const char* str)
 
 std::atomic<NativeTextPublish> g_text_publish{nullptr};
 
+// Publishes text for `hash`: installs and uses the 0x0375D280 detour when
+// stock, and mirrors to g_text_publish (GameUI's 0x037580D0 hook) for
+// LocalizedText callers. When 0x0375D280 was modified by another mod, never
+// patches it; falls back to g_text_publish directly.
+bool publish_mod_text(uint32_t hash, const WordsRead& w,
+                      bool* via_game_ui = nullptr, bool* titled = nullptr)
+{
+    if (via_game_ui)
+        *via_game_ui = false;
+    if (titled)
+        *titled = false;
+    const NativeTextPublish publish = g_text_publish.load(std::memory_order_acquire);
+    if (ensure_text_hook()) {
+        if (!text_put(hash, w))
+            return false;
+        const bool published = publish && publish(hash, w.bytes);
+        if (titled)
+            *titled = published;
+        return true;
+    }
+    if (publish && publish(hash, w.bytes)) {
+        if (via_game_ui)
+            *via_game_ui = true;
+        if (titled)
+            *titled = true;
+        return true;
+    }
+    return false;
+}
+
 // VISE::_TEXT_SET(text_hash, words buf) -> i32: 1 = every lookup of the hash
-// through 0x0375D280 now answers words, 0 = refused. The LocalizedText lookup
-// (menu titles) gets them too, through g_text_publish.
+// through 0x0375D280 (or GameUI's 0x037580D0 text hook when 0x0375D280 was
+// modified) now answers words, 0 = refused. The LocalizedText lookup (menu
+// titles) gets them too, through g_text_publish.
 vise_status_t text_set_native(void*, NativeCallContext& ctx) noexcept
 {
     if (ctx.arg_count != 2u)
@@ -1882,17 +1913,16 @@ vise_status_t text_set_native(void*, NativeCallContext& ctx) noexcept
         return VISE_ERR_INVALID_ARG;
     if (!ready())
         return VISE_OK;
+    bool via_game_ui = false;
+    bool titled = false;
     try {
-        if (!ensure_text_hook())
+        if (!publish_mod_text(hash, w, &via_game_ui, &titled))
             return VISE_OK;
     } catch (...) {
         return VISE_OK;
     }
-    if (!text_put(hash, w))
-        return VISE_OK;
-    const NativeTextPublish publish = g_text_publish.load(std::memory_order_acquire);
-    const bool titled = publish && publish(hash, w.bytes);
-    logf(false, "VISE::_TEXT_SET %08X = \"%s\"%s", hash, w.bytes, titled ? "" : " (not in menu titles)");
+    logf(false, "VISE::_TEXT_SET %08X = \"%s\"%s", hash, w.bytes,
+         via_game_ui ? " (via GameUI text hook)" : (titled ? "" : " (not in menu titles)"));
     ctx.set_return_i32(1);
     return VISE_OK;
 }
@@ -1922,8 +1952,9 @@ vise_status_t item_set_name_native(void*, NativeCallContext& ctx) noexcept
     uint32_t text = joaat(label);
     if (text == 0u)
         text = 1u;
+    bool via_game_ui = false;
     try {
-        if (!ensure_text_hook() || !text_put(text, w)) {
+        if (!publish_mod_text(text, w, &via_game_ui)) {
             ctx.set_return_i32(-4);
             return VISE_OK;
         }
@@ -1934,7 +1965,8 @@ vise_status_t item_set_name_native(void*, NativeCallContext& ctx) noexcept
     item->name_dirty = item->name_dirty || item->name_text != text;
     item->name_text = text;
     item->ui_queued = true; // the flush does nothing when the name is in already
-    logf(false, "VISE::_ITEM_SET_NAME %08X = \"%s\" (text %08X)", hash, w.bytes, text);
+    logf(false, "VISE::_ITEM_SET_NAME %08X = \"%s\" (text %08X)%s", hash, w.bytes, text,
+         via_game_ui ? " (via GameUI text hook)" : "");
     ctx.set_return_i32(1);
     return VISE_OK;
 }
@@ -2323,7 +2355,7 @@ int32_t native_item_register_labeled(uint32_t hash, uint32_t template_hash, cons
         if (text == 0u)
             text = 1u;
         try {
-            if (!ensure_text_hook() || !text_put(text, w))
+            if (!publish_mod_text(text, w))
                 return -4;
         } catch (...) {
             return -4;
@@ -2409,14 +2441,26 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
         {0x56495345494E414Dull, &item_set_name_native, "VISE::_ITEM_SET_NAME"},    // "VISEINAM"
         {0x564953454D454D47ull, &game_memory_native, "VISE::_GAME_MEMORY"},        // "VISEMEMG"
     };
+    const bool text_fallback = !s->text_ok && g_text_publish.load(std::memory_order_acquire) != nullptr;
+    bool logged_text_status = false;
     try {
     for (const auto& e : entries) {
         if (registry.contains(e.hash))
             continue;
-        if (!s->text_ok && (e.handler == &text_set_native || e.handler == &item_set_name_native)) {
-            if (log)
-                log(true, "VISE::_TEXT_SET / _ITEM_SET_NAME not offered: text lookup does not match 1.0.2.1");
-            continue;
+        if (e.handler == &text_set_native || e.handler == &item_set_name_native) {
+            if (!s->text_ok && !logged_text_status) {
+                logged_text_status = true;
+                if (log) {
+                    if (text_fallback) {
+                        log(false,
+                            "VISE::_TEXT_SET / _ITEM_SET_NAME: 0x0375D280 was modified; running via GameUI text hook");
+                    } else {
+                        log(true, "VISE::_TEXT_SET / _ITEM_SET_NAME not offered: text lookup does not match 1.0.2.1");
+                    }
+                }
+            }
+            if (!s->text_ok && !text_fallback)
+                continue;
         }
         const vise_status_t st = registry.register_native(e.hash, e.handler, nullptr, e.name);
         if (st != VISE_OK)

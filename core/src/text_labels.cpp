@@ -570,4 +570,31 @@ bool text_labels_from_located(const LocatorResult& located, TextLabelsHook& out)
     return true;
 }
 
+bool text_labels_from_partial_located(const LocatorResult& located, uint32_t find_entry_rva,
+                                      TextLabelsHook& out)
+{
+    if (find_entry_rva == 0u)
+        return false;
+    struct Field {
+        std::string_view name;
+        uint32_t TextLabelsHook::*member;
+    };
+    static constexpr Field fields[] = {
+        {"text_lock", &TextLabelsHook::text_lock},
+        {"lock", &TextLabelsHook::lock},
+        {"unlock", &TextLabelsHook::unlock},
+        {"get_words", &TextLabelsHook::get_words},
+    };
+    TextLabelsHook hook{};
+    for (const auto& field : fields) {
+        const auto rva = located.rva(field.name);
+        if (!rva.has_value())
+            return false;
+        hook.*field.member = *rva;
+    }
+    hook.find_entry = find_entry_rva;
+    out = std::move(hook);
+    return true;
+}
+
 } // namespace vise::core

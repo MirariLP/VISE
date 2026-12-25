@@ -3327,13 +3327,13 @@ bool test_text_set_lifecycle()
     const char* const again = set_text_words(station);
     CHECK(again && std::strcmp(again, "Song two") == 0);
 
-    // 512 hashes per session; hashes already claimed keep working.
-    for (uint32_t i = 1u; i < 512u; ++i)
+    // 4096 hashes per session; hashes already claimed keep working.
+    for (uint32_t i = 1u; i < 4096u; ++i)
         CHECK(api->text_set(api->ctx, station + i * 7u, "Song") == VISE_OK);
     CHECK(api->text_set(api->ctx, 0x76700000u, "One too many") == VISE_ERR_OUT_OF_MEMORY);
     CHECK(api->text_set(api->ctx, station, "Song three") == VISE_OK);
-    CHECK(api->text_set(api->ctx, station + 511u * 7u, "Last song") == VISE_OK);
-    const char* const last = set_text_words(station + 511u * 7u);
+    CHECK(api->text_set(api->ctx, station + 4095u * 7u, "Last song") == VISE_OK);
+    const char* const last = set_text_words(station + 4095u * 7u);
     CHECK(last && std::strcmp(last, "Last song") == 0);
 
     // A core restart stops serving set texts; the same hash can be set again.

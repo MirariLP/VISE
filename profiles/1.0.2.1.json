@@ -70,10 +70,10 @@
         {"name": "exists", "scan": "56 57 53 48 83 EC 30 48 8D 3D ?? ?? ?? ?? 89 CE 48 89 F9 E8 ?? ?? ?? ?? 48 B8 00 00 00 00 FF FF FF FF"},
         {"name": "text_lock", "from": "exists", "rel32": "0x0A"},
         {"name": "lock", "from": "exists", "rel32": "0x14", "expect": "41 57 41 56 56 57 55 53 48 83 EC 28 8B 69 1C 48"},
-        {"name": "words_of", "from": "exists", "rel32": "0x30", "expect": "56 57 53 48 83 EC 40 45 31 C9 31 F6 E8 ?? ?? ?? ??"},
         {"name": "unlock", "from": "exists", "rel32": "0x3E", "expect": "48 8B 01 FF 49 10 75 ?? 49 B8 00 00 00 00 FF FF"},
-        {"name": "find_entry", "from": "words_of", "rel32": "0x0D", "expect": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 78 C5 F9 7F 74 24 60"},
-        {"name": "get_words", "scan": "48 8B 41 08 C5 F8 57 C0 49 89 40 18 C4 C1 78 11 00 66 41 C7 40 10 00 00 48 83 79 08 00 0F 95 C0 C3"}
+        {"name": "get_words", "scan": "48 8B 41 08 C5 F8 57 C0 49 89 40 18 C4 C1 78 11 00 66 41 C7 40 10 00 00 48 83 79 08 00 0F 95 C0 C3"},
+        {"name": "words_of", "from": "exists", "rel32": "0x30", "expect": "?? ?? ?? ?? ?? ?? ?? 45 31 C9 31 F6 E8 ?? ?? ?? ??"},
+        {"name": "find_entry", "from": "words_of", "rel32": "0x0D", "expect": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 78 C5 F9 7F 74 24 60"}
       ]
     },
     "outfit_collections": {

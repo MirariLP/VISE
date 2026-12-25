@@ -301,6 +301,71 @@ void run()
     CHECK(offer() == VISE_OK);
     CHECK(lookup(base, item_a) == a);
     CHECK(lookup(base, item_restart) != nullptr);
+
+    // When 0x0375D280 was modified by another mod, _TEXT_SET and _ITEM_SET_NAME
+    // are still offered when a GameUI text publish callback is installed, and
+    // route through it without patching 0x0375D280.
+    constexpr uint64_t text_set_hash = 0x5649534554585354ull;
+    constexpr uint64_t item_set_name_hash = 0x56495345494E414Dull;
+    CHECK(!registry.contains(text_set_hash));
+    CHECK(!registry.contains(item_set_name_hash));
+    static uint32_t published_hash = 0u;
+    static std::string published_words;
+    static bool publish_accept = true;
+    vise::core::set_native_text_publish([](uint32_t h, const char* w) noexcept {
+        if (!publish_accept)
+            return false;
+        published_hash = h;
+        try {
+            published_words = w ? w : "";
+        } catch (...) {
+            return false;
+        }
+        return true;
+    });
+    CHECK(offer() == VISE_OK);
+    CHECK(registry.contains(text_set_hash));
+    CHECK(registry.contains(item_set_name_hash));
+    CHECK(logged("running via GameUI text hook") == 1);
+
+    {
+        const char words[] = "Fallback Title";
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(0x13572468u);
+        ctx.push_ptr(words);
+        CHECK(registry.invoke(text_set_hash, ctx) == VISE_OK);
+        CHECK(static_cast<int32_t>(ctx.returns[0]) == 1);
+        CHECK(published_hash == 0x13572468u);
+        CHECK(published_words == "Fallback Title");
+    }
+    {
+        const char item_name[] = "Fallback Jacket";
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(item_a);
+        ctx.push_ptr(item_name);
+        CHECK(registry.invoke(item_set_name_hash, ctx) == VISE_OK);
+        CHECK(static_cast<int32_t>(ctx.returns[0]) == 1);
+        CHECK(published_hash != 0u);
+        CHECK(published_words == "Fallback Jacket");
+    }
+    publish_accept = false;
+    {
+        const char words[] = "Refused";
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(0x24681357u);
+        ctx.push_ptr(words);
+        CHECK(registry.invoke(text_set_hash, ctx) == VISE_OK);
+        CHECK(static_cast<int32_t>(ctx.returns[0]) == 0);
+    }
+    {
+        const char item_name[] = "Refused Jacket";
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(item_a);
+        ctx.push_ptr(item_name);
+        CHECK(registry.invoke(item_set_name_hash, ctx) == VISE_OK);
+        CHECK(static_cast<int32_t>(ctx.returns[0]) == -4);
+    }
+    vise::core::set_native_text_publish(nullptr);
     vise::core::shutdown_native_items();
 }
 

@@ -786,7 +786,7 @@ typedef struct vise_gameui_api_v1 {
      * words it serves. The first set of a hash claims a slot for the session
      * on the script thread (UNAVAILABLE elsewhere); later sets work on any
      * thread and keep the words before intact until the set after, for title
-     * threads still reading them. At most 512 hashes per session
+     * threads still reading them. At most 4096 hashes per session
      * (OUT_OF_MEMORY past that). INVALID_ARG: hash 0, a hash the title has a
      * text under, or one of VISE's own. text_clear() stops serving a hash;
      * a later text_set() serves it again in the same slot. */

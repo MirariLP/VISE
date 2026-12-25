@@ -21,7 +21,8 @@
 #include <span>
 #include <filesystem>
 #include <iterator>
-#include <chrono>
+#include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -201,8 +202,10 @@ constexpr uint32_t label_hash_first = 0x4C41424Cu + 1u;
 constexpr std::size_t label_max_entries = 1024u;
 // Mods' set texts: hashes the caller chooses, whose words can change. A hash
 // keeps its slot for the session; the table stays at most half full.
-constexpr std::size_t set_text_max = 512u;
-constexpr std::size_t set_text_table = 1024u;
+constexpr std::size_t set_text_max = 4096u;
+constexpr std::size_t set_text_table = 8192u;
+static_assert((set_text_table & (set_text_table - 1u)) == 0u);
+static_assert(set_text_table == (std::size_t{1u} << 13u));
 constexpr std::size_t page_body_max = 4096u;
 constexpr uint64_t text_any_table = 0xFFFFFFFEA5B67FD4ull;
 constexpr uint32_t text_fixed_settings_hash = 0x4D214AACu;
@@ -1598,6 +1601,12 @@ public:
             return SetResult::refused;
         try {
             std::lock_guard<std::mutex> guard(mutex_);
+            if (!set_hashes_ || !set_slots_) {
+                if (!may_claim)
+                    return SetResult::unavailable;
+                if (!ensure_set_tables_locked())
+                    return SetResult::full;
+            }
             std::size_t index = set_text_index(hash);
             for (std::size_t probes = 0; probes < set_text_table; ++probes) {
                 const uint32_t held = set_hashes_[index].load(std::memory_order_acquire);
@@ -1784,16 +1793,18 @@ public:
             fixed_slots_[i].buffers[0].fill('\0');
             fixed_slots_[i].buffers[1].fill('\0');
         }
-        for (std::size_t i = 0; i < set_text_table; ++i) {
-            auto& slot = set_slots_[i];
-            slot.served.store(false, std::memory_order_release);
-            if (!keep_labels) {
-                set_hashes_[i].store(0u, std::memory_order_release);
-                slot.entry.text.store(nullptr, std::memory_order_release);
-                slot.entry.vtable = nullptr;
-                slot.active = 0u;
-                slot.buffers[0].fill('\0');
-                slot.buffers[1].fill('\0');
+        if (set_hashes_ && set_slots_) {
+            for (std::size_t i = 0; i < set_text_table; ++i) {
+                auto& slot = set_slots_[i];
+                slot.served.store(false, std::memory_order_release);
+                if (!keep_labels) {
+                    set_hashes_[i].store(0u, std::memory_order_release);
+                    slot.entry.text.store(nullptr, std::memory_order_release);
+                    slot.entry.vtable = nullptr;
+                    slot.active = 0u;
+                    slot.buffers[0].fill('\0');
+                    slot.buffers[1].fill('\0');
+                }
             }
         }
         if (!keep_labels)
@@ -1850,7 +1861,7 @@ private:
 
     static std::size_t set_text_index(uint32_t hash) noexcept
     {
-        return static_cast<std::size_t>((hash * 0x9E3779B1u) >> 22u) & (set_text_table - 1u);
+        return static_cast<std::size_t>((hash * 0x9E3779B1u) >> 19u) & (set_text_table - 1u);
     }
 
     static void write_text(std::array<char, text_max + 1u>& buffer, std::string_view text) noexcept
@@ -1859,8 +1870,26 @@ private:
         buffer[text.size()] = '\0';
     }
 
+    bool ensure_set_tables_locked() noexcept
+    {
+        if (set_hashes_ && set_slots_)
+            return true;
+        std::unique_ptr<std::atomic<uint32_t>[]> hashes(
+            new (std::nothrow) std::atomic<uint32_t>[set_text_table]);
+        std::unique_ptr<SetSlot[]> slots(new (std::nothrow) SetSlot[set_text_table]());
+        if (!hashes || !slots)
+            return false;
+        for (std::size_t i = 0; i < set_text_table; ++i)
+            hashes[i].store(0u, std::memory_order_relaxed);
+        set_hashes_ = std::move(hashes);
+        set_slots_ = std::move(slots);
+        return true;
+    }
+
     SetSlot* find_set(uint32_t hash) noexcept
     {
+        if (!set_hashes_ || !set_slots_)
+            return nullptr;
         std::size_t index = set_text_index(hash);
         for (std::size_t probes = 0; probes < set_text_table; ++probes) {
             const uint32_t held = set_hashes_[index].load(std::memory_order_acquire);
@@ -1875,8 +1904,8 @@ private:
 
     std::array<std::atomic<uint32_t>, label_max_entries> label_hashes_{};
     std::array<LabelSlot, label_max_entries> labels_{};
-    std::array<std::atomic<uint32_t>, set_text_table> set_hashes_{};
-    std::array<SetSlot, set_text_table> set_slots_{};
+    std::unique_ptr<std::atomic<uint32_t>[]> set_hashes_;
+    std::unique_ptr<SetSlot[]> set_slots_;
     std::atomic<std::size_t> set_used_{0u};
     std::mutex mutex_;
 };

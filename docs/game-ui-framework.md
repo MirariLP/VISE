@@ -567,14 +567,14 @@ local cleared, clear_err = vise.gameui.text_clear(hash) -- (hash: number) -> (bo
 
 `vise.gameui.text_set(hash, text)` returns `true` when the words are served.
 It returns `false` and a reason for hash `0`, a hash the title already has
-text under, a hash VISE owns, or once 512 hashes are claimed. The hash is
+text under, a hash VISE owns, or once 4096 hashes are claimed. The hash is
 cleared when the script unloads. `vise.gameui.text_clear(hash)` stops serving
 a hash this script set and returns `false` plus a reason when it was not.
 
 On `vise_gameui_api_v1` the C calls are `text_set(ctx, hash, text)` and
 `text_clear(ctx, hash)`. `text_set` returns `VISE_ERR_INVALID_ARG` for hash
 `0`, a hash the title already has text under, or a hash VISE owns, and
-`VISE_ERR_OUT_OF_MEMORY` once 512 hashes are claimed. `text_clear` returns
+`VISE_ERR_OUT_OF_MEMORY` once 4096 hashes are claimed. `text_clear` returns
 `VISE_ERR_NOT_FOUND` when the hash was not served. A later `text_set` reuses
 the same slot. See [C ABI](ui/c-abi.md).
 

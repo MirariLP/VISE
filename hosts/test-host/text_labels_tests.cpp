@@ -700,6 +700,23 @@ bool test_resolve_and_located()
     LocatorResult failed = located;
     failed.ok = false;
     CHECK(!text_labels_from_located(failed, filled));
+
+    // Partial recovery fills all 5 fields from an incomplete locator result
+    // once text_lock, lock, unlock, and get_words have been located.
+    LocatorResult without_find{};
+    without_find.ok = false;
+    for (const char* name : {"text_lock", "lock", "unlock", "get_words"})
+        without_find.found.push_back({name, 0x20u + static_cast<uint32_t>(std::strlen(name))});
+    TextLabelsHook recovered{};
+    CHECK(!text_labels_from_partial_located(without_find, 0u, recovered));
+    CHECK(text_labels_from_partial_located(without_find, 0x037580D0u, recovered));
+    CHECK(recovered.text_lock == 0x20u + 9u);
+    CHECK(recovered.lock == 0x20u + 4u);
+    CHECK(recovered.unlock == 0x20u + 6u);
+    CHECK(recovered.get_words == 0x20u + 9u);
+    CHECK(recovered.find_entry == 0x037580D0u);
+    without_find.found.pop_back();
+    CHECK(!text_labels_from_partial_located(without_find, 0x037580D0u, recovered));
     return true;
 }
 

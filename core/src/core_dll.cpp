@@ -8977,6 +8977,58 @@ private:
                     if (labels_located.ok &&
                         vise::core::text_labels_from_located(labels_located, located_labels)) {
                         text_labels_cfg = std::move(located_labels);
+                    } else if (matched_profile->build == "1.0.2.1" &&
+                               vise::core::text_labels_from_partial_located(
+                                   labels_located, 0x037580D0u, located_labels)) {
+                        constexpr uint32_t kFindEntryRva = 0x037580D0u;
+                        constexpr std::array<uint8_t, 22> kFindEntryStock = {
+                            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55,
+                            0x53, 0x48, 0x83, 0xEC, 0x78, 0xC5, 0xF9, 0x7F, 0x74, 0x24, 0x60,
+                        };
+                        const auto find_addr =
+                            static_cast<uintptr_t>(matched_base + kFindEntryRva);
+                        const bool find_exec = is_exec_in_image_bounds(
+                            find_addr, matched_base, match->identity.image_size);
+                        bool find_stock = false;
+                        if (find_exec && is_readable_addr(find_addr, kFindEntryStock.size())) {
+                            struct BytesProbe {
+                                const void* addr;
+                                const uint8_t* expected;
+                                std::size_t size;
+                                bool matched;
+                            } probe{reinterpret_cast<const void*>(find_addr),
+                                    kFindEntryStock.data(), kFindEntryStock.size(), false};
+                            const auto fault = vise::core::invoke_guarded(
+                                [](void* user) {
+                                    auto& p = *static_cast<BytesProbe*>(user);
+                                    p.matched = std::memcmp(p.addr, p.expected, p.size) == 0;
+                                },
+                                &probe);
+                            find_stock = !fault.faulted && probe.matched;
+                        }
+                        vise::core::LmbRelay relay{};
+                        const bool find_lmb =
+                            find_exec && !find_stock &&
+                            vise::core::inspect_lmb_relay(
+                                reinterpret_cast<const void*>(find_addr),
+                                std::span<const uint8_t>(kFindEntryStock.data(), 16u), relay);
+                        if (find_stock || find_lmb) {
+                            text_labels_cfg = std::move(located_labels);
+                            log(VISE_LOG_INFO,
+                                std::string(vise::core::text_label_set_native_name) +
+                                    ": words_of/find_entry pattern bypassed (" +
+                                    labels_located.error +
+                                    "); using verified 1.0.2.1 find_entry at 0x037580D0" +
+                                    (find_lmb ? " (LMB relay)" : ""));
+                        } else {
+                            log(VISE_LOG_WARN,
+                                std::string(vise::core::text_label_set_native_name) +
+                                    " not offered: its game code was not found (" +
+                                    (labels_located.ok ? std::string("an address has no step")
+                                                       : labels_located.error) +
+                                    ")");
+                            text_labels_cfg.reset();
+                        }
                     } else {
                         log(VISE_LOG_WARN, std::string(vise::core::text_label_set_native_name) +
                                                " not offered: its game code was not found (" +
@@ -9723,9 +9775,14 @@ private:
                         log(VISE_LOG_INFO,
                             "VISE::_WARDROBE_ITEM_COUNT / _GET_ITEM / _HAS_ITEM / _ADD_ITEM ready");
                     }
-                    vise::core::set_native_text_publish([](uint32_t hash, const char* words) noexcept {
-                        return vise::core::game_ui_text_override(g_game_ui, hash, words) == VISE_OK;
-                    });
+                    vise::core::set_native_text_publish(
+                        config.game_ui_text
+                            ? static_cast<vise::core::NativeTextPublish>(
+                                  [](uint32_t hash, const char* words) noexcept {
+                                      return vise::core::game_ui_text_override(
+                                                 g_game_ui, hash, words) == VISE_OK;
+                                  })
+                            : nullptr);
                     vise::core::game_ui_text_set_redirect(&vise::core::store_redirect_heading);
                     if (vise::core::register_native_items(
                             native_registry, static_cast<uintptr_t>(matched_base),

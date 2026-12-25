@@ -499,6 +499,34 @@ bool test_profile_locators_find_their_layout()
     CHECK(!text_labels_from_located(partial, labels_hook));
     CHECK(!text_labels_from_located(failed, labels_hook));
 
+    // A 5-byte/7-byte hook patched on words_of's prologue must not prevent
+    // text_labels from locating find_entry.
+    const uint32_t words_of = labels_placed.find("words_of")->second;
+    const uint8_t jmp5_patch[7] = {0xE9u, 0x11u, 0x22u, 0x33u, 0x44u, 0x90u, 0x90u};
+    for (std::size_t i = 0u; i < sizeof(jmp5_patch); ++i)
+        labels_image.bytes[words_of + i] = std::byte{jmp5_patch[i]};
+    const auto hooked5_located = locate_code(labels_locator, labels_image.view());
+    CHECK(hooked5_located.ok);
+    TextLabelsHook hooked5_hook{};
+    CHECK(text_labels_from_located(hooked5_located, hooked5_hook));
+    CHECK(hooked5_hook.find_entry == labels_placed.find("find_entry")->second);
+
+    // Even if a wider 14-byte detour overwrites words_of past +0x0C, the
+    // earlier steps (text_lock, lock, unlock, get_words) are already located so
+    // the build fallback can still supply a verified find_entry RVA.
+    for (std::size_t i = 0u; i < 14u; ++i)
+        labels_image.bytes[words_of + i] = std::byte{0xCCu};
+    const auto hooked14_located = locate_code(labels_locator, labels_image.view());
+    CHECK(!hooked14_located.ok);
+    TextLabelsHook hooked14_hook{};
+    CHECK(text_labels_from_partial_located(
+        hooked14_located, labels_placed.find("find_entry")->second, hooked14_hook));
+    CHECK(hooked14_hook.text_lock == labels_placed.find("text_lock")->second);
+    CHECK(hooked14_hook.lock == labels_placed.find("lock")->second);
+    CHECK(hooked14_hook.unlock == labels_placed.find("unlock")->second);
+    CHECK(hooked14_hook.get_words == labels_placed.find("get_words")->second);
+    CHECK(hooked14_hook.find_entry == labels_placed.find("find_entry")->second);
+
     // The text messages' results fill every TextMessagesHook field.
     Image messages_image(0x80000u, 0x1000u, 0x60000u);
     const auto messages_placed = lay_out(messages_locator, messages_image, 0x2000u, 0x70000u);
