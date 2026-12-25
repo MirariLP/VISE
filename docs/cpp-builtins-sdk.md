@@ -1,6 +1,6 @@
 # VISE C++20 Built-In Natives SDK (`vise_builtins.hpp`)
 
-Header-only C++20 wrappers for all **132** VISE host-provided built-in natives (`VISE::_*`) across **18** namespaces.
+Header-only C++20 wrappers for all **165** VISE host-provided built-in natives (`VISE::_*`) across **21** namespaces.
 
 - **Header:** [`sdk/include/vise_builtins.hpp`](../sdk/include/vise_builtins.hpp) (automatically includes [`vise.hpp`](../sdk/include/vise.hpp) and [`vise_story.hpp`](../sdk/include/vise_story.hpp))
 - **CMake target:** `vise::sdk_cpp` (see [C/C++ SDK Quickstart](sdk-quickstart.md))
@@ -19,7 +19,7 @@ Every `VISE::_*` built-in native has a stable 64-bit ASCII-encoded `inline const
 - Wrappers that return a value return `std::optional<T>` (`[[nodiscard]]`, `noexcept`).
 - `std::nullopt` indicates a **transport or argument failure**: null required pointer, out-of-range buffer size, `host.invoke_native(...) != VISE_OK` (e.g. offline host or unready native), or fewer return cells than expected.
 - A populated `std::optional<T>` carries the native's domain result (e.g. `0` for "not found", `-1` for "not ready", or `false` when the game declined the operation).
-- Multi-value natives unpack into small value structs: `vise::spawn::TrackedCreateResult`, `vise::vehicle::VehicleParamInfo`, `vise::phone::CallStateResult`, `vise::phone::SmsPollResult`, `vise::social::SocialEventResult`, and `vise::story::FlowStatusInfo`.
+- Multi-value natives unpack into small value structs: `vise::spawn::TrackedCreateResult`, `vise::vehicle::VehicleParamInfo`, `vise::vehicle::PaintInfo`, `vise::phone::CallStateResult`, `vise::phone::SmsPollResult`, `vise::social::SocialEventResult`, `vise::story::FlowStatusInfo`, `vise::law::LawPedState`, and `vise::doors::DoorInfo`.
 - Void-return natives (such as `vise::ui::set_interaction_prompt_text`) return `bool` (`true` when `invoke_native` returned `VISE_OK`).
 
 ### 3. `vise::NativeHandle` & `vise::Vec3`
@@ -41,14 +41,14 @@ Call built-in native wrappers **only inside your `script_tick` callback** when `
 
 ---
 
-## Namespace Overview (18 Namespaces · 132 Built-In Natives)
+## Namespace Overview (21 Namespaces · 165 Built-In Natives)
 
 | Namespace | Natives | Key Wrappers & Constants |
 | :--- | :---: | :--- |
 | `vise::subtitle` | 2 | `show`, `clear` |
 | `vise::wardrobe` | 7 | `item_count`, `get_item`, `has_item`, `add_item` (overloaded for `uint32_t` or `vise::NativeHandle`), `grant`, `grant_v`, `slot_of` |
 | `vise::spawn` | 10 | `create_ped`, `create_vehicle`, `create_object`, `create_ped_tracked`, `create_vehicle_tracked`, `create_object_tracked`, `create_result` (`TrackedCreateResult`), `create_release`, `give_item_to_ped` (`ItemGiveFit`), `set_entity_can_break` |
-| `vise::vehicle` | 22 | Part params (`get/set_part_param_{f32,i32,bool}`, `reset_part_param`, `get_part_count`, `get_part_id_at`, `get_param_count`, `get_param_at` -> `VehicleParamInfo`); handling (`get/set_handling_f32`, `reset_handling_field`, `reset_handling`, `get_handling_field_{count,at,name_at}`); mod kits (`get_mod_kit_hash`, `get_mod_kit_group_count`, `get_mod_kit_item_{count,hash}`) |
+| `vise::vehicle` | 31 | Part params (`get/set_part_param_{f32,i32,bool}`, `reset_part_param`, `get_part_count`, `get_part_id_at`, `get_param_count`, `get_param_at` -> `VehicleParamInfo`); handling (`get/set_handling_f32`, `reset_handling_field`, `reset_handling`, `get_handling_field_{count,at,name_at}`); mod kits (`get_mod_kit_hash`, `get_mod_kit_group_count`, `get_mod_kit_item_{count,hash}`); plates, paints, presets & light groups (`set/get_plate_text`, `get_paint_count`, `get_paint_info_at` -> `PaintInfo`, `get_paint_rgb`, `get_preset_{count,at}`, `get_light_group_{count,at}`) |
 | `vise::ui` | 5 | `show_hint`, `set_interaction_prompt_text`, `show_objective`, `clear_objective`, `add_text_message` |
 | `vise::text` | 4 | `set_label`, `clear_label`, `get_label`, `set` |
 | `vise::timecycle` | 3 | `set_var_override`, `clear_var_override`, `get_var` |
@@ -63,6 +63,9 @@ Call built-in native wrappers **only inside your `script_tick` callback** when `
 | `vise::pose` | 7 | `set_rotation`, `set_offset`, `set_scale`, `clear`, `clear_all`, `override_count`, `bone_count` |
 | `vise::weapon` | 6 | `info_count`, `info_hash_at`, `info_get_u32`, `info_set_u32`, `info_reset`, `info_reset_all` |
 | `vise::pools` | 6 | `get_capacity`, `get_count`, `snapshot`, `snapshot_at`, `find_nearest`, `count_in_radius` + `Kind::{ped, vehicle, object}` |
+| `vise::weather` | 12 | `type_count`, `type_at`, `get/set/clear_snow_override`, `get_wetness`, `set/clear_wetness_override`, `set/clear_wind_direction_override`, `clock_get_ms_per_minute`, `clock_set_ms_per_minute` |
+| `vise::law` | 6 | `get_ped_state` (`LawPedState`), `get_ped_flags`, `set_ped_flag`, `get_max_wanted`, `get_threat_state`, `get_ped_incident_id` |
+| `vise::doors` | 6 | `get_count`, `snapshot`, `snapshot_at`, `get_info` (`DoorInfo`), `get_pos`, `find_nearest` |
 
 ---
 
