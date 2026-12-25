@@ -204,6 +204,71 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534556504D49",
         "signature": "i32->u32,i32",
     },
+    "VISE::_PED_BONE_SET_ROTATION": {
+        "name": "VISE::_PED_BONE_SET_ROTATION",
+        "hash": "0x5649534550425352",
+        "signature": "h,i32,f32,f32,f32,f32->b",
+    },
+    "VISE::_PED_BONE_SET_OFFSET": {
+        "name": "VISE::_PED_BONE_SET_OFFSET",
+        "hash": "0x564953455042534F",
+        "signature": "h,i32,f32,f32,f32,f32->b",
+    },
+    "VISE::_PED_BONE_SET_SCALE": {
+        "name": "VISE::_PED_BONE_SET_SCALE",
+        "hash": "0x5649534550425353",
+        "signature": "h,i32,f32,f32,f32,f32->b",
+    },
+    "VISE::_PED_BONE_CLEAR": {
+        "name": "VISE::_PED_BONE_CLEAR",
+        "hash": "0x564953455042434C",
+        "signature": "h,i32->b",
+    },
+    "VISE::_PED_BONE_CLEAR_ALL": {
+        "name": "VISE::_PED_BONE_CLEAR_ALL",
+        "hash": "0x5649534550424341",
+        "signature": "h->b",
+    },
+    "VISE::_PED_BONE_OVERRIDE_COUNT": {
+        "name": "VISE::_PED_BONE_OVERRIDE_COUNT",
+        "hash": "0x5649534550424F43",
+        "signature": "h->i32",
+    },
+    "VISE::_PED_BONE_COUNT": {
+        "name": "VISE::_PED_BONE_COUNT",
+        "hash": "0x5649534550424354",
+        "signature": "h->i32",
+    },
+    "VISE::_WEAPON_INFO_COUNT": {
+        "name": "VISE::_WEAPON_INFO_COUNT",
+        "hash": "0x5649534557494354",
+        "signature": "->i32",
+    },
+    "VISE::_WEAPON_INFO_HASH_AT": {
+        "name": "VISE::_WEAPON_INFO_HASH_AT",
+        "hash": "0x5649534557494841",
+        "signature": "i32->u32",
+    },
+    "VISE::_WEAPON_INFO_GET_U32": {
+        "name": "VISE::_WEAPON_INFO_GET_U32",
+        "hash": "0x5649534557494755",
+        "signature": "u32,u32->b,u32",
+    },
+    "VISE::_WEAPON_INFO_SET_U32": {
+        "name": "VISE::_WEAPON_INFO_SET_U32",
+        "hash": "0x5649534557495355",
+        "signature": "u32,u32,u32->b",
+    },
+    "VISE::_WEAPON_INFO_RESET": {
+        "name": "VISE::_WEAPON_INFO_RESET",
+        "hash": "0x5649534557495253",
+        "signature": "u32,u32->b",
+    },
+    "VISE::_WEAPON_INFO_RESET_ALL": {
+        "name": "VISE::_WEAPON_INFO_RESET_ALL",
+        "hash": "0x5649534557495241",
+        "signature": "u32->b",
+    },
     "VISE::_GIVE_ITEM_TO_PED": {
         "name": "VISE::_GIVE_ITEM_TO_PED",
         "hash": "0x5649534547495631",

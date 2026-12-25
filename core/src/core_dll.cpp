@@ -56,6 +56,7 @@
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/anim_pose.hpp>
 #include <vise/item_catalog.hpp>
+#include <vise/pose_weapon_natives.hpp>
 #include <vise/weapon_register.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/native_items.hpp>
@@ -3584,7 +3585,41 @@ struct AnimPoseBridge {
         return 1;
     }
 
+    static vise_status_t c_count_ped_overrides(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                               uint32_t* out_count) noexcept
+    {
+        if (!ctx || out_count == nullptr || (ped_lo == 0u && ped_hi == 0u))
+            return VISE_ERR_INVALID_ARG;
+        try {
+            auto& self = *static_cast<AnimPoseBridge*>(ctx);
+            std::lock_guard<std::mutex> lock(self.mutex);
+            uint64_t state_addr = 0u;
+            if (self.ready()) {
+                const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+                state_addr = rctx.out_state;
+            }
+            std::vector<uint32_t> bones;
+            bool matched_any = false;
+            for (const auto& entry : self.entries) {
+                if (!entry_matches(entry, ped_lo, ped_hi, state_addr))
+                    continue;
+                matched_any = true;
+                for (const auto& b : entry.bones)
+                    bones.push_back(b.bone);
+            }
+            if (!matched_any && state_addr == 0u)
+                return VISE_ERR_NOT_FOUND;
+            std::sort(bones.begin(), bones.end());
+            bones.erase(std::unique(bones.begin(), bones.end()), bones.end());
+            *out_count = static_cast<uint32_t>(bones.size());
+            return VISE_OK;
+        } catch (...) {
+            return VISE_ERR_OUT_OF_MEMORY;
+        }
+    }
+
     const vise_anim_pose_api_v1* api() const noexcept { return &api_table.base; }
+    const vise::AnimPoseApiExt* api_ext() const noexcept { return &api_table; }
 
     ~AnimPoseBridge() noexcept
     {
@@ -8173,6 +8208,7 @@ private:
             vise::core::ItemGiveNative item_give_state{};
             vise::core::TrackedSpawnNative tracked_spawn_state{};
             vise::core::VehiclePartParamsNative vehicle_part_params_state{};
+            vise::core::PoseWeaponNativesState pose_weapon_natives_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::SubtitleNative subtitle_state{};
             vise::core::SocialFeed social_feed;
@@ -8994,6 +9030,46 @@ private:
                 item_catalog_bridge.locate(matched_base, match->identity.image_size,
                                            text_labels_offered ? &text_labels_state : nullptr);
                 weapon_register_bridge.locate(matched_base, match->identity.image_size);
+
+                // Core VISE::_PED_BONE_* and VISE::_WEAPON_INFO_* natives (1.0.2.1).
+                pose_weapon_natives_state.thread_ready = &has_valid_title_thread_tls;
+                pose_weapon_natives_state.disabled.store(false, std::memory_order_release);
+                if (anim_pose_bridge.ready()) {
+                    pose_weapon_natives_state.pose_api = anim_pose_bridge.api_ext();
+                    pose_weapon_natives_state.count_ped_overrides =
+                        &AnimPoseBridge::c_count_ped_overrides;
+                    pose_weapon_natives_state.count_ped_overrides_user = &anim_pose_bridge;
+                    if (vise::core::register_ped_bone_pose_natives(
+                            native_registry, pose_weapon_natives_state) == VISE_OK) {
+                        log(VISE_LOG_INFO, "VISE::_PED_BONE_* pose natives ready");
+                    } else {
+                        log(VISE_LOG_WARN, "VISE::_PED_BONE_* pose natives could not be registered");
+                    }
+                } else {
+                    log(VISE_LOG_WARN, "VISE::_PED_BONE_* pose natives not offered: anim pose bridge not ready");
+                }
+                const bool weapon_globals_fit =
+                    match->identity.image_size > vise::core::kWeaponDbBaseRva + sizeof(uintptr_t) &&
+                    match->identity.image_size > vise::core::kWeaponCatalogRva + sizeof(uintptr_t) &&
+                    match->identity.image_size > vise::core::kWeaponCatalogVtableRva + sizeof(uintptr_t);
+                if (weapon_globals_fit) {
+                    pose_weapon_natives_state.db_base_ptr_addr =
+                        static_cast<uintptr_t>(matched_base + vise::core::kWeaponDbBaseRva);
+                    pose_weapon_natives_state.weapon_catalog_ptr_addr =
+                        static_cast<uintptr_t>(matched_base + vise::core::kWeaponCatalogRva);
+                    pose_weapon_natives_state.expected_vtable_addr =
+                        static_cast<uintptr_t>(matched_base + vise::core::kWeaponCatalogVtableRva);
+                    pose_weapon_natives_state.expected_type_tag = vise::core::kWeaponCatalogTypeTag;
+                    if (vise::core::register_weapon_info_natives(
+                            native_registry, pose_weapon_natives_state) == VISE_OK) {
+                        log(VISE_LOG_INFO, "VISE::_WEAPON_INFO_* natives ready");
+                    } else {
+                        log(VISE_LOG_WARN, "VISE::_WEAPON_INFO_* natives could not be registered");
+                    }
+                } else {
+                    log(VISE_LOG_WARN,
+                        "VISE::_WEAPON_INFO_* natives not offered: weapon catalog RVAs outside image");
+                }
             }
 
             if (objective_text_cfg.has_value()) {
@@ -11572,6 +11648,7 @@ private:
                 luau_weapon_bound = false;
             }
             g_weapon_register_bridge = nullptr;
+            pose_weapon_natives_state.restore_all_weapon_overrides();
             weapon_register_bridge.shutdown();
             if (luau_item_bound && luau_set_item_catalog_bridge != nullptr) {
                 (void)luau_set_item_catalog_bridge(nullptr);

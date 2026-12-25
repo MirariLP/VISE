@@ -41,6 +41,7 @@ add_library(vise_offline_core STATIC
     src/vehicle_create.cpp
     src/vehicle_mod_shop.cpp
     src/vehicle_part_params.cpp
+    src/pose_weapon_natives.cpp
     src/timecycle_vars.cpp
     src/inline_hook.cpp
     src/jump_hook.cpp
