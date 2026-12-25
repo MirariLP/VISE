@@ -273,3 +273,13 @@ EXPORTS
     drawTextStyled @271
     scriptSpawnCount @272
     scriptSpawnCounts @273
+    vehiclePlateGet @274
+    vehiclePlateSet @275
+    drawGameText @276
+    getPluginNeeds @277
+    supportBundle @278
+    paintNearest @279
+    vehiclePaintNearest @280
+    cameraViewMode @281
+    cameraViewModeSet @282
+    vehiclePedal @283

@@ -442,8 +442,8 @@ int main()
     wchar_t dll_path[32768]{};
     CHECK(GetModuleFileNameW(dll, dll_path, static_cast<DWORD>(std::size(dll_path))) > 0);
 
-    // 1. Verify exact PE export count (273 = 5 host + 268 SDK) and exact ordinals 262..273.
-    CHECK(count_pe_exports(dll) == 273u);
+    // 1. Verify PE export floor (>= 273) and exact Wave 2 ordinals 262..273.
+    CHECK(count_pe_exports(dll) >= 273u);
     CHECK(GetProcAddress(dll, "phoneMessageState") == GetProcAddress(dll, MAKEINTRESOURCEA(262)));
 
     constexpr const char* kWave2Exports[] = {

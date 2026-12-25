@@ -16,6 +16,7 @@
 #include <vise/object_spawn.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/vehicle_create.hpp>
+#include <vise/vehicle_cosmetics_natives.hpp>
 #include <vise/vehicle_handling_natives.hpp>
 #include <vise_natives.hpp>
 #include <vise_story.hpp>
@@ -38,6 +39,8 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <system_error>
 #include <mutex>
@@ -66,6 +69,9 @@ void forget_marker_colour(int id) noexcept;
 int extended_feature(const char* name) noexcept;
 int game_picture_texture(const char* name);
 int extended030_feature(const char* name) noexcept;
+int wave3_feature(const char* name) noexcept;
+void wave3_tick() noexcept;
+void wave3_cleanup(HMODULE owner) noexcept;
 bool input_owner_blocks_module(HMODULE mod) noexcept;
 uint32_t input_owner_top_block() noexcept;
 bool layer_recording_active() noexcept;
@@ -581,6 +587,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     rt.script_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
     const auto started = std::chrono::steady_clock::now();
     extended_tick();
+    wave3_tick();
     phone_screen_render_tick();
     const auto extended_done = std::chrono::steady_clock::now();
     rt.overlay.commit_frame();
@@ -1070,6 +1077,7 @@ void VISE_CALL before_unload(void* module)
     }
     run_unload_handlers(to_run);
     extended_cleanup(mod);
+    wave3_cleanup(mod);
 
     unbind_owned_native_watches(rt, mod, false);
     wait_watch_calls_idle();
@@ -1366,6 +1374,8 @@ int probe_hook_feature(const char* name) noexcept
     }
     if (const int ext030 = extended030_feature(name); ext030 != -2)
         return runtime().canonical_name ? ext030 : 0;
+    if (const int w3 = wave3_feature(name); w3 != -2)
+        return runtime().canonical_name ? w3 : 0;
     static constexpr const char* exports[] = {
 #define VH_EXPORT(symbol, since) #symbol,
 #include "../exports0200.inc"
@@ -1564,6 +1574,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     unbind_owned_native_watches(rt, nullptr, true);
     wait_watch_calls_idle();
     cleanup_module_resources(rt, nullptr, true, true);
+    wave3_cleanup(nullptr);
 
     std::scoped_lock lock(rt.mutex);
     if (rt.host)
@@ -1619,6 +1630,7 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
     if (!services) {
         vise::compat::drop_scenes(nullptr);
         extended_cleanup(nullptr);
+        wave3_cleanup(nullptr);
     }
     rt.raster.stop(); // restarted on the next tick if the new services can show its pictures
     std::scoped_lock lock(rt.mutex);
@@ -4580,3 +4592,4 @@ VH_API int getFlowActiveNodes(uint32_t* out, int cap)
 }
 
 #include "vh_0170.inc"
+#include "vh_wave3.inc"

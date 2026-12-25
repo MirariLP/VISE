@@ -1,17 +1,19 @@
 # ViceHook compatibility ABI
 
 The bridge reports `getHookVersion() == 0x001E00` (`0.30.0-compat`) and exports
-273 names. Five are VISE host bindings. The remaining 268 cover all 196 SDK
-functions through 0.20.0, 62 bridged functions from 0.21.0 through 0.29.2
-(`vehicleModFits`, overlay layers/styled text/gradients/clips, entity pool
-capacity & per-script spawn counts, per-vehicle handling overrides, input/entity
-ownership, radio stations, phone home/screen/messages, ped bone transforms,
-pause rows, alerts, Settings rows, item info/price cloning, wardrobe listing,
-and weapon wheel items), and the nine `animScene*` functions and
-`phoneReminders` from 0.30.0. The version alone cannot tell a plugin whether
-every function it imports is available.
+283 names. Five are VISE host bindings. The remaining 278 cover all 196 SDK
+functions through 0.20.0, 72 bridged functions from 0.21.0 through 0.29.2
+(`vehicleModFits`, overlay layers/styled text/game-font text/gradients/clips,
+vehicle plates, nearest palette paints, plugin manifest needs & support bundles,
+entity pool capacity & per-script spawn counts, per-vehicle handling overrides,
+on-foot camera view mode, driver pedal inputs, input/entity ownership, radio
+stations, phone home/screen/messages, ped bone transforms, pause rows, alerts,
+Settings rows, item info/price cloning, wardrobe listing, and weapon wheel
+items), and the nine `animScene*` functions and `phoneReminders` from 0.30.0.
+The version alone cannot tell a plugin whether every function it imports is
+available.
 
-[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 273. The
+[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 283. The
 [0.17.0 list](exports0170.inc) contains 152 names and the
 [0.20.0 list](exports0200.inc) adds 44. The later declarations live in
 [`sdk/compat/vicehook/main.h`](../../sdk/compat/vicehook/main.h).
@@ -33,7 +35,7 @@ imports when delegating because the intended function cannot be verified.
 ## Missing SDK functions through 0.30.0
 
 The [upstream ABI manifest](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/abi/exports.txt)
-lists 316 functions, of which **48** are absent from this bridge. The
+lists 316 functions, of which **38** are absent from this bridge. The
 [release DLL](https://github.com/0x000NULL/vicehook/releases/tag/v0.30.0)
 also exports `vise_menu_get_ext_v1`, a VISE menu integration outside the
 ViceHook SDK. Use the [versioned header](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/inc/main.h)
@@ -41,13 +43,12 @@ for signatures, data layouts and thread requirements.
 
 | First release | Missing | Functions |
 | --- | ---: | --- |
-| 0.21.0 | 16 | `drawGameText`, `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `vehiclePlateGet`, `vehiclePlateSet`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList`, `captureScreen`, `captureScreenState`, `getPluginNeeds`, `supportBundle` |
+| 0.21.0 | 11 | `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList`, `captureScreen`, `captureScreenState` |
 | 0.22.0 | 2 | `thumbGet`, `thumbGetError` |
 | 0.23.0 | 1 | `pedsDressed` |
 | 0.25.0 | 4 | `textureSwapAdd`, `textureSwapRemove`, `textureReplace`, `textureSwapReads` |
-| 0.27.0 | 2 | `paintNearest`, `vehiclePaintNearest` |
 | 0.28.1 | 5 | `pedWorn`, `pedWornRemove`, `pedWornRemoveCategories`, `pedBody`, `pedBodySet` |
-| 0.29.2 | 18 | `vehicleSirenTraffic`, `cameraViewMode`, `cameraViewModeSet`, `weaponStatGet`, `weaponStatSet`, `weaponStatClear`, `pedAmmo`, `pedAmmoSet`, `vehiclePedal`, `awardAdd`, `awardRemove`, `awardHas`, `vehicleWheels`, `pedWornKeys`, `pedWornEquip`, `phoneContacts`, `phoneSims`, `phoneSimThreads` |
+| 0.29.2 | 15 | `vehicleSirenTraffic`, `weaponStatGet`, `weaponStatSet`, `weaponStatClear`, `pedAmmo`, `pedAmmoSet`, `awardAdd`, `awardRemove`, `awardHas`, `vehicleWheels`, `pedWornKeys`, `pedWornEquip`, `phoneContacts`, `phoneSims`, `phoneSimThreads` |
 
 ## Bridge behavior
 
@@ -69,8 +70,11 @@ rounded corners and inside outlines (`drawGradient`), nested axis-aligned clip
 rectangles interleaving with opacity masks (`clipBegin`/`clipEnd`), and cached
 styled text with vertical ink gradients, rounded glyph outlines, blurred drop
 shadows, tracking/kerning controls, proportional line spacing, and
-wrap/shrink-to-fit (`textStyleCreate`/`drawTextStyled`) in Direct2D/DirectWrite
-(with ABI 1.10 gradient/clip fallback on the HUD draw path). `drawBlur` remains
+wrap/shrink-to-fit (`textStyleCreate`/`drawTextStyled`/`drawGameText`) in
+Direct2D/DirectWrite (with ABI 1.10 gradient/clip fallback on the HUD draw path;
+`drawGameText` resolves installed font families or mapped DirectWrite faces and
+renders through the styled-text/layer pipeline, while `gameAtlasSdf` remains
+unbridged without `vicerpf.exe`). `drawBlur` remains
 unbridged because blurring the live game backbuffer behind UI panels requires a
 DX12 backbuffer blur pass rather than an overlay-only Direct2D surface.
 
@@ -138,6 +142,36 @@ float aim/recoil fields (`accuracy_spread`, `recoil_accuracy_max`,
 `recoil_error_time`, `recoil_recovery_rate`) that are not yet exposed by
 `VISE::_WEAPON_INFO_*` (which covers verified integer/bitfield `CWeaponInfo`
 fields).
+
+Vehicle license plates (`vehiclePlateGet`, `vehiclePlateSet`) bridge into
+`VISE::_GET_VEHICLE_PLATE_TEXT` and `VISE::_SET_VEHICLE_PLATE_TEXT`, enforcing
+1-to-8 `[A-Za-z0-9 ]` validation, ASCII uppercasing, and right-padding to 8
+characters. Nearest-colour paint matching (`paintNearest`,
+`vehiclePaintNearest` — completing all 0.27.0 SDK exports) computes CIE76
+Delta E in CIELAB D65 over a cached 5-slot palette populated from the live
+1.0.2.1 mod-item catalog + `VEHICLE::_GET_PURCHASABLE_PAINT_RGB` (with a
+`VISE::_GET_PAINT_COUNT` / `_GET_PAINT_INFO_AT` / `_GET_PAINT_RGB` fallback on
+non-live hosts) and applies matches via `addVehiclePart`. On-foot camera view mode
+(`cameraViewMode`, `cameraViewModeSet`) uses the signature-verified 1.0.2.1
+on-foot camera component capture path with lazy arming, immediate disarm once
+captured, and automatic restoration on `-1`, plugin unload, or shutdown (plus a
+camera-native fallback on non-live hosts). Driver pedal overrides
+(`vehiclePedal`, `VH_PEDAL_GAS` / `VH_PEDAL_BRAKE`) drive
+`VEHICLE::_SET_VEHICLE_CONTROL_INPUT_FLOAT` (`0xEA0151DC` throttle /
+`0x0E83633C` brake) with 1..200 ms per-tick hold and unload cleanup. Plugin
+manifest requirements (`getPluginNeeds`, `VH_PLUGIN_NEEDS`) parse
+`<stem>.manifest.ini` (`min_vicehook`, `exports`, `tools`), and `supportBundle`
+writes a standard PKZIP archive beside `ViceHook.dll` with `%USERPROFILE%`
+redaction, `info.txt`, `mods.txt`, bounded log tails, and settings files.
+
+Remaining 0.29.2 gaps stay honestly unbridged until verified 1.0.2.1 core
+backends exist: `vehicleSirenTraffic` (`SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON` is
+absent on 1.0.2.1 and `SET_VEHICLE_SIREN` would violate the silent/unlit
+contract), `pedAmmo`/`pedAmmoSet` (requires live per-ped weapon-object ammo
+records that 1.0.2.1 ammo natives do not update synchronously), `vehicleWheels`
+(requires verified `CWheel` `rotationSpeed`/`load`/`driveShare`/`driven`
+offsets), and `awardAdd`/`awardRemove`/`awardHas` (requires an award-table
+copy/swap backend and verified award-lookup ABI).
 
 Audio uses Media Foundation and XAudio2, with camera-distance attenuation updated
 on the game thread. Mapped PE images are checked before the optional core handoff.

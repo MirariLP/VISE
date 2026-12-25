@@ -327,11 +327,29 @@ VH_API BOOL entityOwnerSet(Entity entity, const char* owner);
 VH_API int entityOwnerGet(Entity entity, char* out, int cap);
 VH_API int entitiesOwnedBy(const char* owner, Entity* out, int cap);
 
-/* Plugin inventory and deferred reload */
+/* Plugin inventory, manifest requirements, support bundle and deferred reload */
+#define VH_PLUGIN_NEEDS 0x20564802u
 VH_API void pluginsReload(void);
 VH_API int getPluginCount(void);
 VH_API int getPluginInfo(int index, char* name, int cap, uint32_t* error);
+VH_API int getPluginNeeds(int index, char* out, int cap);
+VH_API BOOL supportBundle(char* outPath, int cap);
 VH_API void requestPluginReload(void);
+
+/* Game-font styled text, vehicle plates, nearest paint, camera view mode and pedals (0.21.0 - 0.29.2) */
+VH_API void drawGameText(const char* font, const char* utf8,
+                         float x, float y, float w, float h, int style);
+VH_API BOOL vehiclePlateGet(Vehicle v, char* out, int cap);
+VH_API BOOL vehiclePlateSet(Vehicle v, const char* text);
+VH_API BOOL paintNearest(int slot, uint32_t rgb,
+                         uint32_t* part, uint32_t* colour, float* distance);
+VH_API BOOL vehiclePaintNearest(Vehicle vehicle, int slot, uint32_t rgb,
+                                uint32_t* part, uint32_t* colour, float* distance);
+VH_API int cameraViewMode(void);
+VH_API BOOL cameraViewModeSet(int mode);
+#define VH_PEDAL_GAS   0
+#define VH_PEDAL_BRAKE 1
+VH_API BOOL vehiclePedal(Ped vehicle, int pedal, float value, int ms);
 
 /* Host hotkeys and diagnostics */
 #define VH_KEY_CONSOLE 0
