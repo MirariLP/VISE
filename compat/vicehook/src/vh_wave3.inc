@@ -94,14 +94,24 @@ struct Wave3State {
     // paintNearest / vehiclePaintNearest cache (slots 1..5 -> index 0..4)
     std::array<std::vector<Wave3PaintEntry>, 5> paint_slots;
     bool paint_loaded = false;
+    std::atomic<bool> paint_loaded_fast{false};
     uint64_t last_paint_probe_ms = 0u;
 
     // cameraViewMode / cameraViewModeSet state
     Wave3CameraState cam;
+    std::atomic<bool> cam_tick_active{false};
 
     // vehiclePedal timed holds
     std::vector<Wave3PedalHold> pedal_holds;
+    std::atomic<bool> pedal_holds_active{false};
 };
+
+void wave3_sync_cam_active_locked(Wave3State& st) noexcept
+{
+    const bool active = st.cam.live_patched || st.cam.desired_mode != -1 ||
+                        st.cam.live_restoring || st.cam.pending_native_restore;
+    st.cam_tick_active.store(active, std::memory_order_release);
+}
 
 Wave3State& wave3_state()
 {
@@ -441,6 +451,8 @@ bool wave3_populate_paints_via_natives(std::array<std::vector<Wave3PaintEntry>, 
 
 bool wave3_paint_backend_present() noexcept
 {
+    if (wave3_state().paint_loaded_fast.load(std::memory_order_acquire))
+        return true;
     {
         auto& st = wave3_state();
         std::scoped_lock lock(st.mutex);
@@ -458,6 +470,8 @@ bool wave3_paint_backend_present() noexcept
 void wave3_ensure_paints_loaded(bool force_now, bool on_script_thread) noexcept
 {
     if (!on_script_thread)
+        return;
+    if (wave3_state().paint_loaded_fast.load(std::memory_order_acquire))
         return;
     const uint64_t now = wave3_now_ms();
     {
@@ -484,6 +498,7 @@ void wave3_ensure_paints_loaded(bool force_now, bool on_script_thread) noexcept
     if (!st.paint_loaded) {
         st.paint_slots = std::move(fresh);
         st.paint_loaded = true;
+        st.paint_loaded_fast.store(true, std::memory_order_release);
     }
 }
 
@@ -1335,28 +1350,31 @@ int wave3_feature(const char* name) noexcept
 
 void wave3_tick() noexcept
 {
+    auto& state = wave3_state();
     // bridge_tick() always executes on the game's script thread.
     // 1. Lazily warm paint palette cache on the script thread so off-script paintNearest works.
-    if (wave3_paint_backend_present())
+    if (!state.paint_loaded_fast.load(std::memory_order_acquire) &&
+        wave3_paint_backend_present()) {
         wave3_ensure_paints_loaded(false, true);
+    }
 
     // 2. Step cameraViewModeSet holds / restore.
-    {
+    if (state.cam_tick_active.load(std::memory_order_acquire)) {
         int native_hold_mode = -1;
         bool drain_native_restore = false;
         {
-            auto& st = wave3_state();
-            std::scoped_lock lock(st.mutex);
+            std::scoped_lock lock(state.mutex);
             if (is_live_game_session()) {
-                if (st.cam.live_patched || st.cam.desired_mode != -1 || st.cam.live_restoring)
-                    wave3_cam_step_live_locked(st.cam);
-            } else if (st.cam.desired_mode == 0 || st.cam.desired_mode == 2) {
-                native_hold_mode = st.cam.desired_mode;
-                st.cam.pending_native_restore = false;
-            } else if (st.cam.pending_native_restore) {
+                if (state.cam.live_patched || state.cam.desired_mode != -1 || state.cam.live_restoring)
+                    wave3_cam_step_live_locked(state.cam);
+            } else if (state.cam.desired_mode == 0 || state.cam.desired_mode == 2) {
+                native_hold_mode = state.cam.desired_mode;
+                state.cam.pending_native_restore = false;
+            } else if (state.cam.pending_native_restore) {
                 drain_native_restore = true;
-                st.cam.pending_native_restore = false;
+                state.cam.pending_native_restore = false;
             }
+            wave3_sync_cam_active_locked(state);
         }
         if (wave3_cam_native_fallback_available()) {
             if (native_hold_mode != -1) {
@@ -1375,15 +1393,17 @@ void wave3_tick() noexcept
     }
 
     // 3. Step vehiclePedal timed holds.
+    if (!state.pedal_holds_active.load(std::memory_order_acquire))
+        return;
     if (!nativeExists(vise::natives::VEHICLE::_SET_VEHICLE_CONTROL_INPUT_FLOAT))
         return;
     const uint64_t now = wave3_now_ms();
     std::vector<Wave3PedalHold> active;
     try {
-        auto& st = wave3_state();
-        std::scoped_lock lock(st.mutex);
-        std::erase_if(st.pedal_holds, [now](const Wave3PedalHold& h) { return now >= h.expires_ms; });
-        active = st.pedal_holds;
+        std::scoped_lock lock(state.mutex);
+        std::erase_if(state.pedal_holds, [now](const Wave3PedalHold& h) { return now >= h.expires_ms; });
+        state.pedal_holds_active.store(!state.pedal_holds.empty(), std::memory_order_release);
+        active = state.pedal_holds;
     } catch (...) {
         return;
     }
@@ -1403,13 +1423,13 @@ void wave3_tick() noexcept
                               call);
     }
     if (!dead_vehicles.empty()) {
-        auto& st = wave3_state();
-        std::scoped_lock lock(st.mutex);
-        std::erase_if(st.pedal_holds, [&](const Wave3PedalHold& h) {
+        std::scoped_lock lock(state.mutex);
+        std::erase_if(state.pedal_holds, [&](const Wave3PedalHold& h) {
             return std::ranges::any_of(dead_vehicles, [&](const auto& d) {
                 return d.first == h.veh_a && d.second == h.veh_b;
             });
         });
+        state.pedal_holds_active.store(!state.pedal_holds.empty(), std::memory_order_release);
     }
 }
 
@@ -1426,6 +1446,7 @@ void wave3_cleanup(HMODULE owner) noexcept
         } else {
             std::erase_if(st.pedal_holds, [owner](const Wave3PedalHold& h) { return h.owner == owner; });
         }
+        st.pedal_holds_active.store(!st.pedal_holds.empty(), std::memory_order_release);
 
         // Clean camera view mode overrides
         if (owner == nullptr) {
@@ -1452,6 +1473,7 @@ void wave3_cleanup(HMODULE owner) noexcept
             for (auto& b : st.paint_slots)
                 b.clear();
             st.paint_loaded = false;
+            st.paint_loaded_fast.store(false, std::memory_order_release);
             st.last_paint_probe_ms = 0u;
             st.font_cache.clear();
             st.derived_style_cache.clear();
@@ -1470,6 +1492,7 @@ void wave3_cleanup(HMODULE owner) noexcept
                 restore_native_cam = true;
             }
         }
+        wave3_sync_cam_active_locked(st);
     }
 
     const DWORD script_tid = runtime().script_thread_id.load(std::memory_order_acquire);
@@ -1491,6 +1514,7 @@ void wave3_cleanup(HMODULE owner) noexcept
             std::scoped_lock lock(st.mutex);
             if (st.cam.desired_mode == -1)
                 st.cam.pending_native_restore = true;
+            wave3_sync_cam_active_locked(st);
         }
     }
 }
@@ -1997,11 +2021,14 @@ VH_API BOOL cameraViewModeSet(int mode)
                 st.cam.live_restore_deadline_ms = wave3_now_ms() + kWave3CamRestoreTimeoutMs;
                 (void)wave3_cam_write_i32(comp + kWave3CamRequestOff, 0);
             }
+            wave3_sync_cam_active_locked(st);
             return TRUE;
         }
 
-        if (comp == 0u && !wave3_cam_arm_locked(st.cam))
+        if (comp == 0u && !wave3_cam_arm_locked(st.cam)) {
+            wave3_sync_cam_active_locked(st);
             return FALSE;
+        }
         st.cam.desired_mode = mode;
         st.cam.owner = owner;
         st.cam.live_restoring = false;
@@ -2012,10 +2039,12 @@ VH_API BOOL cameraViewModeSet(int mode)
                 st.cam.desired_mode = -1;
                 st.cam.owner = nullptr;
                 wave3_cam_disarm_locked(st.cam);
+                wave3_sync_cam_active_locked(st);
                 return FALSE;
             }
             st.cam.live_applied = true;
         }
+        wave3_sync_cam_active_locked(st);
         return TRUE;
     }
 
@@ -2032,6 +2061,7 @@ VH_API BOOL cameraViewModeSet(int mode)
             st.cam.desired_mode = mode;
             st.cam.owner = owner;
         }
+        wave3_sync_cam_active_locked(st);
     }
 
     vise_native_ctx_v1 call{};
@@ -2087,6 +2117,7 @@ VH_API BOOL vehiclePedal(Ped vehicle, int pedal, float value, int ms)
                 h.value = value;
                 h.expires_ms = expires;
                 h.owner = owner;
+                st.pedal_holds_active.store(true, std::memory_order_release);
                 return TRUE;
             }
         }
@@ -2094,6 +2125,7 @@ VH_API BOOL vehiclePedal(Ped vehicle, int pedal, float value, int ms)
             st.pedal_holds.push_back(
                 Wave3PedalHold{vehicle.a, vehicle.b, pedal, value, expires, owner});
         }
+        st.pedal_holds_active.store(!st.pedal_holds.empty(), std::memory_order_release);
     } catch (...) {
     }
     return TRUE;

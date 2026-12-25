@@ -296,7 +296,7 @@ struct LiveScriptBridge {
     vise::core::ObjectSpawnNative* object_spawn = nullptr;
     vise::core::ItemGiveNative* item_give = nullptr;
     vise::core::TrackedSpawnNative* tracked_spawn = nullptr;
-    vise::core::StoryFlow* story = nullptr;
+    std::atomic<vise::core::StoryFlow*> story{nullptr};
     uint64_t image_base = 0u;
     uint32_t image_size = 0u;
     vise::core::ScriptTickScheduler scheduler{};
@@ -5740,7 +5740,17 @@ bool other_thread_holds_pin(uintptr_t thread) noexcept
     if (pinned == 0u || pinned == thread)
         return false;
     const int64_t until = g_script_bridge.pin_hint_until.load(std::memory_order_acquire);
+    if (until == std::numeric_limits<int64_t>::min())
+        return false;
     return std::chrono::steady_clock::now().time_since_epoch().count() < until;
+}
+
+bool game_ui_map_rows_pending() noexcept
+{
+    return g_game_ui.map_rows_due_pending.load(std::memory_order_acquire) ||
+           g_game_ui.map_row_has_pending_releases.load(std::memory_order_acquire) ||
+           g_game_ui.texture_set_release_asked.load(std::memory_order_acquire) !=
+               g_game_ui.texture_set_release_done.load(std::memory_order_acquire);
 }
 
 // Acquires dispatch_lock once no script thread is inside a tick, and resets
@@ -5810,7 +5820,7 @@ void clear_script_bridge() noexcept
         g_script_bridge.item_give = nullptr;
         g_script_bridge.tracked_spawn = nullptr;
         g_script_bridge.core = nullptr;
-        g_script_bridge.story = nullptr;
+        g_script_bridge.story.store(nullptr, std::memory_order_release);
         g_script_bridge.text_labels = nullptr;
     }
     g_script_bridge.dispatch_lock.clear(std::memory_order_release);
@@ -5975,32 +5985,40 @@ void script_tick_detour(void* script_thread)
         return;
     }
     if (!in_vise_tick && g_script_bridge.active.load(std::memory_order_acquire)) {
-        // Same shape as the plugin DispatchScopeGuard: a throw from story->tick
-        // must not leave in_dispatch elevated or the shutdown drain never finishes.
-        struct StoryInDispatchGuard {
-            bool tick_flag = false;
-            StoryInDispatchGuard() noexcept
-            {
-                g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
+        // Fast-path check before taking in_dispatch so idle interpreter visits
+        // perform zero atomic RMWs. Published StoryFlow instances stay valid
+        // for process lifetime so reading pending() outside in_dispatch is safe.
+        if (auto* const story = g_script_bridge.story.load(std::memory_order_acquire);
+            story != nullptr && story->pending()) {
+            // Same shape as the plugin DispatchScopeGuard: a throw from story->tick
+            // must not leave in_dispatch elevated or the shutdown drain never finishes.
+            struct StoryInDispatchGuard {
+                bool tick_flag = false;
+                StoryInDispatchGuard() noexcept
+                {
+                    g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
+                }
+                ~StoryInDispatchGuard() noexcept
+                {
+                    if (tick_flag)
+                        g_in_story_tick = false;
+                    g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_acq_rel);
+                }
+            } story_guard;
+            if (g_script_bridge.active.load(std::memory_order_acquire) &&
+                g_script_bridge.story.load(std::memory_order_acquire) == story &&
+                story->pending()) {
+                g_in_story_tick = true;
+                story_guard.tick_flag = true;
+                story->tick(reinterpret_cast<uintptr_t>(script_thread));
             }
-            ~StoryInDispatchGuard() noexcept
-            {
-                if (tick_flag)
-                    g_in_story_tick = false;
-                g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_acq_rel);
-            }
-        } story_guard;
-        if (g_script_bridge.active.load(std::memory_order_acquire) &&
-            g_script_bridge.story && g_script_bridge.story->pending()) {
-            g_in_story_tick = true;
-            story_guard.tick_flag = true;
-            g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
         }
     }
 
     // Runs on every interpreter visit, including while the menu is closed.
-    // A fault in the map-row drain must not kill the script thread.
-    (void)vise::core::invoke_guarded([](void*) { vise::core::game_ui_map_rows_tick(); }, nullptr);
+    // Skip SEH guard entry entirely when no map-row work or texture release is queued.
+    if (game_ui_map_rows_pending())
+        (void)vise::core::invoke_guarded([](void*) { vise::core::game_ui_map_rows_tick(); }, nullptr);
 
     // Dispatch VISE plugins BEFORE orig(script_thread) executes.
     // At entry to scrThread_interp (0x03DE2550), tls[0]+0x1478 == script_thread, m_vmState == 1,
@@ -6154,8 +6172,8 @@ void script_tick_detour(void* script_thread)
                                             vise::core::collect_item_tasks(*g_script_bridge.item_give);
                                         if (g_script_bridge.tracked_spawn)
                                             vise::core::collect_tracked_spawns(*g_script_bridge.tracked_spawn);
-                                        if (g_script_bridge.story)
-                                            g_script_bridge.story->sample_mission_flag();
+                                        if (auto* const story = g_script_bridge.story.load(std::memory_order_acquire))
+                                            story->sample_mission_flag();
                                         (void)g_script_bridge.core->dispatch(dt_seconds);
                                         note_perf_hitch(*g_script_bridge.core);
                                         replay_held_story_saves();
@@ -8766,7 +8784,28 @@ private:
             // back the scales this native replaced, and a fault stays latched.
             static vise::core::FragBreakingNative frag_breaking_state{};
             vise::core::ClothingInventoryNative clothing_inventory_state{};
-            vise::core::StoryFlow story_state{};
+            // Heap-allocated and retained for process lifetime once published so
+            // script_tick_detour can safely read story->pending() without taking
+            // in_dispatch on idle visits across shutdown or worker restart.
+            auto story_owner = std::make_unique<vise::core::StoryFlow>();
+            vise::core::StoryFlow& story_state = *story_owner;
+            struct StoryRetireGuard {
+                std::unique_ptr<vise::core::StoryFlow>& owner;
+                bool published = false;
+                ~StoryRetireGuard() noexcept
+                {
+                    if (published && owner) {
+                        try {
+                            static std::mutex retire_mutex;
+                            static std::vector<std::unique_ptr<vise::core::StoryFlow>> retired;
+                            std::lock_guard<std::mutex> lock(retire_mutex);
+                            retired.push_back(std::move(owner));
+                        } catch (...) {
+                            (void)owner.release();
+                        }
+                    }
+                }
+            } story_retire_guard{story_owner};
             bool text_labels_offered = false;
             // Dies after the registry and before the hint and label state its
             // hooks call. Stock add/undo stay unbound (see PhoneCommsLive).
@@ -11242,7 +11281,10 @@ private:
                 g_script_bridge.item_give = &item_give_state;
                 g_script_bridge.tracked_spawn = &tracked_spawn_state;
                 g_script_bridge.core = &core;
-                g_script_bridge.story = story_build ? &story_state : nullptr;
+                if (story_build)
+                    story_retire_guard.published = true;
+                g_script_bridge.story.store(story_build ? &story_state : nullptr,
+                                            std::memory_order_release);
                 g_script_bridge.text_labels = text_labels_offered ? &text_labels_state : nullptr;
                 g_script_bridge.image_base = matched_base;
                 g_script_bridge.image_size = match->identity.image_size;
@@ -11325,7 +11367,7 @@ private:
                     g_script_bridge.object_spawn = nullptr;
                     g_script_bridge.item_give = nullptr;
                     g_script_bridge.core = nullptr;
-                    g_script_bridge.story = nullptr;
+                    g_script_bridge.story.store(nullptr, std::memory_order_release);
                     g_script_bridge.text_labels = nullptr;
                     log(VISE_LOG_WARN,
                         "script-thread inline hook skipped (" + hook_error +
@@ -11495,7 +11537,8 @@ private:
                 };
             }
             vicehook_options.set_flow_running = [](void*, int run) -> int {
-                if (!g_script_bridge.story || g_active_script_thread == 0u || g_in_story_tick)
+                auto* const story = g_script_bridge.story.load(std::memory_order_acquire);
+                if (!story || g_active_script_thread == 0u || g_in_story_tick)
                     return 0;
                 struct StoryTickGuard {
                     bool prev;
@@ -11503,7 +11546,7 @@ private:
                     ~StoryTickGuard() noexcept { g_in_story_tick = prev; }
                 } guard;
                 (void)guard;
-                return g_script_bridge.story->set_running_sync(g_active_script_thread, run != 0) ? 1 : 0;
+                return story->set_running_sync(g_active_script_thread, run != 0) ? 1 : 0;
             };
             vicehook_options.native_watch_tap =
                 [](void*, uint64_t id, int add, vise_vh_native_post_fn post, void* post_ctx) -> int {
@@ -11926,6 +11969,18 @@ private:
             vise_luau_set_ui_bridge_fn luau_set_ui_bridge = nullptr;
             vise_luau_ui_bridge_v1 luau_ui_bridge{};
             bool luau_ui_bound = false;
+            using LuauHasUiHandlersFn = int32_t (VISE_CALL*)(int32_t overlay_open) noexcept;
+            struct OverlayHudActiveCtx {
+                vise::core::Dx12ImGuiOverlay* overlay = nullptr;
+                vise::offline::Core* core = nullptr;
+                vise::compat::ViceHookHostAttachment* vicehook_compat = nullptr;
+                std::size_t vicehook_hud_callbacks = 0u;
+                bool luau_ui_bound = false;
+                vise_luau_dispatch_ui_fn luau_dispatch_ui = nullptr;
+                LuauHasUiHandlersFn luau_has_ui_handlers = nullptr;
+                std::atomic<uint64_t> last_vh_heartbeat_ms{0u};
+                std::atomic<uint32_t> last_vh_resize_count{0u};
+            } overlay_hud_active_ctx{};
             struct OverlayTeardown {
                 vise::core::Dx12ImGuiOverlay& overlay;
                 vise_luau_set_ui_bridge_fn& set_ui_bridge;
@@ -11941,6 +11996,7 @@ private:
                         }
                         overlay.uninstall();
                     }
+                    overlay.set_hud_active_fn(nullptr, nullptr);
                     if (ui_bound) {
                         (void)set_ui_bridge(nullptr);
                         ui_bound = false;
@@ -12063,6 +12119,59 @@ private:
                                                   GetTickCount64());
                     }
                 });
+                overlay_hud_active_ctx.overlay = &overlay;
+                overlay_hud_active_ctx.core = &core;
+                overlay_hud_active_ctx.vicehook_compat = &vicehook_compat;
+                overlay_hud_active_ctx.vicehook_hud_callbacks = vicehook_hud_callbacks;
+                overlay_hud_active_ctx.luau_ui_bound = luau_ui_bound;
+                overlay_hud_active_ctx.luau_dispatch_ui = luau_dispatch_ui;
+                overlay_hud_active_ctx.luau_has_ui_handlers =
+                    manager.find_loaded_symbol<LuauHasUiHandlersFn>(
+                        "vise_luau_has_ui_handlers", "vise-luau.asi");
+                overlay.set_hud_active_fn(
+                    [](void* raw) noexcept -> bool {
+                        auto* const ctx = static_cast<OverlayHudActiveCtx*>(raw);
+                        if (ctx == nullptr || ctx->core == nullptr)
+                            return true;
+                        if (vise::core::update_reminder_state().watermark_visible())
+                            return true;
+                        if (ctx->core->pause_plugins_open() || ctx->core->pause_plugins_child_active())
+                            return true;
+                        if (ctx->luau_ui_bound && ctx->luau_dispatch_ui != nullptr) {
+                            if (ctx->luau_has_ui_handlers == nullptr ||
+                                ctx->luau_has_ui_handlers(0) != 0) {
+                                return true;
+                            }
+                        }
+                        const std::size_t hud_count = ctx->core->hud_count();
+                        if (hud_count == 0u)
+                            return false;
+                        if (hud_count > ctx->vicehook_hud_callbacks)
+                            return true;
+                        if (ctx->vicehook_compat != nullptr && ctx->vicehook_compat->attached()) {
+                            vise_vh_compat_stats_v1 vh_stats{};
+                            if (!ctx->vicehook_compat->query_stats(vh_stats))
+                                return true;
+                            if (vh_stats.overlay_commands > 0u || vh_stats.active_notifications > 0u)
+                                return true;
+                            // Keep ViceHook's viewport size and raster HUD timestamp fresh (<1s
+                            // fallback threshold) without running ImGui on every idle Present.
+                            const uint32_t resizes = ctx->overlay
+                                ? ctx->overlay->stats().resize_count
+                                : 0u;
+                            const uint64_t now_ms = GetTickCount64();
+                            const uint64_t last_ms =
+                                ctx->last_vh_heartbeat_ms.load(std::memory_order_relaxed);
+                            if (last_ms == 0u || now_ms - last_ms >= 400u ||
+                                resizes != ctx->last_vh_resize_count.load(std::memory_order_relaxed)) {
+                                ctx->last_vh_heartbeat_ms.store(now_ms, std::memory_order_relaxed);
+                                ctx->last_vh_resize_count.store(resizes, std::memory_order_relaxed);
+                                return true;
+                            }
+                        }
+                        return false;
+                    },
+                    &overlay_hud_active_ctx);
                 overlay.set_key_fn([&core](uint32_t vk, bool down, uint32_t mods) {
                     if (core.key_count() > 0u)
                         (void)core.dispatch_key(vk, down, mods);

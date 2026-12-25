@@ -116,18 +116,26 @@ __declspec(noinline) bool invoke_seh_raw(GuardedFn fn, void* user, CapturedFault
 // Mirrors the 64 KiB alternate signal stack used on Linux.
 constexpr ULONG kMinThreadStackGuaranteeBytes = 64u * 1024u;
 
+// Cached per-thread (keyed by NT_TIB::StackBase so Win32 fiber switches on the
+// same OS thread still validate their own stack) to avoid calling
+// SetThreadStackGuarantee on every guarded call. Reset after a caught
+// EXCEPTION_STACK_OVERFLOW so the next guarded call re-verifies the guard page.
+thread_local const void* tl_stack_guaranteed_base = nullptr;
+
 void ensure_thread_stack_guarantee() noexcept
 {
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    if (tib != nullptr && tib->StackBase == tl_stack_guaranteed_base)
+        return;
+
     ULONG current = 0u;
     if (SetThreadStackGuarantee(&current) == 0)
         return;
-    if (current >= kMinThreadStackGuaranteeBytes)
+    if (current >= kMinThreadStackGuaranteeBytes) {
+        if (tib != nullptr)
+            tl_stack_guaranteed_base = tib->StackBase;
         return;
-
-    thread_local const void* tl_configured_stack_base = nullptr;
-    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
-    if (current > 0u && tib != nullptr && tib->StackBase == tl_configured_stack_base)
-        return;
+    }
 
     ULONG desired = kMinThreadStackGuaranteeBytes;
     int stack_probe = 0;
@@ -145,7 +153,7 @@ void ensure_thread_stack_guarantee() noexcept
 
     if (desired == 0u || current >= desired) {
         if (current > 0u && tib != nullptr)
-            tl_configured_stack_base = tib->StackBase;
+            tl_stack_guaranteed_base = tib->StackBase;
         return;
     }
 
@@ -170,7 +178,7 @@ void ensure_thread_stack_guarantee() noexcept
     }
 
     if (ok && tib != nullptr)
-        tl_configured_stack_base = tib->StackBase;
+        tl_stack_guaranteed_base = tib->StackBase;
 }
 
 void copy_utf8_basename(const wchar_t* wide_path,
@@ -652,8 +660,10 @@ FaultReport invoke_guarded(GuardedFn fn, void* user) noexcept
     if (!invoke_seh_raw(fn, user, &captured))
         return report;
 
-    if (captured.exception_code == static_cast<std::uint32_t>(EXCEPTION_STACK_OVERFLOW))
+    if (captured.exception_code == static_cast<std::uint32_t>(EXCEPTION_STACK_OVERFLOW)) {
         (void)_resetstkoflw();
+        tl_stack_guaranteed_base = nullptr;
+    }
 
     report.faulted = true;
     report.exception_code = captured.exception_code;

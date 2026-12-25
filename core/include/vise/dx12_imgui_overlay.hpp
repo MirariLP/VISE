@@ -569,6 +569,11 @@ public:
     void set_render_callback(RenderCallback callback, void* user = nullptr) noexcept;
     void set_render_fn(RenderFn fn);
     void set_hud_fn(RenderFn fn);
+    // Optional lock-free fast-path predicate checked in on_present() when the
+    // overlay menu itself is closed (`!visible()`). Returning false skips
+    // render_imgui_frame() completely (zero GetBuffer / Reset / ImGui::NewFrame).
+    using HudActiveFn = bool (*)(void* user) noexcept;
+    void set_hud_active_fn(HudActiveFn fn, void* user = nullptr) noexcept;
     using InputFilter = std::function<bool(uint32_t vk, bool pressed, int wheel_delta)>;
     void set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked = {},
                     InputFilter filter = {});
@@ -727,12 +732,14 @@ private:
     void handle_device_lost(HRESULT hr) noexcept;
     void retarget_output_window(HWND hwnd) noexcept;
     bool accept_backbuffer_extent(uint32_t width, uint32_t height) noexcept;
-    LRESULT handle_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
+    LRESULT handle_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, WNDPROC orig);
 
     HRESULT initialize_renderer(IDXGISwapChain3* swap_chain,
                                 ID3D12CommandQueue* command_queue) noexcept;
     HRESULT create_render_targets(uint32_t new_buffer_count) noexcept;
     HRESULT recreate_render_targets() noexcept;
+    bool should_render_frame() const noexcept;
+    HRESULT ensure_frame_command_list_open() noexcept;
     HRESULT render_imgui_frame() noexcept;
     void draw_overlay_ui() noexcept;
     HRESULT wait_for_fence_value(UINT64 target_value) noexcept;
@@ -840,7 +847,12 @@ private:
     bool hdr_env_read_ = false;
     bool hdr_env_off_ = false;
     float hdr_paper_nits_ = kOverlayHdrPaperWhiteDefaultNits;
-    std::string hdr_log_signature_{};
+    bool hdr_log_state_valid_ = false;
+    uint32_t hdr_log_format_ = 0u;
+    int hdr_log_mode_ = -1;
+    int32_t hdr_log_swap_cs_ = kOverlayColorSpaceUnknown;
+    int32_t hdr_log_output_cs_ = kOverlayColorSpaceUnknown;
+    float hdr_log_paper_nits_ = 0.0f;
     bool hdr_pipeline_failed_ = false;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> hdr_root_{};
     Microsoft::WRL::ComPtr<ID3D12PipelineState> hdr_pso_{};
@@ -884,6 +896,8 @@ private:
     InputFilter input_filter_{};
     std::function<bool(uint32_t)> key_blocked_{};
     std::atomic<bool> has_hud_fn_{false};
+    std::atomic<HudActiveFn> hud_active_fn_{nullptr};
+    std::atomic<void*> hud_active_user_{nullptr};
     std::atomic<bool> has_key_fn_{false};
     std::atomic<bool> use_default_window_{true};
     std::atomic<bool> prefer_warp_cfg_{false};
@@ -913,6 +927,8 @@ private:
     bool keep_font_srv_slot_ = false;
     bool imgui_in_frame_ = false;
     bool frame_recorded_upload_ = false;
+    ID3D12CommandAllocator* active_frame_allocator_ = nullptr;
+    bool command_list_open_ = false;
     float ui_scale_ = 1.0f;
     float font_ui_scale_ = 1.0f;
     int font_push_depth_ = 0;

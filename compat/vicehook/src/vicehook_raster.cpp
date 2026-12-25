@@ -2368,9 +2368,12 @@ void ViceHookRaster::set_viewport(uint32_t width, uint32_t height) noexcept
 void ViceHookRaster::submit(std::vector<Command> commands) noexcept
 {
     const bool content = !commands.empty();
-    has_content_.store(content, std::memory_order_release);
-    if (!content)
+    const bool prev_content = has_content_.exchange(content, std::memory_order_acq_rel);
+    if (!content) {
         delivered_.store(false, std::memory_order_release);
+        if (!prev_content)
+            return;
+    }
     {
         std::lock_guard lock(mutex_);
         next_ = std::move(commands);

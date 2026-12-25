@@ -73,16 +73,20 @@ using GetDeviceFn = FiDeviceObject* (*)(const char* filename, uint8_t read_only)
 namespace hook_memory = vise::core::hook_memory;
 constexpr std::size_t kDeviceJumpSize = 5u;
 
+constexpr uint32_t kHookClosedBit = 0x80000000u;
+constexpr uint32_t kHookCountMask = 0x7FFFFFFFu;
+
 struct HookState {
-    std::mutex admission{};
-    std::atomic<bool> installed{false};
-    std::atomic<uint32_t> in_flight{0u};
+    // Protects cold install()/uninstall() transitions only; get_device_detour()
+    // uses lock-free atomic admission via `state` (kHookClosedBit + in_flight).
+    std::mutex lifecycle_mutex{};
+    std::atomic<uint32_t> state{kHookClosedBit};
     uint8_t* patch_addr = nullptr;
-    GetDeviceFn original_body = nullptr;
+    std::atomic<GetDeviceFn> original_body{nullptr};
     std::array<uint8_t, kDeviceJumpSize> jump{};
     FiDeviceHook* owner = nullptr;
-    VfsIndex* index = nullptr;
-    XmlPatchStore* patch_store = nullptr;
+    std::atomic<VfsIndex*> index{nullptr};
+    std::atomic<XmlPatchStore*> patch_store{nullptr};
     LooseFileDevice loose_device{};
 };
 
@@ -276,47 +280,48 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
 
 FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
     if (g_in_stock_read) {
-        const GetDeviceFn original = g_hook.original_body;
+        const GetDeviceFn original = g_hook.original_body.load(std::memory_order_acquire);
         return original != nullptr ? original(filename, read_only) : nullptr;
     }
 
-    GetDeviceFn original = nullptr;
-    VfsIndex* index = nullptr;
-    XmlPatchStore* patches = nullptr;
-    {
-        std::lock_guard lock(g_hook.admission);
-        original = g_hook.original_body;
-        if (filename != nullptr && g_hook.installed.load(std::memory_order_relaxed)) {
-            index = g_hook.index;
-            patches = g_hook.patch_store;
-            g_hook.in_flight.fetch_add(1u, std::memory_order_relaxed);
+    if (filename != nullptr &&
+        (g_hook.state.load(std::memory_order_relaxed) & kHookClosedBit) == 0u) {
+        const uint32_t prev = g_hook.state.fetch_add(1u, std::memory_order_acquire);
+        if ((prev & kHookClosedBit) == 0u) {
+            struct InFlightGuard {
+                ~InFlightGuard() noexcept {
+                    g_hook.state.fetch_sub(1u, std::memory_order_release);
+                }
+            } guard;
+
+            VfsIndex* const index = g_hook.index.load(std::memory_order_acquire);
+            XmlPatchStore* const patches = g_hook.patch_store.load(std::memory_order_acquire);
+            const GetDeviceFn original = g_hook.original_body.load(std::memory_order_acquire);
+            if (index != nullptr) {
+                note_meta_path(filename);
+                try {
+                    if (index->enabled()) {
+                        const PatchTargetAction action =
+                            patches != nullptr ? patches->action_for(filename) : PatchTargetAction::None;
+                        if (action == PatchTargetAction::Materialize &&
+                            materialize_target(index, patches, original, filename) &&
+                            index->has_override(filename, true)) {
+                            return g_hook.loose_device.as_device();
+                        }
+                        if (index->has_active_overrides() && index->has_override(filename, true)) {
+                            return g_hook.loose_device.as_device();
+                        }
+                    }
+                } catch (...) {
+                    // Fall through to the native device resolver.
+                }
+            }
+            return original != nullptr ? original(filename, read_only) : nullptr;
         }
+        g_hook.state.fetch_sub(1u, std::memory_order_release);
     }
 
-    if (index != nullptr) {
-        struct InFlightGuard {
-            ~InFlightGuard() noexcept {
-                g_hook.in_flight.fetch_sub(1u, std::memory_order_acq_rel);
-            }
-        } guard;
-        note_meta_path(filename);
-        try {
-            if (index->enabled()) {
-                const PatchTargetAction action =
-                    patches != nullptr ? patches->action_for(filename) : PatchTargetAction::None;
-                if (action == PatchTargetAction::Materialize &&
-                    materialize_target(index, patches, original, filename) &&
-                    index->has_override(filename, true)) {
-                    return g_hook.loose_device.as_device();
-                }
-                if (index->has_active_overrides() && index->has_override(filename, true)) {
-                    return g_hook.loose_device.as_device();
-                }
-            }
-        } catch (...) {
-            // Fall through to the native device resolver.
-        }
-    }
+    const GetDeviceFn original = g_hook.original_body.load(std::memory_order_acquire);
     return original != nullptr ? original(filename, read_only) : nullptr;
 }
 
@@ -341,7 +346,7 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
     set_detail(out_detail, "Win64 host required for live RAGE9 fiDevice hook");
     return HookInstallResult::UnsupportedPlatform;
 #else
-    if (g_hook.installed.load(std::memory_order_acquire)) {
+    if ((g_hook.state.load(std::memory_order_acquire) & kHookClosedBit) == 0u) {
         return HookInstallResult::AlreadyInstalled;
     }
     if (index == nullptr) {
@@ -380,11 +385,12 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
         return HookInstallResult::PrologueMismatch;
     }
 
-    std::lock_guard lock(g_hook.admission);
-    if (g_hook.installed.load(std::memory_order_relaxed)) {
+    std::lock_guard lock(g_hook.lifecycle_mutex);
+    const uint32_t cur_state = g_hook.state.load(std::memory_order_acquire);
+    if ((cur_state & kHookClosedBit) == 0u) {
         return HookInstallResult::AlreadyInstalled;
     }
-    if (g_hook.owner != nullptr || g_hook.in_flight.load(std::memory_order_acquire) != 0u) {
+    if (g_hook.owner != nullptr || (cur_state & kHookCountMask) != 0u) {
         return HookInstallResult::PatchBusy;
     }
 
@@ -412,13 +418,14 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
         return HookInstallResult::LocalDeviceNotReady;
     }
 
-    g_hook.original_body = reinterpret_cast<GetDeviceFn>(base + kRvaGetDeviceBody);
+    g_hook.original_body.store(reinterpret_cast<GetDeviceFn>(base + kRvaGetDeviceBody),
+                               std::memory_order_release);
     std::array<uint8_t, kDeviceJumpSize> jump{0xE9u};
     std::memcpy(jump.data() + 1u, &displacement, sizeof(displacement));
     auto* const target = reinterpret_cast<uint8_t*>(thunk_addr);
     const auto patch = hook_memory::patch_code(target, kExpectedGetDeviceThunk, 0u, jump);
     if (!patch.committed) {
-        g_hook.original_body = nullptr;
+        g_hook.original_body.store(nullptr, std::memory_order_release);
         (void)g_hook.loose_device.unbind();
         set_detail(out_detail, patch.error);
         return patch.differs_at == hook_memory::no_difference
@@ -430,9 +437,9 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
     relay.retain();
     g_hook.patch_addr = target;
     g_hook.jump = jump;
-    g_hook.index = index;
+    g_hook.index.store(index, std::memory_order_release);
     g_hook.owner = this;
-    g_hook.installed.store(true, std::memory_order_release);
+    g_hook.state.fetch_and(~kHookClosedBit, std::memory_order_acq_rel);
     set_detail(out_detail, patch.error != nullptr ? patch.error :
                "hooked rage::fiDevice::GetDevice (RVA 0x00968480 -> body 0x00968490)");
     return HookInstallResult::Installed;
@@ -441,31 +448,31 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
 
 bool FiDeviceHook::uninstall() noexcept {
 #if VISE_VFS_WIN64
-    bool restored = false;
-    {
-        std::lock_guard lock(g_hook.admission);
-        if (g_hook.owner != this) {
-            return true;
-        }
-        g_hook.patch_store = nullptr;
-        g_hook.installed.store(false, std::memory_order_release);
-        const auto result = hook_memory::patch_code(
-            g_hook.patch_addr, g_hook.jump, 0u,
-            std::span(kExpectedGetDeviceThunk).first<kDeviceJumpSize>());
-        restored = result.committed;
+    std::lock_guard lock(g_hook.lifecycle_mutex);
+    if (g_hook.owner != this) {
+        return true;
     }
+    g_hook.patch_store.store(nullptr, std::memory_order_release);
+    g_hook.state.fetch_or(kHookClosedBit, std::memory_order_acq_rel);
+    const auto result = hook_memory::patch_code(
+        g_hook.patch_addr, g_hook.jump, 0u,
+        std::span(kExpectedGetDeviceThunk).first<kDeviceJumpSize>());
+    const bool restored = result.committed;
 
-    for (int i = 0; i < 100 && g_hook.in_flight.load(std::memory_order_acquire) != 0u; ++i) {
+    for (int i = 0;
+         i < 100 && (g_hook.state.load(std::memory_order_acquire) & kHookCountMask) != 0u;
+         ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     const bool wrapper_drained = g_hook.loose_device.unbind();
     if (restored) {
-        std::lock_guard lock(g_hook.admission);
         g_hook.patch_addr = nullptr;
+        g_hook.index.store(nullptr, std::memory_order_release);
         g_hook.owner = nullptr;
     }
-    return restored && wrapper_drained && g_hook.in_flight.load(std::memory_order_acquire) == 0u;
+    return restored && wrapper_drained &&
+           (g_hook.state.load(std::memory_order_acquire) & kHookCountMask) == 0u;
 #else
     return true;
 #endif
@@ -491,8 +498,7 @@ void FiDeviceHook::set_meta_path_observer(bool enabled, MetaPathObserveFn fn, vo
 
 void FiDeviceHook::set_patch_store(XmlPatchStore* store) noexcept {
 #if VISE_VFS_WIN64
-    std::lock_guard lock(g_hook.admission);
-    g_hook.patch_store = store;
+    g_hook.patch_store.store(store, std::memory_order_release);
 #else
     (void)store;
 #endif
@@ -500,7 +506,7 @@ void FiDeviceHook::set_patch_store(XmlPatchStore* store) noexcept {
 
 bool FiDeviceHook::installed() const noexcept {
 #if VISE_VFS_WIN64
-    return g_hook.installed.load(std::memory_order_acquire);
+    return (g_hook.state.load(std::memory_order_acquire) & kHookClosedBit) == 0u;
 #else
     return false;
 #endif
