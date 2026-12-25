@@ -187,7 +187,7 @@ _LAUNCHER_WRAPPER_DIRS: frozenset[str] = frozenset(
     {"larp", "vodka", "vicehook", "bin", "game", "root", "release", "dist"}
 )
 MAX_MOD_ARCHIVE_ENTRIES = 4096
-MAX_MOD_ARCHIVE_BYTES = 256 * 1024 * 1024  # 256 MiB ceiling for local archives
+MAX_MOD_ARCHIVE_BYTES = 512 * 1024 * 1024  # 512 MiB uncompressed ceiling (matches vise.website)
 DISABLED_DIR_NAME = ".disabled"
 PROXY_NAME = "xinput1_4.dll"
 PROXY_DISABLED_NAME = "xinput1_4.dll.off"

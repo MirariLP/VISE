@@ -29,7 +29,8 @@ from .mods import (
 from .models import APP_VERSION, ViseManagerError
 from .settings import DEFAULT_HUB_URL
 
-MAX_HUB_MOD_BYTES = 200 * 1024 * 1024  # 200 MiB ceiling
+MAX_HUB_MOD_BYTES = 200 * 1024 * 1024  # 200 MiB compressed download ceiling
+MAX_HUB_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB extracted ceiling (matches vise.website)
 USER_AGENT = f"VISE-Manager/{APP_VERSION}"
 
 
@@ -310,7 +311,7 @@ def _stage(package: Path, filename: str, stage: Path) -> tuple[dict[str, Path], 
         plan = plan_mod_archive(
             archive,
             filename,
-            max_bytes=MAX_HUB_MOD_BYTES,
+            max_bytes=MAX_HUB_UNCOMPRESSED_BYTES,
             error_cls=HubError,
         )
         for entry in plan.entries:

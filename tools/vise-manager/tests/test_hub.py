@@ -819,3 +819,41 @@ def test_hub_rejects_symlink_inside_zip(live):
     assert res["ok"] is False
     assert "link" in res["error"].lower()
     assert not (root / "plugins" / "good.asi").exists()
+
+
+def test_hub_uncompressed_ceiling_matches_website_512mib(live, monkeypatch):
+    from vise_manager import mods as mods_mod
+
+    assert hub_mod.MAX_HUB_MOD_BYTES == 200 * 1024 * 1024
+    assert hub_mod.MAX_HUB_UNCOMPRESSED_BYTES == 512 * 1024 * 1024
+    assert mods_mod.MAX_MOD_ARCHIVE_BYTES == 512 * 1024 * 1024
+
+    bridge, server, root, _ = live
+    # Create a highly compressible pack whose uncompressed size exceeds MAX_HUB_MOD_BYTES
+    # while its compressed download stays under MAX_HUB_MOD_BYTES and uncompressed stays <= 512 MiB cap.
+    monkeypatch.setattr(hub_mod, "MAX_HUB_MOD_BYTES", 4096)
+    monkeypatch.setattr(hub_mod, "MAX_HUB_UNCOMPRESSED_BYTES", 20_000)
+
+    payload = b"A" * 12_000
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "packages/bigpack/vise.mod.json",
+            json.dumps({"schema": "vise.mod.v1", "id": "bigpack", "name": "Big Pack", "version": "1.0.0"}),
+        )
+        archive.writestr("packages/bigpack/stream/big_mesh.zdr", payload)
+    pkg = stream.getvalue()
+    assert len(pkg) < 4096
+    server.package = pkg
+    server.header = hashlib.sha256(pkg).hexdigest()
+    server.item.update(file_name="bigpack.zip", sha256=server.header, file_size=len(pkg))
+
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is True, res
+    assert (root / "packages" / "bigpack" / "stream" / "big_mesh.zdr").read_bytes() == payload
+
+    # Now lower uncompressed ceiling below payload size and confirm rejection.
+    monkeypatch.setattr(hub_mod, "MAX_HUB_UNCOMPRESSED_BYTES", 8_000)
+    res_over = bridge.install_hub_mod("drift", synchronous=True)
+    assert res_over["ok"] is False
+    assert "limit" in res_over["error"].lower()
