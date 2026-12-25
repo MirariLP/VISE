@@ -412,11 +412,13 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
         return HookInstallResult::LocalDeviceNotReady;
     }
 
+    g_hook.original_body = reinterpret_cast<GetDeviceFn>(base + kRvaGetDeviceBody);
     std::array<uint8_t, kDeviceJumpSize> jump{0xE9u};
     std::memcpy(jump.data() + 1u, &displacement, sizeof(displacement));
     auto* const target = reinterpret_cast<uint8_t*>(thunk_addr);
     const auto patch = hook_memory::patch_code(target, kExpectedGetDeviceThunk, 0u, jump);
     if (!patch.committed) {
+        g_hook.original_body = nullptr;
         (void)g_hook.loose_device.unbind();
         set_detail(out_detail, patch.error);
         return patch.differs_at == hook_memory::no_difference
@@ -427,7 +429,6 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
     // A caller can still be in the relay after entry restoration.
     relay.retain();
     g_hook.patch_addr = target;
-    g_hook.original_body = reinterpret_cast<GetDeviceFn>(base + kRvaGetDeviceBody);
     g_hook.jump = jump;
     g_hook.index = index;
     g_hook.owner = this;

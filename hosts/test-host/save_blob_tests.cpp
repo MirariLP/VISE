@@ -250,6 +250,13 @@ bool test_set_during_read()
     CHECK(set("stats", 1u, "v2") == SaveBlobStatus::stale);
     CHECK(!save_blob_state::loaded("SARC0001", {{"stats", "v1"}}, 110000u));
     CHECK(set("stats", 1u, "v2") == SaveBlobStatus::ok);
+
+    // An aborted read clears the read guard without advancing generation.
+    save_blob_state::read_begins();
+    CHECK(set("stats", 1u, "v3") == SaveBlobStatus::stale);
+    save_blob_state::read_aborted();
+    CHECK(get("stats").generation == 1u);
+    CHECK(set("stats", 1u, "v3") == SaveBlobStatus::ok);
     return true;
 }
 
@@ -536,6 +543,235 @@ bool test_unbound_imports()
     return true;
 }
 
+// Fake xgameruntime.dll game-save vtable used to verify read_async reads
+// registered blobs BEFORE dispatching g_read_async (so immediate completion
+// closing the container never races/UAFs), aborts cleanly on failure, and is a
+// pure no-op when no scripts have registered save blobs.
+struct FakeGameSaveRuntime {
+    static constexpr std::size_t kSlotCloseProvider = 0x30u / 8u;
+    static constexpr std::size_t kSlotCreateContainer = 0x80u / 8u;
+    static constexpr std::size_t kSlotCloseContainer = 0x88u / 8u;
+    static constexpr std::size_t kSlotReadBlobs = 0xA0u / 8u;
+    static constexpr std::size_t kSlotReadAsync = 0xA8u / 8u;
+    static constexpr std::size_t kSlotCreateUpdate = 0xB8u / 8u;
+    static constexpr std::size_t kSlotCloseUpdate = 0xC0u / 8u;
+    static constexpr std::size_t kSlotWriteBlob = 0xC8u / 8u;
+    static constexpr std::size_t kSlotDeleteBlob = 0xD0u / 8u;
+    static constexpr std::size_t kSlotSubmitAsync = 0xE0u / 8u;
+
+    struct Container {
+        std::string name;
+        bool open = true;
+    };
+    struct Update {
+        Container* container = nullptr;
+    };
+
+    void* vtable[32]{};
+    void** obj_vtable = vtable;
+    std::map<std::string, std::string> stored_blobs;
+    bool close_inside_read_async = false;
+    std::int32_t read_async_hr = 0;
+    int read_blobs_calls = 0;
+    int write_blob_non_data_calls = 0;
+    int delete_blob_calls = 0;
+    bool read_after_close = false;
+};
+
+FakeGameSaveRuntime* g_fake_gs = nullptr;
+
+void __stdcall fake_gs_close_provider(void*, void*) {}
+
+std::int32_t __stdcall fake_gs_create_container(void*, void*, const char* name, void** out)
+{
+    auto* c = new FakeGameSaveRuntime::Container{name ? name : "", true};
+    *out = c;
+    return 0;
+}
+
+void __stdcall fake_gs_close_container(void*, void* container)
+{
+    auto* c = static_cast<FakeGameSaveRuntime::Container*>(container);
+    if (c)
+        c->open = false;
+}
+
+std::int32_t __stdcall fake_gs_read_blobs(void*, void* container, const char* const* names,
+                                          std::uint32_t* count, std::size_t size,
+                                          std::uint8_t* out)
+{
+    ++g_fake_gs->read_blobs_calls;
+    auto* c = static_cast<FakeGameSaveRuntime::Container*>(container);
+    if (!c || !c->open) {
+        g_fake_gs->read_after_close = true;
+        return static_cast<std::int32_t>(0x80070006u); // E_HANDLE
+    }
+    if (!names || !count || *count != 1u || !names[0])
+        return static_cast<std::int32_t>(0x80070057u);
+    const auto it = g_fake_gs->stored_blobs.find(names[0]);
+    if (it == g_fake_gs->stored_blobs.end())
+        return static_cast<std::int32_t>(0x80830008u); // E_GS_BLOB_NOT_FOUND
+    if (size < 24u + it->second.size())
+        return static_cast<std::int32_t>(0x8007007Au);
+    std::memset(out, 0, 24u);
+    std::uint8_t* payload = out + 24u;
+    std::memcpy(payload, it->second.data(), it->second.size());
+    const std::uint32_t len = static_cast<std::uint32_t>(it->second.size());
+    std::memcpy(out + 8u, &len, sizeof(len));
+    std::memcpy(out + 16u, &payload, sizeof(payload));
+    *count = 1u;
+    return 0;
+}
+
+std::int32_t __stdcall fake_gs_read_async(void* self, void* container, const char* const*,
+                                          std::uint32_t, void*)
+{
+    if (g_fake_gs->close_inside_read_async) {
+        using CloseFn = void(__stdcall*)(void*, void*);
+        auto close_fn = reinterpret_cast<CloseFn>(
+            g_fake_gs->vtable[FakeGameSaveRuntime::kSlotCloseContainer]);
+        close_fn(self, container);
+    }
+    return g_fake_gs->read_async_hr;
+}
+
+std::int32_t __stdcall fake_gs_create_update(void*, void* container, const char*, void** out)
+{
+    auto* u = new FakeGameSaveRuntime::Update{static_cast<FakeGameSaveRuntime::Container*>(container)};
+    *out = u;
+    return 0;
+}
+
+void __stdcall fake_gs_close_update(void*, void* update)
+{
+    delete static_cast<FakeGameSaveRuntime::Update*>(update);
+}
+
+std::int32_t __stdcall fake_gs_write_blob(void*, void*, const char* blob, const std::uint8_t*,
+                                          std::size_t)
+{
+    if (!blob || std::strcmp(blob, "Save Game Data") != 0)
+        ++g_fake_gs->write_blob_non_data_calls;
+    return 0;
+}
+
+std::int32_t __stdcall fake_gs_delete_blob(void*, void*, const char*)
+{
+    ++g_fake_gs->delete_blob_calls;
+    return 0;
+}
+
+std::int32_t __stdcall fake_gs_submit_async(void*, void*, void*)
+{
+    return 0;
+}
+
+std::int32_t __stdcall fake_gs_query_api_impl(const GUID*, const GUID*, void** out)
+{
+    *out = &g_fake_gs->obj_vtable;
+    return 0;
+}
+
+void* __stdcall fake_gs_load(const char*, void*, DWORD)
+{
+    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x12340000u));
+}
+
+void* __stdcall fake_gs_proc(void*, const char* name)
+{
+    if (name && std::strcmp(name, "QueryApiImpl") == 0)
+        return reinterpret_cast<void*>(&fake_gs_query_api_impl);
+    return nullptr;
+}
+
+bool test_read_async_ordering_and_empty_noop()
+{
+    FakeGameSaveRuntime rt{};
+    rt.vtable[FakeGameSaveRuntime::kSlotCloseProvider] = reinterpret_cast<void*>(&fake_gs_close_provider);
+    rt.vtable[FakeGameSaveRuntime::kSlotCreateContainer] = reinterpret_cast<void*>(&fake_gs_create_container);
+    rt.vtable[FakeGameSaveRuntime::kSlotCloseContainer] = reinterpret_cast<void*>(&fake_gs_close_container);
+    rt.vtable[FakeGameSaveRuntime::kSlotReadBlobs] = reinterpret_cast<void*>(&fake_gs_read_blobs);
+    rt.vtable[FakeGameSaveRuntime::kSlotReadAsync] = reinterpret_cast<void*>(&fake_gs_read_async);
+    rt.vtable[FakeGameSaveRuntime::kSlotCreateUpdate] = reinterpret_cast<void*>(&fake_gs_create_update);
+    rt.vtable[FakeGameSaveRuntime::kSlotCloseUpdate] = reinterpret_cast<void*>(&fake_gs_close_update);
+    rt.vtable[FakeGameSaveRuntime::kSlotWriteBlob] = reinterpret_cast<void*>(&fake_gs_write_blob);
+    rt.vtable[FakeGameSaveRuntime::kSlotDeleteBlob] = reinterpret_cast<void*>(&fake_gs_delete_blob);
+    rt.vtable[FakeGameSaveRuntime::kSlotSubmitAsync] = reinterpret_cast<void*>(&fake_gs_submit_async);
+    g_fake_gs = &rt;
+
+    FakeTitle title;
+    title.bind(reinterpret_cast<void*>(&fake_gs_load), reinterpret_cast<void*>(&fake_gs_proc));
+    const char* err = install_save_blob(title.base(), nullptr, 1000u);
+    CHECK(err == nullptr);
+    CHECK(save_blob_installed());
+
+    using CreateContainerFn = std::int32_t(__stdcall*)(void*, void*, const char*, void**);
+    using CloseContainerFn = void(__stdcall*)(void*, void*);
+    using ReadAsyncFn = std::int32_t(__stdcall*)(void*, void*, const char* const*, std::uint32_t, void*);
+    using CreateUpdateFn = std::int32_t(__stdcall*)(void*, void*, const char*, void**);
+    using CloseUpdateFn = void(__stdcall*)(void*, void*);
+    using WriteBlobFn = std::int32_t(__stdcall*)(void*, void*, const char*, const std::uint8_t*, std::size_t);
+    using SubmitAsyncFn = std::int32_t(__stdcall*)(void*, void*, void*);
+
+    auto create_c = reinterpret_cast<CreateContainerFn>(rt.vtable[FakeGameSaveRuntime::kSlotCreateContainer]);
+    auto close_c = reinterpret_cast<CloseContainerFn>(rt.vtable[FakeGameSaveRuntime::kSlotCloseContainer]);
+    auto read_a = reinterpret_cast<ReadAsyncFn>(rt.vtable[FakeGameSaveRuntime::kSlotReadAsync]);
+    auto create_u = reinterpret_cast<CreateUpdateFn>(rt.vtable[FakeGameSaveRuntime::kSlotCreateUpdate]);
+    auto close_u = reinterpret_cast<CloseUpdateFn>(rt.vtable[FakeGameSaveRuntime::kSlotCloseUpdate]);
+    auto write_b = reinterpret_cast<WriteBlobFn>(rt.vtable[FakeGameSaveRuntime::kSlotWriteBlob]);
+    auto submit_a = reinterpret_cast<SubmitAsyncFn>(rt.vtable[FakeGameSaveRuntime::kSlotSubmitAsync]);
+    void* const obj = &rt.obj_vtable;
+    void* const provider = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xCAFE0001u));
+    const char* data_names[] = {"Save Game Data"};
+
+    // 1. No registered blobs -> zero extra read/write/delete calls on load and save.
+    save_blob_state::reset();
+    void* c1 = nullptr;
+    CHECK(create_c(obj, provider, "SARC0001", &c1) == 0 && c1 != nullptr);
+    CHECK(read_a(obj, c1, data_names, 1u, nullptr) == 0);
+    void* u1 = nullptr;
+    CHECK(create_u(obj, c1, "Story", &u1) == 0 && u1 != nullptr);
+    const std::uint8_t dummy = 1u;
+    CHECK(write_b(obj, u1, "Save Game Data", &dummy, 1u) == 0);
+    CHECK(submit_a(obj, u1, nullptr) == 0);
+    close_u(obj, u1);
+    close_c(obj, c1);
+    delete static_cast<FakeGameSaveRuntime::Container*>(c1);
+    CHECK(rt.read_blobs_calls == 0);
+    CHECK(rt.write_blob_non_data_calls == 0);
+    CHECK(rt.delete_blob_calls == 0);
+
+    // 2. Registered blob + synchronous completion closing container inside g_read_async:
+    //    detour must read BEFORE g_read_async while container is still live.
+    save_blob_state::reset();
+    CHECK(get("mod_a").status == SaveBlobStatus::ok);
+    rt.stored_blobs["mod_a"] = "payload-a";
+    rt.close_inside_read_async = true;
+    rt.read_async_hr = 0;
+    void* c2 = nullptr;
+    CHECK(create_c(obj, provider, "SARC0002", &c2) == 0 && c2 != nullptr);
+    CHECK(read_a(obj, c2, data_names, 1u, nullptr) == 0);
+    CHECK(!rt.read_after_close);
+    CHECK(rt.read_blobs_calls == 1);
+    const Got got = get("mod_a");
+    CHECK(got.known && got.present && got.data == "payload-a" && got.generation == 1u);
+    delete static_cast<FakeGameSaveRuntime::Container*>(c2);
+
+    // 3. Failed g_read_async must abort reading without advancing generation.
+    rt.close_inside_read_async = false;
+    rt.read_async_hr = static_cast<std::int32_t>(0x80004005u); // E_FAIL
+    void* c3 = nullptr;
+    CHECK(create_c(obj, provider, "SARC0003", &c3) == 0 && c3 != nullptr);
+    CHECK(read_a(obj, c3, data_names, 1u, nullptr) < 0);
+    CHECK(get("mod_a").generation == 1u);
+    CHECK(set("mod_a", 1u, "writable-after-abort") == SaveBlobStatus::ok);
+    close_c(obj, c3);
+    delete static_cast<FakeGameSaveRuntime::Container*>(c3);
+
+    g_fake_gs = nullptr;
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -563,6 +799,7 @@ int main()
         {"not_installed", test_not_installed},
 #ifdef _WIN32
         {"unbound_imports", test_unbound_imports},
+        {"read_async_ordering_and_empty_noop", test_read_async_ordering_and_empty_noop},
 #endif
     };
     int failed = 0;

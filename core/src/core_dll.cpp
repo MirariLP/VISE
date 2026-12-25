@@ -9910,8 +9910,9 @@ private:
             }
 
             // Custom feed. Catalog bytes are checked on 1.0.2.1; the phone feed
-            // itself stays a script heap and is never written.
-            social_feed.reload_persist();
+            // itself stays a script heap and is never written. Persistence loads
+            // lazily on the first keyed post so clean boots do not register a
+            // save_blob entry when no social-feed mod is active.
             if (matched_profile->build == "1.0.2.1") {
                 (void)social_feed.bind_game_image(static_cast<uintptr_t>(matched_base),
                                                  match->identity.image_size);

@@ -191,6 +191,8 @@ Available keys are Insert (45), F4 (115), F5 (116), F8 (119), F9 (120), and Home
 
 ### PengVIn (Linux)
 
+> **Note:** Do not add `github.com/letilav0/VISE` inside PengVIn's built-in Mod Manager ("Add Source") — PengVIn will reject it with `has no catalog.json or mod.toml`. VISE is installed from GitHub Releases using `Install-VISE.sh` below.
+
 **PengVIn** installs appear in two layouts on Linux/SteamOS — pick the bundle that matches the executable inside your PengVIn directory (`vise-manage doctor` warns if the bundle and runner mode do not match):
 
 #### Option A: PengVIn via Proton / Wine (`run.sh` + `.exe` runner)

@@ -345,6 +345,7 @@ struct SocialFeed::Impl {
     SocialPersistIo io{};
     uint64_t persist_generation = 0;
     bool persist_known = false;
+    bool persist_loaded = false;
     uint32_t next_profile = 1;
     uint32_t next_post = 1;
     uint32_t next_comment = 1;
@@ -1280,6 +1281,7 @@ void SocialFeed::reload_persist() noexcept
         std::vector<SavedComment> comments;
         const bool decoded = present && decode_persist(raw, likes, comments);
         std::lock_guard<std::mutex> lock(state.mutex);
+        state.persist_loaded = true;
         if (decoded) {
             state.saved_likes.swap(likes);
             state.saved_comments.swap(comments);
@@ -1372,6 +1374,14 @@ uint32_t SocialFeed::register_profile(const SocialProfileDesc& desc, SocialStatu
 
 uint32_t SocialFeed::add_post(const SocialPostDesc& desc, SocialStatus* status)
 {
+    bool need_lazy_load = false;
+    if (!desc.key.empty()) {
+        std::lock_guard<std::mutex> lock(data().mutex);
+        need_lazy_load = !data().closed && !data().persist_loaded && data().io.load == nullptr;
+    }
+    if (need_lazy_load)
+        reload_persist();
+
     SocialPublishHook hook = nullptr;
     void* hook_user = nullptr;
     uint64_t image_key = 0u;

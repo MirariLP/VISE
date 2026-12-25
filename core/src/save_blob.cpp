@@ -178,6 +178,13 @@ void read_begins()
     s.reading = true;
 }
 
+void read_aborted()
+{
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    s.reading = false;
+}
+
 bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_t now_ms)
 {
     State& s = state();
@@ -351,6 +358,7 @@ struct Update {
 };
 std::unordered_map<void*, Update> g_updates;
 void* g_load_provider = nullptr; // the provider of the last story save read
+std::uint64_t g_provider_close_seq = 0u;
 
 void logf(bool warn, const char* format, ...)
 {
@@ -379,6 +387,24 @@ std::string story_container(void* container)
         return {};
     g_load_provider = it->second.provider;
     return it->second.name;
+}
+
+bool peek_story_container(void* container, Opened& out, std::uint64_t& close_seq)
+{
+    std::lock_guard lock(g_handles);
+    const auto it = g_containers.find(container);
+    if (it == g_containers.end() || !is_story(it->second.name))
+        return false;
+    out = it->second;
+    close_seq = g_provider_close_seq;
+    return true;
+}
+
+void commit_load_provider(void* provider, std::uint64_t close_seq)
+{
+    std::lock_guard lock(g_handles);
+    if (g_provider_close_seq == close_seq)
+        g_load_provider = provider;
 }
 
 bool reads_data(const char* const* names, std::uint32_t count)
@@ -419,17 +445,15 @@ SaveBlobLateRead read_one(void* self, void* container, const std::string& blob,
     return SaveBlobLateRead::found;
 }
 
-// Reads the blob of every name asked for from the container the title just
-// read a story save from. A name whose read failed is left out, so its blob
-// in the save is neither written nor deleted.
-void on_story_read(void* self, void* container, const std::string& name, const char* how,
-                   void* caller)
+std::size_t read_registered_blobs(void* self, void* container, const std::string& name,
+                                  save_blob_state::SaveBlobRead& read)
 {
-    save_blob_state::read_begins();
-    save_blob_state::SaveBlobRead read;
+    const auto wanted = save_blob_state::names();
+    if (wanted.empty())
+        return 0u;
     std::size_t found = 0u;
     std::vector<std::uint8_t> buffer(save_blob_max_bytes + 256u);
-    for (const auto& [blob, known] : save_blob_state::names()) {
+    for (const auto& [blob, known] : wanted) {
         (void)known;
         std::string data;
         switch (read_one(self, container, blob, name, buffer, data)) {
@@ -444,11 +468,29 @@ void on_story_read(void* self, void* container, const std::string& name, const c
             break;
         }
     }
+    return found;
+}
+
+void finish_story_read(const std::string& name, const save_blob_state::SaveBlobRead& read,
+                       std::size_t found, const char* how, void* caller)
+{
     const auto from = reinterpret_cast<std::uint64_t>(caller);
     const bool fresh = save_blob_state::loaded(name, read, GetTickCount64());
     logf(false, "save blob: %s read by the title (%s, caller +0x%llX): %zu of ours, %s", name.c_str(),
          how, static_cast<unsigned long long>(from >= g_image_base ? from - g_image_base : from),
          found, fresh ? "new generation" : "same load");
+}
+
+// Reads the blob of every name asked for from the container the title just
+// read a story save from. A name whose read failed is left out, so its blob
+// in the save is neither written nor deleted.
+void on_story_read(void* self, void* container, const std::string& name, const char* how,
+                   void* caller)
+{
+    save_blob_state::read_begins();
+    save_blob_state::SaveBlobRead read;
+    const std::size_t found = read_registered_blobs(self, container, name, read);
+    finish_story_read(name, read, found, how, caller);
 }
 
 // A name first asked for after a load: read from that load's container
@@ -484,6 +526,7 @@ void __stdcall close_provider(void* self, void* provider)
 {
     {
         std::lock_guard lock(g_handles);
+        ++g_provider_close_seq;
         if (g_load_provider == provider)
             g_load_provider = nullptr;
     }
@@ -525,11 +568,28 @@ HR __stdcall read_blobs(void* self, void* container, const char* const* names,
 HR __stdcall read_async(void* self, void* container, const char* const* names,
                         std::uint32_t count, void* block)
 {
+    void* const caller = VISE_SAVE_BLOB_CALLER();
+    Opened opened{};
+    std::uint64_t close_seq = 0u;
+    const bool story =
+        reads_data(names, count) && peek_story_container(container, opened, close_seq);
+    save_blob_state::SaveBlobRead read;
+    std::size_t found = 0u;
+    if (story) {
+        // Read scripts' blobs while the calling thread still owns `container`,
+        // before g_read_async hands it to the async completion queue (which can
+        // finish and close `container` before g_read_async returns).
+        save_blob_state::read_begins();
+        found = read_registered_blobs(self, container, opened.name, read);
+    }
     const HR hr = g_read_async(self, container, names, count, block);
-    if (hr >= 0 && reads_data(names, count)) {
-        const std::string name = story_container(container);
-        if (!name.empty())
-            on_story_read(self, container, name, "read_async", VISE_SAVE_BLOB_CALLER());
+    if (story) {
+        if (hr >= 0) {
+            commit_load_provider(opened.provider, close_seq);
+            finish_story_read(opened.name, read, found, "read_async", caller);
+        } else {
+            save_blob_state::read_aborted();
+        }
     }
     return hr;
 }

@@ -1,3 +1,4 @@
+#include <vise/save_blob.hpp>
 #include <vise/social_feed.hpp>
 
 #include <csignal>
@@ -648,6 +649,71 @@ void test_natives_and_bridge()
     CHECK(feed.profile_count() == 0u);
 }
 
+struct LazySaveBlobFixture {
+    int calls = 0;
+    std::string payload;
+};
+
+LazySaveBlobFixture* g_lazy_blob = nullptr;
+
+SaveBlobLateRead lazy_save_blob_reader(const std::string&, const std::string& name, std::string& data)
+{
+    if (!g_lazy_blob || name != social_persist_blob_name)
+        return SaveBlobLateRead::absent;
+    ++g_lazy_blob->calls;
+    data = g_lazy_blob->payload;
+    return data.empty() ? SaveBlobLateRead::absent : SaveBlobLateRead::found;
+}
+
+void test_lazy_save_blob_persist()
+{
+    // Encode a real persisted social payload using a temporary feed.
+    Blob encoded;
+    {
+        SocialFeed seed;
+        seed.set_persist_io(blob_io(encoded));
+        SocialStatus st = SocialStatus::ok;
+        const uint32_t prof = seed.register_profile(profile_desc("River", "River"), &st);
+        SocialPostDesc p = post_desc(prof, "bridge");
+        p.key = "span";
+        p.persist = true;
+        const uint32_t pid = seed.add_post(p, &st);
+        CHECK(seed.set_like(SocialRecordKind::post, pid, true, &st) == 1);
+        CHECK(!encoded.bytes.empty());
+    }
+
+    LazySaveBlobFixture fx{0, encoded.bytes};
+    g_lazy_blob = &fx;
+    save_blob_state::reset();
+    save_blob_state::set_late_reader(&lazy_save_blob_reader);
+    CHECK(save_blob_state::loaded("SARC0001", {}, 100000u));
+
+    // Unused or unkeyed social feed must NOT register vise.social.player in save_blob.
+    SocialFeed live;
+    SocialStatus st = SocialStatus::ok;
+    const uint32_t prof = live.register_profile(profile_desc("River", "River"), &st);
+    CHECK(prof != 0u);
+    CHECK(live.add_post(post_desc(prof, "ephemeral"), &st) != 0u);
+    CHECK(save_blob_state::names().empty());
+    CHECK(fx.calls == 0);
+
+    // First keyed post lazily loads persisted state via save_blob late reader.
+    SocialPostDesc keyed = post_desc(prof, "bridge");
+    keyed.key = "span";
+    keyed.persist = true;
+    const uint32_t pid = live.add_post(keyed, &st);
+    CHECK(pid != 0u);
+    CHECK(fx.calls == 1);
+    CHECK(save_blob_state::names().count(social_persist_blob_name) == 1u);
+    SocialPost restored;
+    CHECK(live.find_post(pid, restored));
+    CHECK(restored.liked_by_player && restored.likes == 1u);
+
+    save_blob_state::set_late_reader(nullptr);
+    save_blob_state::reset();
+    g_lazy_blob = nullptr;
+}
+
 } // namespace
 
 int main()
@@ -660,6 +726,7 @@ int main()
     test_persist_roundtrip();
     test_persist_overflow_keeps_previous();
     test_natives_and_bridge();
+    test_lazy_save_blob_persist();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

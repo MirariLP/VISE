@@ -112,9 +112,14 @@ std::map<std::string, bool> names();
 // save has no blob of that name. A name left out was not read.
 using SaveBlobRead = std::map<std::string, std::optional<std::string>>;
 
-// The title began to read a story save: payloads set until `loaded` are
-// refused (stale), since the read's outcome decides what they belong to.
+// The title began to read a story save: payloads set until `loaded` or
+// `read_aborted` are refused (stale), since the read's outcome decides what
+// they belong to.
 void read_begins();
+
+// Cancels an in-progress `read_begins()` when the title's own read fails
+// before producing a load, leaving generation and payloads unchanged.
+void read_aborted();
 
 // A story save's blobs were read. False when it is the same load read again:
 // the same save within a minute of the last read, with no payload set since
