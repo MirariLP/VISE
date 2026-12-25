@@ -45,6 +45,7 @@
 #include <vise/offline_core.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/tracked_spawn.hpp>
+#include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
 #include <vise/process_scanner.hpp>
 #include <vise/profile.hpp>
@@ -1809,6 +1810,20 @@ void log_vehicle_part_params_fault(const char* step,
     }
 }
 
+// VISE::_*_VEHICLE_HANDLING* / _GET_VEHICLE_MOD_KIT_* turns itself off after a fault; this says where.
+void log_vehicle_handling_natives_fault(const char* step,
+                                        const void* target,
+                                        const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string("VISE::_*_VEHICLE_HANDLING* / _GET_VEHICLE_MOD_KIT_*: game ") +
+                              step +
+                              " faulted; vehicle handling and mod-kit helpers are off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
 // VISE::_GIVE_ITEM_TO_PED turns itself off after a fault; this says where.
 void log_item_give_fault(const char* step,
                          const void* target,
@@ -2824,6 +2839,95 @@ std::string offer_vehicle_part_params(uint64_t image_base,
     state.disabled.store(false, std::memory_order_release);
 
     if (vise::core::register_vehicle_part_param_natives(registry, state) != VISE_OK) {
+        state.natives = nullptr;
+        return "it could not be registered";
+    }
+    return {};
+}
+
+std::string offer_vehicle_handling_natives(uint64_t image_base,
+                                           uint32_t image_size,
+                                           uint32_t coff_timestamp,
+                                           vise::core::VehicleHandlingNativesState& state,
+                                           vise::core::NativeRegistry& registry)
+{
+    if (image_size < vise::core::kGameImageSize_1_0_2_1)
+        return "mapped game image is smaller than build 1.0.2.1";
+
+    const uint64_t resolve_addr = image_base + vise::core::vehicle_handling_resolve_rva;
+    const uint64_t c1e_addr = image_base + vise::core::vehicle_ecs_c1e_getter_rva;
+    if (!is_exec_in_image_bounds(resolve_addr, image_base, image_size) ||
+        !is_exec_in_image_bounds(c1e_addr, image_base, image_size)) {
+        return "CVehicle* resolver or CVehicleECS_C1E getter is not executable game code";
+    }
+
+    if (vise::core::vehicle_ecs_components_per_entity_rva + sizeof(uint32_t) > image_size ||
+        vise::core::vehicle_ecs_index_table_rva + sizeof(uintptr_t) > image_size ||
+        vise::core::vehicle_ecs_pools_rva + sizeof(uintptr_t) > image_size ||
+        vise::core::kItemDatabaseBaseRva + sizeof(uintptr_t) > image_size ||
+        vise::core::kModKitCatalogRva + sizeof(uintptr_t) > image_size) {
+        return "CVehicleECS or mod-kit catalog globals fall outside the game image";
+    }
+
+    uint8_t resolve_sig[12]{};
+    uint8_t c1e_sig[16]{};
+    if (!vise::core::default_vehicle_handling_read(static_cast<uintptr_t>(resolve_addr),
+                                                   resolve_sig, sizeof(resolve_sig)) ||
+        !vise::core::vehicle_handling_resolve_prologue_matches(resolve_sig, sizeof(resolve_sig))) {
+        return "CVehicle* resolver prologue did not match build 1.0.2.1";
+    }
+    if (!vise::core::default_vehicle_handling_read(static_cast<uintptr_t>(c1e_addr),
+                                                   c1e_sig, sizeof(c1e_sig)) ||
+        !vise::core::vehicle_ecs_c1e_prologue_matches(c1e_sig, sizeof(c1e_sig))) {
+        return "CVehicleECS_C1E prologue did not match build 1.0.2.1";
+    }
+
+    state.natives = &registry;
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.resolve_vehicle = reinterpret_cast<uintptr_t (*)(const uint64_t*)>(resolve_addr);
+    state.ecs_components_per_entity_addr =
+        static_cast<uintptr_t>(image_base + vise::core::vehicle_ecs_components_per_entity_rva);
+    state.ecs_index_table_addr =
+        static_cast<uintptr_t>(image_base + vise::core::vehicle_ecs_index_table_rva);
+    state.ecs_pools_addr =
+        static_cast<uintptr_t>(image_base + vise::core::vehicle_ecs_pools_rva);
+    state.image_base = reinterpret_cast<const void*>(static_cast<uintptr_t>(image_base));
+    state.image_size = image_size;
+    state.coff_timestamp = coff_timestamp;
+    state.mod_kit_view = {};
+    state.get_wheel = nullptr;
+    state.set_wheel_runtime_height = nullptr;
+    state.set_wheel_visual_height = nullptr;
+    state.on_fault = &log_vehicle_handling_natives_fault;
+    state.clear_overrides();
+    state.disabled.store(false, std::memory_order_release);
+
+    const uint64_t get_wheel_addr = image_base + vise::core::vehicle_ecs_wheel_get_rva;
+    const uint64_t set_height_addr = image_base + vise::core::vehicle_wheel_height_set_rva;
+    const uint64_t set_visual_addr = image_base + vise::core::vehicle_wheel_visual_height_set_rva;
+    uint8_t wheel_sig[12]{};
+    uint8_t height_sig[10]{};
+    uint8_t visual_sig[16]{};
+    if (is_exec_in_image_bounds(get_wheel_addr, image_base, image_size) &&
+        is_exec_in_image_bounds(set_height_addr, image_base, image_size) &&
+        is_exec_in_image_bounds(set_visual_addr, image_base, image_size) &&
+        vise::core::default_vehicle_handling_read(static_cast<uintptr_t>(get_wheel_addr),
+                                                  wheel_sig, sizeof(wheel_sig)) &&
+        vise::core::default_vehicle_handling_read(static_cast<uintptr_t>(set_height_addr),
+                                                  height_sig, sizeof(height_sig)) &&
+        vise::core::default_vehicle_handling_read(static_cast<uintptr_t>(set_visual_addr),
+                                                  visual_sig, sizeof(visual_sig)) &&
+        vise::core::vehicle_wheel_height_prologues_match(
+            wheel_sig, sizeof(wheel_sig), height_sig, sizeof(height_sig),
+            visual_sig, sizeof(visual_sig))) {
+        state.get_wheel = reinterpret_cast<uintptr_t (*)(void*, uint32_t)>(get_wheel_addr);
+        state.set_wheel_runtime_height =
+            reinterpret_cast<void (*)(uintptr_t, float)>(set_height_addr);
+        state.set_wheel_visual_height =
+            reinterpret_cast<void (*)(uintptr_t, float)>(set_visual_addr);
+    }
+
+    if (vise::core::register_vehicle_handling_natives(registry, state) != VISE_OK) {
         state.natives = nullptr;
         return "it could not be registered";
     }
@@ -8295,6 +8399,7 @@ private:
             vise::core::TrackedSpawnNative tracked_spawn_state{};
             vise::core::VehiclePartParamsNative vehicle_part_params_state{};
             vise::core::PoseWeaponNativesState pose_weapon_natives_state{};
+            vise::core::VehicleHandlingNativesState vehicle_handling_natives_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::SubtitleNative subtitle_state{};
             vise::core::SocialFeed social_feed;
@@ -9103,6 +9208,24 @@ private:
             } else {
                 log(VISE_LOG_INFO,
                     "VISE::_*_VEHICLE_PART_PARAM* not offered: only verified for build 1.0.2.1");
+            }
+
+            // Live per-vehicle handling/physics tuning & mod-kit catalog introspection.
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused = offer_vehicle_handling_natives(
+                    matched_base, match->identity.image_size, match->identity.coff_timestamp,
+                    vehicle_handling_natives_state, native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO,
+                        "VISE::_*_VEHICLE_HANDLING* / _GET_VEHICLE_MOD_KIT_* ready");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "VISE::_*_VEHICLE_HANDLING* / _GET_VEHICLE_MOD_KIT_* not offered: " +
+                            refused);
+                }
+            } else {
+                log(VISE_LOG_INFO,
+                    "VISE::_*_VEHICLE_HANDLING* / _GET_VEHICLE_MOD_KIT_* not offered: only verified for build 1.0.2.1");
             }
 
             // Record the 1.0.2.1 handlers now. The first enabled spawn filter or rule

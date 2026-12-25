@@ -24,6 +24,7 @@
 #include <vise/timecycle_vars.hpp>
 #include <vise/tracked_spawn.hpp>
 #include <vise/vehicle_create.hpp>
+#include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
 
 #include "core_test_paths.hpp"
@@ -92,6 +93,24 @@ static_assert(vise::vehicle::get_part_count_hash == vise::core::get_vehicle_part
 static_assert(vise::vehicle::get_part_id_at_hash == vise::core::get_vehicle_part_id_at_hash);
 static_assert(vise::vehicle::get_param_count_hash == vise::core::get_vehicle_param_count_hash);
 static_assert(vise::vehicle::get_param_at_hash == vise::core::get_vehicle_param_at_hash);
+static_assert(vise::vehicle::get_handling_f32_hash == vise::core::get_vehicle_handling_f32_hash);
+static_assert(vise::vehicle::set_handling_f32_hash == vise::core::set_vehicle_handling_f32_hash);
+static_assert(vise::vehicle::reset_handling_field_hash ==
+              vise::core::reset_vehicle_handling_field_hash);
+static_assert(vise::vehicle::reset_handling_hash == vise::core::reset_vehicle_handling_hash);
+static_assert(vise::vehicle::get_handling_field_count_hash ==
+              vise::core::get_vehicle_handling_field_count_hash);
+static_assert(vise::vehicle::get_handling_field_at_hash ==
+              vise::core::get_vehicle_handling_field_at_hash);
+static_assert(vise::vehicle::get_handling_field_name_at_hash ==
+              vise::core::get_vehicle_handling_field_name_at_hash);
+static_assert(vise::vehicle::get_mod_kit_hash_hash == vise::core::get_vehicle_mod_kit_hash_hash);
+static_assert(vise::vehicle::get_mod_kit_group_count_hash ==
+              vise::core::get_vehicle_mod_kit_group_count_hash);
+static_assert(vise::vehicle::get_mod_kit_item_count_hash ==
+              vise::core::get_vehicle_mod_kit_item_count_hash);
+static_assert(vise::vehicle::get_mod_kit_item_hash_hash ==
+              vise::core::get_vehicle_mod_kit_item_hash_hash);
 
 static_assert(vise::ui::show_hint_hash == vise::core::hud_hint_native_hash);
 static_assert(vise::ui::set_interaction_prompt_text_hash ==
@@ -171,7 +190,7 @@ struct BuiltinSpec {
     uint64_t hash;
 };
 
-constexpr std::array<BuiltinSpec, 115> kAllBuiltins{{
+constexpr std::array<BuiltinSpec, 126> kAllBuiltins{{
     // vise::subtitle (2)
     {"VISE::_SHOW_SUBTITLE", vise::subtitle::show_native_hash},
     {"VISE::_CLEAR_SUBTITLE", vise::subtitle::clear_native_hash},
@@ -194,7 +213,7 @@ constexpr std::array<BuiltinSpec, 115> kAllBuiltins{{
     {"VISE::_CREATE_RELEASE", vise::spawn::create_release_hash},
     {"VISE::_GIVE_ITEM_TO_PED", vise::spawn::give_item_to_ped_hash},
     {"VISE::_SET_ENTITY_CAN_BREAK", vise::spawn::set_entity_can_break_hash},
-    // vise::vehicle (11)
+    // vise::vehicle (22)
     {"VISE::_GET_VEHICLE_PART_PARAM_F32", vise::vehicle::get_part_param_f32_hash},
     {"VISE::_SET_VEHICLE_PART_PARAM_F32", vise::vehicle::set_part_param_f32_hash},
     {"VISE::_GET_VEHICLE_PART_PARAM_I32", vise::vehicle::get_part_param_i32_hash},
@@ -206,6 +225,17 @@ constexpr std::array<BuiltinSpec, 115> kAllBuiltins{{
     {"VISE::_GET_VEHICLE_PART_ID_AT", vise::vehicle::get_part_id_at_hash},
     {"VISE::_GET_VEHICLE_PARAM_COUNT", vise::vehicle::get_param_count_hash},
     {"VISE::_GET_VEHICLE_PARAM_AT", vise::vehicle::get_param_at_hash},
+    {"VISE::_GET_VEHICLE_HANDLING_F32", vise::vehicle::get_handling_f32_hash},
+    {"VISE::_SET_VEHICLE_HANDLING_F32", vise::vehicle::set_handling_f32_hash},
+    {"VISE::_RESET_VEHICLE_HANDLING_FIELD", vise::vehicle::reset_handling_field_hash},
+    {"VISE::_RESET_VEHICLE_HANDLING", vise::vehicle::reset_handling_hash},
+    {"VISE::_GET_VEHICLE_HANDLING_FIELD_COUNT", vise::vehicle::get_handling_field_count_hash},
+    {"VISE::_GET_VEHICLE_HANDLING_FIELD_AT", vise::vehicle::get_handling_field_at_hash},
+    {"VISE::_GET_VEHICLE_HANDLING_FIELD_NAME_AT", vise::vehicle::get_handling_field_name_at_hash},
+    {"VISE::_GET_VEHICLE_MOD_KIT_HASH", vise::vehicle::get_mod_kit_hash_hash},
+    {"VISE::_GET_VEHICLE_MOD_KIT_GROUP_COUNT", vise::vehicle::get_mod_kit_group_count_hash},
+    {"VISE::_GET_VEHICLE_MOD_KIT_ITEM_COUNT", vise::vehicle::get_mod_kit_item_count_hash},
+    {"VISE::_GET_VEHICLE_MOD_KIT_ITEM_HASH", vise::vehicle::get_mod_kit_item_hash_hash},
     // vise::ui (5)
     {"VISE::_SHOW_HINT", vise::ui::show_hint_hash},
     {"VISE::_SET_INTERACTION_PROMPT_TEXT", vise::ui::set_interaction_prompt_text_hash},
@@ -740,6 +770,44 @@ vise_status_t mock_dispatch(void* user, vise::core::NativeCallContext& ctx) noex
     } else if constexpr (Hash == vise::weapon::info_reset_all_hash) {
         CHECK(ctx.arg_count == 1u);
         ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::vehicle::get_handling_f32_hash) {
+        CHECK(ctx.arg_count == 3u);
+        ctx.set_return_u64(mock->part_param_found ? 1u : 0u, 0u);
+        ctx.set_return_f32(9.8f, 1u);
+    } else if constexpr (Hash == vise::vehicle::set_handling_f32_hash) {
+        CHECK(ctx.arg_count == 4u && approx_eq(ctx.arg_f32(3), 12.5f));
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::vehicle::reset_handling_field_hash) {
+        CHECK(ctx.arg_count == 3u);
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::vehicle::reset_handling_hash) {
+        CHECK(ctx.arg_count == 2u);
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::vehicle::get_handling_field_count_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_i32(18);
+    } else if constexpr (Hash == vise::vehicle::get_handling_field_at_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 0);
+        ctx.set_return_u64(0x11223344u);
+    } else if constexpr (Hash == vise::vehicle::get_handling_field_name_at_hash) {
+        CHECK(ctx.arg_count == 3u && ctx.arg_i32(0) == 0);
+        auto* out = static_cast<char*>(ctx.arg_ptr(1));
+        CHECK(out != nullptr && ctx.arg_i32(2) >= 9);
+        std::memcpy(out, "fGravity", 9u);
+        ctx.set_return_i32(8);
+    } else if constexpr (Hash == vise::vehicle::get_mod_kit_hash_hash) {
+        CHECK(ctx.arg_count == 2u);
+        ctx.set_return_u64(0xAABBCCDDu);
+    } else if constexpr (Hash == vise::vehicle::get_mod_kit_group_count_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_u64(0) == 0xAABBCCDDu);
+        ctx.set_return_i32(5);
+    } else if constexpr (Hash == vise::vehicle::get_mod_kit_item_count_hash) {
+        CHECK(ctx.arg_count == 2u && ctx.arg_u64(0) == 0xAABBCCDDu && ctx.arg_i32(1) == 1);
+        ctx.set_return_i32(7);
+    } else if constexpr (Hash == vise::vehicle::get_mod_kit_item_hash_hash) {
+        CHECK(ctx.arg_count == 3u && ctx.arg_u64(0) == 0xAABBCCDDu && ctx.arg_i32(1) == 1 &&
+              ctx.arg_i32(2) == 2);
+        ctx.set_return_u64(0x55667788u);
     }
 
     return VISE_OK;
@@ -838,6 +906,29 @@ void run_wrapper_checks(vise::Host host)
         CHECK(info.has_value() && info->param_hash == 0x77778888u &&
               info->tag == vise::vehicle::PartParamTag::f32);
     }
+    g_mock->part_param_found = true;
+    {
+        const auto v = vise::vehicle::get_handling_f32(host, veh, 0x11223344u);
+        CHECK(v.has_value() && approx_eq(*v, 9.8f));
+    }
+    g_mock->part_param_found = false;
+    CHECK(vise::vehicle::get_handling_f32(host, veh, 0x11223344u) == std::nullopt);
+    CHECK(vise::vehicle::set_handling_f32(host, veh, 0x11223344u, 12.5f) == true);
+    CHECK(vise::vehicle::reset_handling_field(host, veh, 0x11223344u) == true);
+    CHECK(vise::vehicle::reset_handling(host, veh) == true);
+    CHECK(vise::vehicle::get_handling_field_count(host) == 18);
+    CHECK(vise::vehicle::get_handling_field_at(host, 0) == 0x11223344u);
+    {
+        char name_buf[32]{};
+        CHECK(vise::vehicle::get_handling_field_name_at(host, 0, nullptr, 32) == std::nullopt);
+        CHECK(vise::vehicle::get_handling_field_name_at(host, 0, name_buf, 0) == std::nullopt);
+        CHECK(vise::vehicle::get_handling_field_name_at(host, 0, name_buf, 32) == 8);
+        CHECK(std::strcmp(name_buf, "fGravity") == 0);
+    }
+    CHECK(vise::vehicle::get_mod_kit_hash(host, veh) == 0xAABBCCDDu);
+    CHECK(vise::vehicle::get_mod_kit_group_count(host, 0xAABBCCDDu) == 5);
+    CHECK(vise::vehicle::get_mod_kit_item_count(host, 0xAABBCCDDu, 1) == 7);
+    CHECK(vise::vehicle::get_mod_kit_item_hash(host, 0xAABBCCDDu, 1, 2) == 0x55667788u);
 
     // 5. vise::ui (5)
     CHECK(vise::ui::show_hint(host, nullptr, nullptr) == std::nullopt);

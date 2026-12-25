@@ -1,6 +1,6 @@
 #pragma once
 
-// Header-only C++20 wrappers for all 102 VISE host-provided built-in natives
+// Header-only C++20 wrappers for all VISE host-provided built-in natives
 // (VISE::_*). Hashes and calling conventions match core/include/vise/*.hpp,
 // core/src/native_{items,store,counter}.cpp, core/src/core_dll.cpp, and
 // sdk/include/vise_story.hpp.
@@ -402,6 +402,18 @@ inline constexpr uint64_t get_part_id_at_hash = 0x5649534556505049ull;      // "
 inline constexpr uint64_t get_param_count_hash = 0x5649534556504D43ull;     // "VISEVPMC"
 inline constexpr uint64_t get_param_at_hash = 0x5649534556504D49ull;        // "VISEVPMI"
 
+inline constexpr uint64_t get_handling_f32_hash = 0x5649534556484746ull;          // "VISEVHGF"
+inline constexpr uint64_t set_handling_f32_hash = 0x5649534556485346ull;          // "VISEVHSF"
+inline constexpr uint64_t reset_handling_field_hash = 0x5649534556485246ull;      // "VISEVHRF"
+inline constexpr uint64_t reset_handling_hash = 0x5649534556485241ull;            // "VISEVHRA"
+inline constexpr uint64_t get_handling_field_count_hash = 0x5649534556484643ull;  // "VISEVHFC"
+inline constexpr uint64_t get_handling_field_at_hash = 0x5649534556484641ull;     // "VISEVHFA"
+inline constexpr uint64_t get_handling_field_name_at_hash = 0x564953455648464Eull;// "VISEVHFN"
+inline constexpr uint64_t get_mod_kit_hash_hash = 0x56495345564D4B48ull;          // "VISEVMKH"
+inline constexpr uint64_t get_mod_kit_group_count_hash = 0x56495345564D4743ull;   // "VISEVMGC"
+inline constexpr uint64_t get_mod_kit_item_count_hash = 0x56495345564D4943ull;    // "VISEVMIC"
+inline constexpr uint64_t get_mod_kit_item_hash_hash = 0x56495345564D4948ull;     // "VISEVMIH"
+
 enum class PartParamTag : int32_t {
     unknown = 0,
     boolean = 1,
@@ -570,6 +582,162 @@ get_part_id_at(vise::Host host, vise::NativeHandle vehicle, int32_t index) noexc
     if (host.invoke_native(get_param_at_hash, call) != VISE_OK || call.ctx.return_count < 2u)
         return std::nullopt;
     return VehicleParamInfo{call.return_u32(0u), static_cast<PartParamTag>(call.return_i32(1u))};
+}
+
+// VISE::_GET_VEHICLE_HANDLING_F32(vehicle, field_hash) -> float (nullopt if absent/invalid).
+[[nodiscard]] inline std::optional<float> get_handling_f32(vise::Host host,
+                                                           vise::NativeHandle vehicle,
+                                                           uint32_t field_hash) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle) || !call.push_u32(field_hash))
+        return std::nullopt;
+    if (host.invoke_native(get_handling_f32_hash, call) != VISE_OK || call.ctx.return_count < 2u ||
+        !call.return_bool(0u)) {
+        return std::nullopt;
+    }
+    return call.return_f32(1u);
+}
+
+// VISE::_SET_VEHICLE_HANDLING_F32(vehicle, field_hash, value) -> bool.
+[[nodiscard]] inline std::optional<bool> set_handling_f32(vise::Host host,
+                                                          vise::NativeHandle vehicle,
+                                                          uint32_t field_hash,
+                                                          float value) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle) || !call.push_u32(field_hash) || !call.push_f32(value))
+        return std::nullopt;
+    if (host.invoke_native(set_handling_f32_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_bool();
+}
+
+// VISE::_RESET_VEHICLE_HANDLING_FIELD(vehicle, field_hash) -> bool.
+[[nodiscard]] inline std::optional<bool> reset_handling_field(vise::Host host,
+                                                              vise::NativeHandle vehicle,
+                                                              uint32_t field_hash) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle) || !call.push_u32(field_hash))
+        return std::nullopt;
+    if (host.invoke_native(reset_handling_field_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+// VISE::_RESET_VEHICLE_HANDLING(vehicle) -> bool.
+[[nodiscard]] inline std::optional<bool> reset_handling(vise::Host host,
+                                                        vise::NativeHandle vehicle) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle))
+        return std::nullopt;
+    if (host.invoke_native(reset_handling_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_bool();
+}
+
+// VISE::_GET_VEHICLE_HANDLING_FIELD_COUNT() -> field count, or -1 on error.
+[[nodiscard]] inline std::optional<int32_t> get_handling_field_count(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(get_handling_field_count_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_i32();
+}
+
+// VISE::_GET_VEHICLE_HANDLING_FIELD_AT(index) -> canonical u32 JOAAT32 hash (0 on invalid index).
+[[nodiscard]] inline std::optional<uint32_t> get_handling_field_at(vise::Host host,
+                                                                   int32_t index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(index))
+        return std::nullopt;
+    if (host.invoke_native(get_handling_field_at_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_u32();
+}
+
+// VISE::_GET_VEHICLE_HANDLING_FIELD_NAME_AT(index, out_buf, out_size) -> bytes written (excluding NUL).
+[[nodiscard]] inline std::optional<int32_t> get_handling_field_name_at(vise::Host host,
+                                                                       int32_t index, char* out_buf,
+                                                                       int32_t out_size) noexcept
+{
+    if (!out_buf || out_size < 1)
+        return std::nullopt;
+    vise::NativeCall call{};
+    if (!call.push_i32(index) || !vise::builtins::detail::push_ptr(call, out_buf) ||
+        !call.push_i32(out_size)) {
+        return std::nullopt;
+    }
+    if (host.invoke_native(get_handling_field_name_at_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_i32();
+}
+
+// VISE::_GET_VEHICLE_MOD_KIT_HASH(vehicle) -> u32 fitted mod kit hash (0 if none).
+[[nodiscard]] inline std::optional<uint32_t> get_mod_kit_hash(vise::Host host,
+                                                              vise::NativeHandle vehicle) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle))
+        return std::nullopt;
+    if (host.invoke_native(get_mod_kit_hash_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_u32();
+}
+
+// VISE::_GET_VEHICLE_MOD_KIT_GROUP_COUNT(kit_hash) -> group count (0 if unknown).
+[[nodiscard]] inline std::optional<int32_t> get_mod_kit_group_count(vise::Host host,
+                                                                    uint32_t kit_hash) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u32(kit_hash))
+        return std::nullopt;
+    if (host.invoke_native(get_mod_kit_group_count_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_i32();
+}
+
+// VISE::_GET_VEHICLE_MOD_KIT_ITEM_COUNT(kit_hash, group_index) -> item count (0 if out of range).
+[[nodiscard]] inline std::optional<int32_t>
+get_mod_kit_item_count(vise::Host host, uint32_t kit_hash, int32_t group_index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u32(kit_hash) || !call.push_i32(group_index))
+        return std::nullopt;
+    if (host.invoke_native(get_mod_kit_item_count_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_i32();
+}
+
+// VISE::_GET_VEHICLE_MOD_KIT_ITEM_HASH(kit_hash, group_index, item_index) -> u32 item hash.
+[[nodiscard]] inline std::optional<uint32_t> get_mod_kit_item_hash(vise::Host host,
+                                                                   uint32_t kit_hash,
+                                                                   int32_t group_index,
+                                                                   int32_t item_index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u32(kit_hash) || !call.push_i32(group_index) || !call.push_i32(item_index))
+        return std::nullopt;
+    if (host.invoke_native(get_mod_kit_item_hash_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_u32();
 }
 
 } // namespace vise::vehicle

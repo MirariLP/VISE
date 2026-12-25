@@ -269,6 +269,61 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534557495241",
         "signature": "u32->b",
     },
+    "VISE::_GET_VEHICLE_HANDLING_F32": {
+        "name": "VISE::_GET_VEHICLE_HANDLING_F32",
+        "hash": "0x5649534556484746",
+        "signature": "h,u32->b,f32",
+    },
+    "VISE::_SET_VEHICLE_HANDLING_F32": {
+        "name": "VISE::_SET_VEHICLE_HANDLING_F32",
+        "hash": "0x5649534556485346",
+        "signature": "h,u32,f32->b",
+    },
+    "VISE::_RESET_VEHICLE_HANDLING_FIELD": {
+        "name": "VISE::_RESET_VEHICLE_HANDLING_FIELD",
+        "hash": "0x5649534556485246",
+        "signature": "h,u32->b",
+    },
+    "VISE::_RESET_VEHICLE_HANDLING": {
+        "name": "VISE::_RESET_VEHICLE_HANDLING",
+        "hash": "0x5649534556485241",
+        "signature": "h->b",
+    },
+    "VISE::_GET_VEHICLE_HANDLING_FIELD_COUNT": {
+        "name": "VISE::_GET_VEHICLE_HANDLING_FIELD_COUNT",
+        "hash": "0x5649534556484643",
+        "signature": "->i32",
+    },
+    "VISE::_GET_VEHICLE_HANDLING_FIELD_AT": {
+        "name": "VISE::_GET_VEHICLE_HANDLING_FIELD_AT",
+        "hash": "0x5649534556484641",
+        "signature": "i32->u32",
+    },
+    "VISE::_GET_VEHICLE_HANDLING_FIELD_NAME_AT": {
+        "name": "VISE::_GET_VEHICLE_HANDLING_FIELD_NAME_AT",
+        "hash": "0x564953455648464E",
+        "signature": "i32,buf,i32->i32",
+    },
+    "VISE::_GET_VEHICLE_MOD_KIT_HASH": {
+        "name": "VISE::_GET_VEHICLE_MOD_KIT_HASH",
+        "hash": "0x56495345564D4B48",
+        "signature": "h->u32",
+    },
+    "VISE::_GET_VEHICLE_MOD_KIT_GROUP_COUNT": {
+        "name": "VISE::_GET_VEHICLE_MOD_KIT_GROUP_COUNT",
+        "hash": "0x56495345564D4743",
+        "signature": "u32->i32",
+    },
+    "VISE::_GET_VEHICLE_MOD_KIT_ITEM_COUNT": {
+        "name": "VISE::_GET_VEHICLE_MOD_KIT_ITEM_COUNT",
+        "hash": "0x56495345564D4943",
+        "signature": "u32,i32->i32",
+    },
+    "VISE::_GET_VEHICLE_MOD_KIT_ITEM_HASH": {
+        "name": "VISE::_GET_VEHICLE_MOD_KIT_ITEM_HASH",
+        "hash": "0x56495345564D4948",
+        "signature": "u32,i32,i32->u32",
+    },
     "VISE::_GIVE_ITEM_TO_PED": {
         "name": "VISE::_GIVE_ITEM_TO_PED",
         "hash": "0x5649534547495631",
