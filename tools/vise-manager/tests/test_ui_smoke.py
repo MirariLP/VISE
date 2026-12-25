@@ -202,3 +202,63 @@ def test_bridge_mod_upload_install_and_toggle(tmp_path: Path, make_runner) -> No
     assert toggled_asset["ok"] is True
     assert toggled_asset["enabled"] is False
     assert (runner_dir / "mods" / "stream" / ".disabled" / "adder.zdr").is_file()
+
+
+def test_launch_runner_prefers_play_cmd_seeds_bogdy_game_dir_and_catches_crash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    game_dir = tmp_path / "GTA6"
+    game_dir.mkdir()
+    (game_dir / "game_scarlett_master.exe").write_bytes(b"MZ")
+
+    launcher_root = tmp_path / "VIctoryBogdy" / "launcher"
+    ver_dir = launcher_root / "versions" / "v3.0.0"
+    (ver_dir / "scripts").mkdir(parents=True)
+    (launcher_root / "config.json").write_text(
+        json.dumps({"game_dir": str(game_dir)}), encoding="utf-8"
+    )
+    (ver_dir / "victory-amd.exe").write_bytes(b"MZ")
+    (ver_dir / "PLAY.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    (ver_dir / "scripts" / "START_PACKAGE.cmd").write_text("@echo off\r\n", encoding="utf-8")
+
+    install = RunnerInstall(
+        id="bogdy-v3",
+        launcher="VIctory/Bogdy",
+        label="VIctory/Bogdy v3.0.0",
+        runner_dir=ver_dir,
+        runner_exe=ver_dir / "victory-amd.exe",
+    )
+    bridge = ManagerBridge(
+        settings=ManagerSettings(),
+        persist_settings=False,
+        work_dir=tmp_path / "work",
+        detect_fn=lambda _env=None: [install],
+    )
+
+    spawned: list[tuple[list[str], dict]] = []
+
+    class _AliveProc:
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="test", timeout=timeout or 0.25)
+
+    def _fake_popen(cmd, **kwargs):
+        spawned.append((list(cmd), dict(kwargs)))
+        return _AliveProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    res = bridge.launch_runner("bogdy-v3")
+    assert res["ok"] is True
+    assert res["exe"] == "PLAY.cmd"
+    assert (ver_dir / "game-folder.txt").read_text(encoding="utf-8") == str(game_dir)
+    assert len(spawned) == 1
+    assert any("PLAY.cmd" in part for part in spawned[0][0])
+
+    # Immediate non-zero exit must surface an error instead of silently reporting launched.
+    class _DeadProc:
+        def wait(self, timeout=None):
+            return 2
+
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: _DeadProc())
+    fail_res = bridge.launch_runner("bogdy-v3")
+    assert fail_res["ok"] is False
+    assert "exited immediately (code 2)" in fail_res["error"]

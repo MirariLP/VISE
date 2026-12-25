@@ -395,12 +395,18 @@ def is_native_mode_dir(directory: Path) -> bool:
         return False
 
 
-def find_native_launcher(runner_dir: Path) -> Path | None:
-    """Return ``PLAY.cmd`` or ``START.cmd`` for a native-mode runner directory."""
+def find_launcher_script(runner_dir: Path) -> Path | None:
+    """Return ``PLAY.cmd`` or ``START.cmd`` for any runner directory (Bogdy, Native, etc.)."""
     directory = Path(runner_dir)
-    if not is_native_mode_dir(directory):
+    if not directory.is_dir():
         return None
-    search_dirs = [directory.parent, directory] if directory.name.lower() == "bin" else [directory, directory.parent]
+    search_dirs: list[Path] = [directory]
+    if is_native_mode_dir(directory):
+        search_dirs = (
+            [directory.parent, directory]
+            if directory.name.lower() == "bin"
+            else [directory, directory.parent]
+        )
     for folder in search_dirs:
         for name in ("PLAY.cmd", "START.cmd"):
             candidate = folder / name
@@ -410,6 +416,14 @@ def find_native_launcher(runner_dir: Path) -> Path | None:
             except OSError:
                 continue
     return None
+
+
+def find_native_launcher(runner_dir: Path) -> Path | None:
+    """Return ``PLAY.cmd`` or ``START.cmd`` for a native-mode runner directory."""
+    directory = Path(runner_dir)
+    if not is_native_mode_dir(directory):
+        return None
+    return find_launcher_script(directory)
 
 
 def read_game_dir_txt(runner_dir: Path) -> Path | None:
