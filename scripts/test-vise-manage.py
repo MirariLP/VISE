@@ -6319,5 +6319,206 @@ class VmodPackageTests(unittest.TestCase):
         self.assertIn("itself", self._text(result))
 
 
+class TestNewScaffolder(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _run_in(self, cwd: Path, *cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(CLI_PATH), *cli_args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_new_package_scaffold_and_manifest_schema(self) -> None:
+        out_dir = self.root / "neon_drift"
+        res = run_cli(
+            "new",
+            "neon_drift",
+            "--type",
+            "package",
+            "--out",
+            str(out_dir),
+            "--author",
+            "Leticia",
+            "--title",
+            "Neon Drift",
+            "--json",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["schema"], "vise.new.v1")
+        self.assertEqual(payload["id"], "neon_drift")
+        self.assertEqual(payload["title"], "Neon Drift")
+        self.assertEqual(payload["author"], "Leticia")
+        self.assertEqual(payload["type"], "package")
+        self.assertEqual(Path(payload["out_dir"]).resolve(), out_dir.resolve())
+
+        expected_files = {
+            ".github/workflows/mod-tests.yml",
+            ".vscode/settings.json",
+            "README.md",
+            "scripts/main.luau",
+            "tests/mod.test.luau",
+            "vise.mod.json",
+        }
+        self.assertEqual(set(payload["files"]), expected_files)
+        for rel in expected_files:
+            self.assertTrue((out_dir / rel).is_file(), f"missing {rel}")
+
+        # Verify vise.mod.json strictly satisfies core/include/vise/mod_package.hpp (vise.mod.v1)
+        manifest_path = out_dir / "vise.mod.json"
+        raw_manifest = manifest_path.read_bytes()
+        self.assertLessEqual(len(raw_manifest), 64 * 1024)
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+        self.assertEqual(manifest["schema"], "vise.mod.v1")
+        self.assertEqual(manifest["id"], "neon_drift")
+        self.assertEqual(manifest["name"], "Neon Drift")
+        self.assertEqual(manifest["author"], "Leticia")
+        self.assertEqual(manifest["entry"], "scripts/main.luau")
+        self.assertIsInstance(manifest["plugins"], list)
+        self.assertEqual(manifest["plugins"], [])
+        self.assertIsInstance(manifest["load_order"], int)
+        self.assertNotIsInstance(manifest["load_order"], bool)
+        self.assertTrue((out_dir / manifest["entry"]).is_file())
+
+        # Verify .vscode/settings.json is valid JSON and scripts/main.luau uses hot-reload & storage
+        vscode_settings = json.loads((out_dir / ".vscode/settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(vscode_settings["files.associations"]["*.luau"], "luau")
+
+        main_src = (out_dir / "scripts/main.luau").read_text(encoding="utf-8")
+        self.assertIn("vise.on_tick", main_src)
+        self.assertIn("vise.hot.take()", main_src)
+        self.assertIn("vise.hot.keep", main_src)
+        self.assertIn("vise.storage.get", main_src)
+        self.assertIn("vise.storage.set", main_src)
+        self.assertIn("vise.on_unload", main_src)
+
+        test_src = (out_dir / "tests/mod.test.luau").read_text(encoding="utf-8")
+        self.assertIn('require("vise_test")', test_src)
+
+        # Verify generated Luau script passes vise-manage validate --strict
+        val = run_cli("validate", str(out_dir / "scripts/main.luau"), "--strict")
+        self.assertEqual(val.returncode, 0, val.stdout + val.stderr)
+
+    def test_new_defaults_to_package_and_cwd_subdir(self) -> None:
+        res = self._run_in(self.root, "new", "starter-pack", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["type"], "package")
+        self.assertEqual(payload["title"], "Starter Pack")
+        self.assertEqual(payload["author"], "Author")
+        expected_dir = self.root / "starter-pack"
+        self.assertTrue((expected_dir / "vise.mod.json").is_file())
+        self.assertTrue((expected_dir / "scripts/main.luau").is_file())
+
+    def test_new_luau_scaffold(self) -> None:
+        out_dir = self.root / "quick_hud"
+        res = run_cli(
+            "new",
+            "quick_hud",
+            "--type",
+            "luau",
+            "--out",
+            str(out_dir),
+            "--json",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["schema"], "vise.new.v1")
+        self.assertEqual(payload["type"], "luau")
+        self.assertEqual(
+            set(payload["files"]),
+            {"quick_hud.luau", "tests/quick_hud.test.luau", "README.md"},
+        )
+        self.assertFalse((out_dir / "vise.mod.json").exists())
+        self.assertTrue((out_dir / "quick_hud.luau").is_file())
+        self.assertTrue((out_dir / "tests/quick_hud.test.luau").is_file())
+        val = run_cli("validate", str(out_dir / "quick_hud.luau"), "--strict")
+        self.assertEqual(val.returncode, 0, val.stdout + val.stderr)
+
+    def test_new_cpp_scaffold(self) -> None:
+        out_dir = self.root / "native_helper"
+        res = run_cli(
+            "new",
+            "native_helper",
+            "--type",
+            "cpp",
+            "--out",
+            str(out_dir),
+            "--author",
+            "Leticia",
+            "--title",
+            "Native Helper",
+            "--json",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["schema"], "vise.new.v1")
+        self.assertEqual(payload["type"], "cpp")
+        self.assertEqual(set(payload["files"]), {"CMakeLists.txt", "src/plugin.cpp", "README.md"})
+
+        cmake_text = (out_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("find_package(VISE CONFIG REQUIRED)", cmake_text)
+        self.assertIn("vise::sdk_cpp", cmake_text)
+        self.assertIn("cxx_std_20", cmake_text)
+
+        cpp_text = (out_dir / "src/plugin.cpp").read_text(encoding="utf-8")
+        self.assertIn("#include <vise.hpp>", cpp_text)
+        self.assertIn("#include <vise_builtins.hpp>", cpp_text)
+        self.assertIn("VISE_PLUGIN_ENTRY", cpp_text)
+        self.assertIn("VISE_PLUGIN_SHUTDOWN", cpp_text)
+        self.assertIn("Leticia", cpp_text)
+
+    def test_new_rejects_invalid_and_traversal_names(self) -> None:
+        bad_names = [
+            "",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "C:evil",
+            "CON",
+            "con",
+            "nul",
+            "com1",
+            "lpt9",
+            "MyMod",
+            "_leading",
+            "-leading",
+            "bad.dot",
+            "lib",
+            "examples",
+            "a" * 65,
+        ]
+        for bad in bad_names:
+            out_dir = self.root / f"out_{len(bad)}_{abs(hash(bad))}"
+            res = run_cli("new", "--out", str(out_dir), "--json", "--", bad)
+            self.assertNotEqual(res.returncode, 0, f"expected failure for name={bad!r}")
+            self.assertFalse(out_dir.exists(), f"should not create dir for name={bad!r}")
+            err_payload = json.loads(res.stdout)
+            self.assertIn("error", err_payload)
+
+    def test_new_refuses_non_empty_dir_without_force_and_allows_force(self) -> None:
+        out_dir = self.root / "existing_mod"
+        out_dir.mkdir()
+        sentinel = out_dir / "keep.txt"
+        sentinel.write_text("existing\n", encoding="utf-8")
+
+        refused = run_cli("new", "existing_mod", "--out", str(out_dir), "--json")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("not empty", json.loads(refused.stdout)["error"].lower())
+        self.assertFalse((out_dir / "vise.mod.json").exists())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "existing\n")
+
+        forced = run_cli("new", "existing_mod", "--out", str(out_dir), "--force", "--json")
+        self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+        self.assertTrue((out_dir / "vise.mod.json").is_file())
+        self.assertTrue((out_dir / "scripts/main.luau").is_file())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
