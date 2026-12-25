@@ -118,6 +118,21 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
     )
     set_tests_properties(vise.offline.luau_lib.gameplay_frameworks PROPERTIES TIMEOUT 60)
 
+    # scripts/examples/world_moods.luau with a stand-in menu bridge that takes clicks from the tests.
+    set(_vise_world_moods_dir "${CMAKE_CURRENT_BINARY_DIR}/world_moods")
+    file(COPY "${PROJECT_SOURCE_DIR}/tests/luau-lib/world_moods/" DESTINATION "${_vise_world_moods_dir}")
+    configure_file("${PROJECT_SOURCE_DIR}/scripts/examples/world_moods.luau"
+        "${_vise_world_moods_dir}/world_moods.luau" COPYONLY)
+    configure_file("${PROJECT_SOURCE_DIR}/scripts/lib/menu_bridge.luau"
+        "${_vise_world_moods_dir}/lib/menu_bridge_real.luau" COPYONLY)
+    add_test(
+        NAME vise.offline.luau_example.world_moods
+        COMMAND "$<TARGET_FILE:vise_mod_test>" "${_vise_world_moods_dir}"
+            --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
+            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+    )
+    set_tests_properties(vise.offline.luau_example.world_moods PROPERTIES TIMEOUT 60)
+
     add_test(
         NAME vise.offline.luau_lib.devbridge_shop
         COMMAND "$<TARGET_FILE:vise_mod_test>"
