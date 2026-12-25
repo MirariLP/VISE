@@ -3,6 +3,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -22,15 +23,29 @@ using Ctx = vise::core::PedSpawnCall;
 
 int g_request_calls = 0;
 uint64_t g_request_model = 0u;
+int g_loaded_calls = 0;
+uint64_t g_loaded_return = 0u;
 int g_create_calls = 0;
 uint64_t g_create_args[13]{};
 uint64_t g_create_result = 0x1234u;
+const char* g_last_fault_step = nullptr;
 
 void fake_request_model(Ctx* ctx)
 {
     ++g_request_calls;
     g_request_model = ctx->args[0];
     ctx->result[0] = 0u;
+}
+
+void fake_has_model_loaded(Ctx* ctx)
+{
+    ++g_loaded_calls;
+    ctx->result[0] = g_loaded_return;
+}
+
+void record_fault(const char* step, const void*, const vise::core::FaultReport&) noexcept
+{
+    g_last_fault_step = step;
 }
 
 void fake_create_ped(Ctx* ctx)
@@ -97,7 +112,10 @@ void reset_fakes()
 {
     g_request_calls = 0;
     g_request_model = 0u;
+    g_loaded_calls = 0;
+    g_loaded_return = 0u;
     g_create_calls = 0;
+    g_last_fault_step = nullptr;
     for (auto& arg : g_create_args)
         arg = 0u;
     g_create_result = 0x1234u;
@@ -540,6 +558,140 @@ void test_repeat_model_skips_request_model()
     CHECK(g_create_calls == 3);
 }
 
+void test_loaded_model_skips_request_model_and_re_requests_after_unload()
+{
+    reset_fakes();
+    vise::core::PedSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.has_model_loaded = reinterpret_cast<void*>(&fake_has_model_loaded);
+    native.game.create_ped = reinterpret_cast<void*>(&fake_create_ped);
+    native.thread_ready = &thread_ready;
+
+    // 8 distinct preloaded models (beyond the old 4-entry hot_models ring):
+    // HAS_MODEL_LOADED returning a non-zero low byte must skip REQUEST_MODEL
+    // for every single one, even with dirty upper bits in the result cell.
+    g_loaded_return = 0xDEADBEEF00000001ull;
+    for (uint64_t i = 0u; i < 8u; ++i) {
+        auto ctx = valid_call(0x5000u + i, 1.0f, 2.0f, 3.0f, 0.0f);
+        CHECK(vise::core::ped_spawn_native(&native, ctx) == VISE_OK);
+        CHECK(ctx.return_i32() == 1);
+    }
+    CHECK(g_loaded_calls == 8);
+    CHECK(g_request_calls == 0);
+    CHECK(g_create_calls == 8);
+
+    // Unloaded model (zero low byte even with dirty upper bits): requests once,
+    // suppresses duplicate REQUEST_MODEL while still loading.
+    g_loaded_return = 0xCAFEBABE00000000ull;
+    auto cold1 = valid_call(0x7777u, 1.0f, 2.0f, 3.0f, 0.0f);
+    auto cold2 = valid_call(0x7777u, 4.0f, 5.0f, 6.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, cold1) == VISE_OK);
+    CHECK(vise::core::ped_spawn_native(&native, cold2) == VISE_OK);
+    CHECK(g_request_calls == 1);
+    CHECK(g_request_model == 0x7777u);
+
+    // Once loaded, HAS_MODEL_LOADED clears the pending hot_models slot.
+    g_loaded_return = 1u;
+    auto ready = valid_call(0x7777u, 7.0f, 8.0f, 9.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, ready) == VISE_OK);
+    CHECK(g_request_calls == 1);
+
+    // If the game later evicts the model after SET_MODEL_AS_NO_LONGER_NEEDED,
+    // a subsequent unpreloaded spawn re-requests it instead of skipping forever.
+    g_loaded_return = 0u;
+    auto evicted = valid_call(0x7777u, 10.0f, 11.0f, 12.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, evicted) == VISE_OK);
+    CHECK(g_request_calls == 2);
+}
+
+void test_has_model_loaded_fault_disables_native()
+{
+    reset_fakes();
+    vise::core::PedSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.has_model_loaded = reinterpret_cast<void*>(&fault_handler);
+    native.game.create_ped = reinterpret_cast<void*>(&fake_create_ped);
+    native.thread_ready = &thread_ready;
+    native.on_fault = &record_fault;
+
+    auto ctx = valid_call(0x42u, 1.0f, 2.0f, 3.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, ctx) == VISE_ERR_INTERNAL);
+    CHECK(native.disabled.load());
+    CHECK(g_last_fault_step != nullptr);
+    CHECK(std::strcmp(g_last_fault_step, "has_model_loaded") == 0);
+    CHECK(g_request_calls == 0);
+    CHECK(g_create_calls == 0);
+}
+
+void test_single_collector_and_thread_probe_when_pending_and_eager_poll()
+{
+    reset_fakes();
+    static int thread_calls = 0;
+    static int collector_calls = 0;
+    static int unpin_calls = 0;
+    static uint32_t next_handle = 1u;
+    static bool finished_flag = false;
+    thread_calls = 0;
+    collector_calls = 0;
+    unpin_calls = 0;
+    next_handle = 1u;
+    finished_flag = false;
+
+    vise::core::NativeRegistry registry;
+    CHECK(registry.register_native(0x84FAC91ED5FE7B56ull, &fake_variant_native) == VISE_OK);
+
+    vise::core::PedSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.has_model_loaded = reinterpret_cast<void*>(&fake_has_model_loaded);
+    native.natives = &registry;
+    native.find_ped_task_token = &fake_find_token;
+    native.thread_ready = []() noexcept {
+        ++thread_calls;
+        return true;
+    };
+    native.collector = []() noexcept -> uintptr_t {
+        ++collector_calls;
+        return 0x1000u;
+    };
+    native.finished = [](uintptr_t, uint32_t) noexcept { return finished_flag; };
+    native.pin_task = [](void* holder, void* task) {
+        fake_pin_task(holder, task);
+        *static_cast<uint32_t*>(holder) = next_handle++;
+    };
+    native.unpin_task = [](void* holder, void*) {
+        ++unpin_calls;
+        *static_cast<uint32_t*>(holder) = 0u;
+    };
+
+    // Eager poll registration keeps NativeRegistry immutable on the first spawn.
+    CHECK(vise::core::register_ped_spawn_poll(registry, native) == VISE_OK);
+    CHECK(native.poll_registered);
+    const std::size_t count_before = registry.count();
+
+    g_loaded_return = 1u;
+    auto first = valid_call(0x111u, 1.0f, 2.0f, 3.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, first) == VISE_OK);
+    CHECK(first.return_i32() == 1);
+    CHECK(registry.count() == count_before);
+    CHECK(native.pending.load() == 1u);
+    CHECK(thread_calls == 1);
+    CHECK(collector_calls == 1);
+
+    // With pending == 1 and the prior task finished, the next spawn must collect
+    // and unpin it while invoking thread_ready() and collector() only ONCE each.
+    thread_calls = 0;
+    collector_calls = 0;
+    finished_flag = true;
+    auto second = valid_call(0x222u, 4.0f, 5.0f, 6.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, second) == VISE_OK);
+    CHECK(second.return_i32() == 1);
+    CHECK(unpin_calls == 1);
+    CHECK(native.pending.load() == 1u);
+    CHECK(thread_calls == 1);
+    CHECK(collector_calls == 1);
+    CHECK(g_request_calls == 0);
+}
+
 } // namespace
 
 int main()
@@ -560,6 +712,9 @@ int main()
     test_ticket_ring_wraps_and_drops_the_oldest();
     test_failed_spawn_and_unknown_id_poll_as_zero();
     test_repeat_model_skips_request_model();
+    test_loaded_model_skips_request_model_and_re_requests_after_unload();
+    test_has_model_loaded_fault_disables_native();
+    test_single_collector_and_thread_probe_when_pending_and_eager_poll();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

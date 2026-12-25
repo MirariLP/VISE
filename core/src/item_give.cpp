@@ -38,15 +38,9 @@ bool pin_task_guarded(ItemGiveNative& native, ItemGiveNative::Holder& holder,
     return true;
 }
 
-} // namespace
-
-void collect_item_tasks(ItemGiveNative& native) noexcept
+void collect_item_tasks_with_owner(ItemGiveNative& native, uintptr_t owner) noexcept
 {
-    if (!native.pending.load(std::memory_order_acquire) || !native.thread_ready ||
-        !native.thread_ready() || !native.collector || !native.finished || !native.unpin_task)
-        return;
-    const auto owner = native.collector();
-    if (!owner)
+    if (!owner || !native.finished || !native.unpin_task)
         return;
     for (auto& holder : native.holders) {
         if (holder.collector != owner || !native.finished(owner, holder.words[0]))
@@ -66,6 +60,16 @@ void collect_item_tasks(ItemGiveNative& native) noexcept
         holder = {};
         native.pending.fetch_sub(1u, std::memory_order_release);
     }
+}
+
+} // namespace
+
+void collect_item_tasks(ItemGiveNative& native) noexcept
+{
+    if (!native.pending.load(std::memory_order_acquire) || !native.thread_ready ||
+        !native.thread_ready() || !native.collector || !native.finished || !native.unpin_task)
+        return;
+    collect_item_tasks_with_owner(native, native.collector());
 }
 
 vise_status_t item_give_native(void* user, NativeCallContext& ctx) noexcept
@@ -97,11 +101,12 @@ vise_status_t item_give_native(void* user, NativeCallContext& ctx) noexcept
     constexpr uint64_t kFitCells[4] = {0u, 1u | (1ull << 32u), 1u | (2ull << 32u), 2u};
     const uint64_t fit_cell = kFitCells[fit];
 
-    collect_item_tasks(native);
+    const auto owner = native.collector ? native.collector() : 0u;
+    if (owner != 0u && native.pending.load(std::memory_order_acquire) != 0u)
+        collect_item_tasks_with_owner(native, owner);
     if (native.stopping.load(std::memory_order_acquire) ||
         native.disabled.load(std::memory_order_acquire))
         return VISE_ERR_UNAVAILABLE;
-    const auto owner = native.collector ? native.collector() : 0u;
     if (!owner || !native.finished || !native.pin_task || !native.unpin_task)
         return VISE_ERR_UNAVAILABLE;
 

@@ -93,6 +93,14 @@ void remember_model(PedSpawnNative& native, uint64_t model) noexcept
     native.hot_cursor = static_cast<uint8_t>((native.hot_cursor + 1u) % native.hot_models.size());
 }
 
+void forget_model(PedSpawnNative& native, uint64_t model) noexcept
+{
+    for (uint64_t& cached : native.hot_models) {
+        if (cached == model)
+            cached = 0u;
+    }
+}
+
 PedSpawnNative::Holder* claim_holder(PedSpawnNative& native, uintptr_t owner) noexcept
 {
     const std::size_t count = native.holders.size();
@@ -123,7 +131,7 @@ bool call_handler(const PedSpawnNative& native, const char* step, void* handler,
     if (!handler || count > kMaxArgs || (count > 0u && !args))
         return false;
     alignas(32) uint64_t arg_cells[kMaxArgs]{};
-    alignas(32) uint64_t result_cells[4]{};
+    alignas(32) uint64_t result_cells[16]{};
     for (uint32_t i = 0u; i < count; ++i)
         arg_cells[i] = args[i];
 
@@ -140,6 +148,67 @@ bool call_handler(const PedSpawnNative& native, const char* step, void* handler,
     if (result)
         *result = result_cells[0];
     return true;
+}
+
+bool ensure_model_requested(PedSpawnNative& native, uint64_t model) noexcept
+{
+    uint64_t request_args[1]{model};
+    if (native.game.has_model_loaded) {
+        uint64_t loaded = 0u;
+        if (!call_handler(native, "has_model_loaded", native.game.has_model_loaded,
+                          request_args, 1u, &loaded)) {
+            native.disabled.store(true, std::memory_order_release);
+            return false;
+        }
+        if ((loaded & 0xFFu) != 0u) {
+            // Model is already resident (e.g. caller preloaded it): skip REQUEST_MODEL
+            // so we never contend on the game's streaming queue, and clear any pending
+            // hot_models entry so a later unload + unpreloaded spawn still re-requests.
+            forget_model(native, model);
+            return true;
+        }
+    }
+    if (model_is_hot(native, model))
+        return true;
+    if (!call_handler(native, "request_model", native.game.request_model,
+                      request_args, 1u, nullptr)) {
+        native.disabled.store(true, std::memory_order_release);
+        return false;
+    }
+    remember_model(native, model);
+    return true;
+}
+
+void collect_ped_tasks_with_owner(PedSpawnNative& native, uintptr_t owner) noexcept
+{
+    if (!owner || !native.finished || !native.unpin_task)
+        return;
+    uint32_t mask = native.live_mask;
+    while (mask != 0u) {
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+        mask &= mask - 1u;
+        if (bit >= native.holders.size())
+            break;
+        auto& holder = native.holders[bit];
+        if (holder.collector != owner || !native.finished(owner, holder.words[0]))
+            continue;
+        // The title's holder destructor takes the thread lock, reads the GC
+        // flag and releases the handle through the collector's own table.
+        PinCall call{native.unpin_task, holder.words.data(), nullptr};
+        const auto report = invoke_guarded(pin_thunk, &call);
+        native.live_mask &= ~(uint32_t{1} << bit);
+        if (report.faulted) {
+            // A fault after release is ambiguous. Never free that handle twice.
+            holder.collector = 0u;
+            native.pending.fetch_sub(1u, std::memory_order_release);
+            native.disabled.store(true, std::memory_order_release);
+            if (native.on_fault)
+                native.on_fault("unpin_task", reinterpret_cast<const void*>(native.unpin_task), report);
+            return;
+        }
+        holder = {};
+        native.pending.fetch_sub(1u, std::memory_order_release);
+    }
 }
 
 void note_spawn_result(PedSpawnNative& native, NativeCallContext& ctx, bool queued) noexcept
@@ -322,35 +391,7 @@ void collect_ped_tasks(PedSpawnNative& native) noexcept
     if (!native.pending.load(std::memory_order_acquire) || !native.thread_ready ||
         !native.thread_ready() || !native.collector || !native.finished || !native.unpin_task)
         return;
-    const auto owner = native.collector();
-    if (!owner)
-        return;
-    uint32_t mask = native.live_mask;
-    while (mask != 0u) {
-        const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
-        mask &= mask - 1u;
-        if (bit >= native.holders.size())
-            break;
-        auto& holder = native.holders[bit];
-        if (holder.collector != owner || !native.finished(owner, holder.words[0]))
-            continue;
-        // The title's holder destructor takes the thread lock, reads the GC
-        // flag and releases the handle through the collector's own table.
-        PinCall call{native.unpin_task, holder.words.data(), nullptr};
-        const auto report = invoke_guarded(pin_thunk, &call);
-        native.live_mask &= ~(uint32_t{1} << bit);
-        if (report.faulted) {
-            // A fault after release is ambiguous. Never free that handle twice.
-            holder.collector = 0u;
-            native.pending.fetch_sub(1u, std::memory_order_release);
-            native.disabled.store(true, std::memory_order_release);
-            if (native.on_fault)
-                native.on_fault("unpin_task", reinterpret_cast<const void*>(native.unpin_task), report);
-            return;
-        }
-        holder = {};
-        native.pending.fetch_sub(1u, std::memory_order_release);
-    }
+    collect_ped_tasks_with_owner(native, native.collector());
 }
 
 vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
@@ -408,11 +449,12 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
         }
     }
 
-    collect_ped_tasks(native);
-    if (native.stopping.load(std::memory_order_acquire) || native.disabled.load(std::memory_order_acquire))
+    if (native.unpin_task && (!native.finished || !native.pin_task))
         return VISE_ERR_UNAVAILABLE;
     const auto owner = native.collector ? native.collector() : 0u;
-    if (native.unpin_task && (!native.finished || !native.pin_task))
+    if (owner != 0u && native.pending.load(std::memory_order_acquire) != 0u)
+        collect_ped_tasks_with_owner(native, owner);
+    if (native.stopping.load(std::memory_order_acquire) || native.disabled.load(std::memory_order_acquire))
         return VISE_ERR_UNAVAILABLE;
     // Collector discovery can span script visits on an unresolved TLS slot.
     // Wait for a tracked holder before submitting a production async task.
@@ -446,17 +488,10 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
         }
     }
 
-    // Ask streaming to bring the model in once. A model already requested on
-    // this native is still spawned; repeating REQUEST_MODEL is the hitch.
-    if (!model_is_hot(native, model)) {
-        uint64_t request_args[1]{model};
-        if (!call_handler(native, "request_model", native.game.request_model,
-                          request_args, 1u, nullptr)) {
-            native.disabled.store(true, std::memory_order_release);
-            return VISE_ERR_INTERNAL;
-        }
-        remember_model(native, model);
-    }
+    // Skip STREAMING::REQUEST_MODEL when the model is already loaded (or
+    // recently requested while streaming) to avoid streaming-lock stalls.
+    if (!ensure_model_requested(native, model))
+        return VISE_ERR_INTERNAL;
 
     // Production path: go through the game's native dispatcher with the variant
     // native and the current script program's ped task token. The direct

@@ -118,26 +118,37 @@ struct ScriptTaskTokenCache {
     static_assert(Capacity > 0u);
     std::array<ScriptTaskScan, Capacity> entries{};
     std::size_t cursor = 0u;
+    std::size_t last_index = 0u;
 
     void clear() noexcept
     {
         entries.fill({});
         cursor = 0u;
+        last_index = 0u;
     }
 
     ScriptTaskScan& lookup(uintptr_t program, uintptr_t table, uint32_t count) noexcept
     {
-        for (auto& entry : entries) {
-            if (entry.program == program) {
+        if (entries[last_index].program == program && program != 0u) {
+            auto& entry = entries[last_index];
+            if (entry.table != table || entry.range_count != count)
+                entry = {program, table, count};
+            return entry;
+        }
+        for (std::size_t i = 0u; i < Capacity; ++i) {
+            if (entries[i].program == program) {
+                auto& entry = entries[i];
                 if (entry.table != table || entry.range_count != count)
                     entry = {program, table, count};
+                last_index = i;
                 return entry;
             }
         }
-        auto& entry = entries[cursor];
+        const std::size_t slot = cursor;
         cursor = (cursor + 1u) % Capacity;
-        entry = {program, table, count};
-        return entry;
+        last_index = slot;
+        entries[slot] = {program, table, count};
+        return entries[slot];
     }
 };
 

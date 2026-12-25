@@ -278,6 +278,66 @@ void test_memory_region_cache()
     CHECK(queries == 6); // An unreadable region does not poison later reads.
 }
 
+void test_memory_region_cache_lru_preserves_hot_regions_and_deduplicates()
+{
+    vise::core::ScriptMemoryCache<4u> cache{};
+    int hot_queries = 0;
+    int total_queries = 0;
+    bool exec_upgraded = false;
+    auto query = [&](uintptr_t addr, vise::core::ScriptMemoryRegion& region) noexcept {
+        ++total_queries;
+        const uintptr_t base = addr & ~uintptr_t{0xFFFu};
+        if (base == 0x10000u)
+            ++hot_queries;
+        region = {base, base + 0x1000u, true, exec_upgraded};
+        return true;
+    };
+
+    // Seed one hot region (0x10000) plus 3 others, then churn 10 transient
+    // regions while touching 0x10000 on every step. LRU must never evict it.
+    CHECK(cache.contains(0x10100u, 8u, false, query));
+    CHECK(hot_queries == 1);
+    for (uintptr_t page = 1u; page <= 12u; ++page) {
+        CHECK(cache.contains(0x10000u + page * 0x1000u, 8u, false, query));
+        CHECK(cache.contains(0x10200u, 8u, false, query));
+    }
+    CHECK(hot_queries == 1);
+
+    // Re-querying the same [base, end) with upgraded executable permission updates
+    // in place instead of consuming a duplicate cache slot.
+    exec_upgraded = true;
+    const int before_upgrade = total_queries;
+    CHECK(cache.contains(0x10100u, 1u, true, query));
+    CHECK(total_queries == before_upgrade + 1);
+    CHECK(cache.contains(0x10100u, 1u, true, query));
+    CHECK(total_queries == before_upgrade + 1);
+    int matches_for_hot = 0;
+    for (const auto& entry : cache.regions) {
+        if (entry.base == 0x10000u)
+            ++matches_for_hot;
+    }
+    CHECK(matches_for_hot == 1);
+}
+
+void test_task_token_cache_mru_lookup()
+{
+    vise::core::ScriptTaskTokenCache<4u> cache{};
+    auto& first = cache.lookup(0x10000u, 0x20000u, 1u);
+    first.matches[0] = {42u, 0u};
+    auto& second = cache.lookup(0x30000u, 0x40000u, 2u);
+    second.matches[0] = {99u, 0u};
+    CHECK(&cache.lookup(0x30000u, 0x40000u, 2u) == &second);
+    CHECK(cache.lookup(0x30000u, 0x40000u, 2u).matches[0].token == 99u);
+    CHECK(&cache.lookup(0x10000u, 0x20000u, 1u) == &first);
+    CHECK(cache.lookup(0x10000u, 0x20000u, 1u).matches[0].token == 42u);
+    // Changing table pointer invalidates via the MRU slot too.
+    auto& reset = cache.lookup(0x10000u, 0x25000u, 1u);
+    CHECK(&reset == &first);
+    CHECK(reset.matches[0].token == 0u);
+    cache.clear();
+    CHECK(cache.last_index == 0u);
+}
+
 void test_readable_span_reuses_and_refreshes_frontier()
 {
     vise::core::ScriptMemoryCache<4u> cache{};
@@ -376,6 +436,8 @@ int main()
     test_incremental_token_discovery_and_validation();
     test_query_deferral_and_range_budget();
     test_memory_region_cache();
+    test_memory_region_cache_lru_preserves_hot_regions_and_deduplicates();
+    test_task_token_cache_mru_lookup();
     test_readable_span_reuses_and_refreshes_frontier();
 #if defined(_WIN32) && defined(_MSC_VER)
     test_cached_page_protection_change();

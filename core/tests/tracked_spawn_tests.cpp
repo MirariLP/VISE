@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 
 namespace {
@@ -51,6 +52,9 @@ struct FakeGameEnv {
     uint32_t object_token = 0x303u;
     uint32_t next_strong = 100u;
     uint32_t request_model_calls = 0u;
+    uint32_t has_model_loaded_calls = 0u;
+    uint64_t has_model_loaded_return = 0u;
+    uint32_t collector_calls = 0u;
     uint64_t last_requested_model = 0u;
     uint64_t last_ped_model = 0u;
     uint64_t last_vehicle_model = 0u;
@@ -68,7 +72,13 @@ struct FakeGameEnv {
 FakeGameEnv* g_env = nullptr;
 
 bool fake_thread_ready() noexcept { return g_env && g_env->on_script_thread; }
-uintptr_t fake_collector() noexcept { return g_env ? g_env->collector_owner : 0u; }
+uintptr_t fake_collector() noexcept
+{
+    if (!g_env)
+        return 0u;
+    ++g_env->collector_calls;
+    return g_env->collector_owner;
+}
 uint32_t fake_ped_token() noexcept { return g_env ? g_env->ped_token : 0u; }
 uint32_t fake_vehicle_token() noexcept { return g_env ? g_env->vehicle_token : 0u; }
 uint32_t fake_object_token() noexcept { return g_env ? g_env->object_token : 0u; }
@@ -79,6 +89,20 @@ void fake_request_model(vise::core::TrackedSpawnCall* call)
         return;
     ++g_env->request_model_calls;
     g_env->last_requested_model = call->args[0];
+}
+
+void fake_has_model_loaded(vise::core::TrackedSpawnCall* call)
+{
+    if (!g_env || !call || call->arg_count < 1 || !call->result)
+        return;
+    ++g_env->has_model_loaded_calls;
+    call->result[0] = g_env->has_model_loaded_return;
+}
+
+void fault_has_model_loaded(vise::core::TrackedSpawnCall*)
+{
+    const volatile uintptr_t addr = 0x40u;
+    *reinterpret_cast<volatile int*>(addr) = 1;
 }
 
 void fake_pin_task(void* holder, void* task)
@@ -439,6 +463,59 @@ void test_script_thread_only_interceptor_and_stopping()
     CHECK(state.pending.load() == 0u);
 }
 
+void test_loaded_model_skips_request_and_single_collector_lookup()
+{
+    FakeGameEnv env{};
+    vise::core::NativeRegistry registry{};
+    vise::core::TrackedSpawnNative state{};
+    setup_fixture(env, registry, state);
+    state.has_model_loaded = reinterpret_cast<void*>(&fake_has_model_loaded);
+
+    // Preloaded models across 8 distinct hashes skip STREAMING::REQUEST_MODEL.
+    env.has_model_loaded_return = 0x12340001ull;
+    for (uint64_t i = 0u; i < 8u; ++i) {
+        env.collector_calls = 0u;
+        const uint32_t id = submit_ped(registry, 0x8000ull + i, 1.0f, 2.0f, 3.0f, 0.0f);
+        CHECK(id != 0u);
+        // Even with prior tasks pending, prepare_tracked_submit calls collector() once.
+        CHECK(env.collector_calls == 1u);
+    }
+    CHECK(env.has_model_loaded_calls == 8u);
+    CHECK(env.request_model_calls == 0u);
+
+    // Unloaded model requests once, skips duplicate while still loading, then
+    // forgets once loaded so a later unload re-requests it.
+    env.has_model_loaded_return = 0xABCD0000ull;
+    CHECK(submit_vehicle(registry, 0x9001ull, 1.0f, 2.0f, 3.0f, 0.0f) != 0u);
+    CHECK(submit_vehicle(registry, 0x9001ull, 2.0f, 3.0f, 4.0f, 0.0f) != 0u);
+    CHECK(env.request_model_calls == 1u);
+
+    env.has_model_loaded_return = 1u;
+    CHECK(submit_object(registry, 0x9001ull, 3.0f, 4.0f, 5.0f, true) != 0u);
+    CHECK(env.request_model_calls == 1u);
+
+    env.has_model_loaded_return = 0u;
+    CHECK(submit_object(registry, 0x9001ull, 4.0f, 5.0f, 6.0f, true) != 0u);
+    CHECK(env.request_model_calls == 2u);
+
+    // Faulting has_model_loaded disables tracked spawns cleanly.
+    static const char* fault_step = nullptr;
+    fault_step = nullptr;
+    state.has_model_loaded = reinterpret_cast<void*>(&fault_has_model_loaded);
+    state.on_fault = [](const char* step, const void*, const vise::core::FaultReport&) noexcept {
+        fault_step = step;
+    };
+    vise::core::NativeCallContext bad{};
+    bad.push_u64(0x9999ull);
+    bad.push_u64(pack_xy(1.0f, 2.0f));
+    bad.push_u64(pack_z(3.0f));
+    bad.push_f32(0.0f);
+    CHECK(registry.invoke(vise::core::tracked_ped_spawn_native_hash, bad) == VISE_ERR_INTERNAL);
+    CHECK(state.disabled.load());
+    CHECK(fault_step != nullptr);
+    CHECK(std::strcmp(fault_step, "has_model_loaded") == 0);
+}
+
 } // namespace
 
 int main()
@@ -447,6 +524,7 @@ int main()
     test_release_while_pending_keeps_pin_until_game_finishes();
     test_ids_never_reused_while_held_and_capacity_refuses();
     test_script_thread_only_interceptor_and_stopping();
+    test_loaded_model_skips_request_and_single_collector_lookup();
     if (g_failures != 0) {
         std::fprintf(stderr, "tracked_spawn_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;

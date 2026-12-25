@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace vise::core {
 
@@ -34,6 +35,8 @@ struct ScriptMemoryCache {
     };
 
     std::array<ScriptMemoryRegion, Capacity> regions{};
+    std::array<uint64_t, Capacity> last_used{};
+    uint64_t access_clock = 0u;
     std::size_t cursor = 0u;
     std::array<SpanHint, 4u> spans{};
     std::size_t span_cursor = 0u;
@@ -41,9 +44,52 @@ struct ScriptMemoryCache {
     void clear() noexcept
     {
         regions.fill({});
+        last_used.fill(0u);
+        access_clock = 0u;
         cursor = 0u;
         spans.fill({});
         span_cursor = 0u;
+    }
+
+    void touch(std::size_t index) noexcept
+    {
+        const uint64_t stamp = ++access_clock;
+        last_used[index] = stamp;
+        if (index > 0u) {
+            const std::size_t promoted = index >> 1u;
+            std::swap(regions[index], regions[promoted]);
+            std::swap(last_used[index], last_used[promoted]);
+        }
+    }
+
+    void store_region(const ScriptMemoryRegion& region) noexcept
+    {
+        if (region.base != 0u) {
+            for (std::size_t i = 0u; i < Capacity; ++i) {
+                if (regions[i].base == region.base && regions[i].end == region.end) {
+                    regions[i] = region;
+                    touch(i);
+                    return;
+                }
+            }
+        }
+        std::size_t victim = 0u;
+        uint64_t oldest = last_used[0];
+        if (regions[0].base != 0u) {
+            for (std::size_t i = 1u; i < Capacity; ++i) {
+                if (regions[i].base == 0u) {
+                    victim = i;
+                    break;
+                }
+                if (last_used[i] < oldest) {
+                    oldest = last_used[i];
+                    victim = i;
+                }
+            }
+        }
+        regions[victim] = region;
+        last_used[victim] = ++access_clock;
+        cursor = (victim + 1u) % Capacity;
     }
 
     template <typename Query>
@@ -57,15 +103,16 @@ struct ScriptMemoryCache {
             return address >= region.base && end <= region.end &&
                    (executable ? region.executable : region.readable);
         };
-        for (const auto& region : regions) {
-            if (permits(region))
+        for (std::size_t i = 0u; i < regions.size(); ++i) {
+            if (permits(regions[i])) {
+                touch(i);
                 return true;
+            }
         }
         ScriptMemoryRegion region{};
         if (!query(address, region) || !permits(region))
             return false;
-        regions[cursor] = region;
-        cursor = (cursor + 1u) % regions.size();
+        store_region(region);
         return true;
     }
 
@@ -88,9 +135,11 @@ struct ScriptMemoryCache {
             while (at < end) {
                 ScriptMemoryRegion region{};
                 bool found = false;
-                for (const auto& cached : regions) {
+                for (std::size_t i = 0u; i < regions.size(); ++i) {
+                    const auto& cached = regions[i];
                     if (cached.readable && at >= cached.base && at < cached.end) {
                         region = cached;
+                        touch(i);
                         found = true;
                         break;
                     }
@@ -99,8 +148,7 @@ struct ScriptMemoryCache {
                     ScriptMemoryRegion probed{};
                     if (!query(at, probed) || !probed.readable || at < probed.base || at >= probed.end)
                         break;
-                    regions[cursor] = probed;
-                    cursor = (cursor + 1u) % regions.size();
+                    store_region(probed);
                     region = probed;
                 }
                 if (region.allocation != 0u) {

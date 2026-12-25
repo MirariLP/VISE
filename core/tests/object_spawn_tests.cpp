@@ -26,6 +26,9 @@ using Ctx = vise::core::ObjectSpawnCall;
 
 int g_request_calls = 0;
 uint64_t g_request_model = 0u;
+int g_loaded_calls = 0;
+uint64_t g_loaded_return = 0u;
+int g_collector_calls = 0;
 int g_create_calls = 0;
 uint64_t g_create_args[11]{};
 uint64_t g_create_result = 0x28400000u;
@@ -45,6 +48,12 @@ void fake_request_model(Ctx* ctx)
     ++g_request_calls;
     g_request_model = ctx->args[0];
     ctx->result[0] = 0u;
+}
+
+void fake_has_model_loaded(Ctx* ctx)
+{
+    ++g_loaded_calls;
+    ctx->result[0] = g_loaded_return;
 }
 
 void fake_create_object(Ctx* ctx)
@@ -132,6 +141,7 @@ bool thread_not_ready() noexcept
 
 uintptr_t fake_collector() noexcept
 {
+    ++g_collector_calls;
     return g_collector_owner;
 }
 
@@ -153,6 +163,9 @@ void reset_fakes()
 {
     g_request_calls = 0;
     g_request_model = 0u;
+    g_loaded_calls = 0;
+    g_loaded_return = 0u;
+    g_collector_calls = 0;
     g_create_calls = 0;
     for (auto& arg : g_create_args)
         arg = 0u;
@@ -646,6 +659,33 @@ void test_object_request_poll_and_unknown_id()
     CHECK(g_request_calls == requests_before);
 }
 
+void test_loaded_model_skips_request_and_single_collector_lookup()
+{
+    reset_fakes();
+    g_pin_write_handle = true;
+    g_loaded_return = 1u;
+
+    vise::core::ObjectSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.has_model_loaded = reinterpret_cast<void*>(&fake_has_model_loaded);
+    native.game.create_object = reinterpret_cast<void*>(&fake_create_object);
+    native.thread_ready = &thread_ready;
+    native.collector = &fake_collector;
+    native.finished = &fake_finished;
+    native.pin_task = &fake_pin_task;
+    native.unpin_task = &fake_unpin_task;
+
+    for (uint64_t i = 0u; i < 6u; ++i) {
+        g_collector_calls = 0;
+        auto ctx = make_call_4(0x6000u + i, 1.0f, 2.0f, 3.0f, true);
+        CHECK(vise::core::object_spawn_native(&native, ctx) == VISE_OK);
+        CHECK(ctx.return_i32() == 1);
+        CHECK(g_collector_calls == 1);
+    }
+    CHECK(g_loaded_calls == 6);
+    CHECK(g_request_calls == 0);
+}
+
 } // namespace
 
 int main()
@@ -661,6 +701,7 @@ int main()
     test_faults_disable_native();
     test_refuses_off_thread_and_null_or_missing_handlers();
     test_object_request_poll_and_unknown_id();
+    test_loaded_model_skips_request_and_single_collector_lookup();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

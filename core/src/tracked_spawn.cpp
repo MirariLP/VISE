@@ -70,12 +70,40 @@ void remember_model(TrackedSpawnNative& native, uint64_t model) noexcept
     native.hot_cursor = static_cast<uint8_t>((native.hot_cursor + 1u) % native.hot_models.size());
 }
 
+void forget_model(TrackedSpawnNative& native, uint64_t model) noexcept
+{
+    for (uint64_t& cached : native.hot_models) {
+        if (cached == model)
+            cached = 0u;
+    }
+}
+
 bool request_model_if_needed(TrackedSpawnNative& native, uint64_t model) noexcept
 {
-    if (!native.request_model || model_is_hot(native, model))
+    if (!native.request_model)
         return true;
     alignas(32) uint64_t arg_cells[4]{model, 0u, 0u, 0u};
-    alignas(32) uint64_t result_cells[4]{};
+    alignas(32) uint64_t result_cells[16]{};
+    if (native.has_model_loaded) {
+        HandlerCall loaded_call{
+            reinterpret_cast<GameNativeHandler>(native.has_model_loaded),
+            TrackedSpawnCall{arg_cells, result_cells, 1, 0},
+        };
+        const FaultReport report = invoke_guarded(call_handler_thunk, &loaded_call);
+        if (report.faulted) {
+            if (native.on_fault)
+                native.on_fault("has_model_loaded", native.has_model_loaded, report);
+            native.disabled.store(true, std::memory_order_release);
+            return false;
+        }
+        if ((result_cells[0] & 0xFFu) != 0u) {
+            forget_model(native, model);
+            return true;
+        }
+        result_cells[0] = 0u;
+    }
+    if (model_is_hot(native, model))
+        return true;
     HandlerCall call{
         reinterpret_cast<GameNativeHandler>(native.request_model),
         TrackedSpawnCall{arg_cells, result_cells, 1, 0},
@@ -89,6 +117,63 @@ bool request_model_if_needed(TrackedSpawnNative& native, uint64_t model) noexcep
     }
     remember_model(native, model);
     return true;
+}
+
+void collect_tracked_spawns_with_owner(TrackedSpawnNative& native, uintptr_t owner) noexcept
+{
+    if (owner == 0u || native.live_mask == 0u || !native.probe_task)
+        return;
+
+    uint64_t mask = native.live_mask;
+    while (mask != 0u) {
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+        mask &= mask - 1u;
+        if (bit >= native.slots.size())
+            break;
+        auto& slot = native.slots[bit];
+        if (!slot.occupied || slot.collector != owner)
+            continue;
+
+        TrackedSpawnTaskProbe probe{};
+        if (!native.probe_task(owner, slot.holder_words[0], probe) || !probe.finished)
+            continue;
+
+        bool unpin_faulted = false;
+        if (slot.pinned && native.unpin_task) {
+            PinCall call{native.unpin_task, slot.holder_words.data(), nullptr};
+            const FaultReport report = invoke_guarded(pin_thunk, &call);
+            if (report.faulted) {
+                unpin_faulted = true;
+                native.disabled.store(true, std::memory_order_release);
+                if (native.on_fault) {
+                    native.on_fault("unpin_task",
+                                    reinterpret_cast<const void*>(native.unpin_task), report);
+                }
+            }
+        }
+
+        native.live_mask &= ~(uint64_t{1} << bit);
+        native.pending.fetch_sub(1u, std::memory_order_release);
+        slot.pinned = false;
+        slot.collector = 0u;
+        slot.holder_words = {};
+
+        if (slot.detached) {
+            slot = {};
+        } else if (!unpin_faulted && probe.succeeded &&
+                   (probe.handle_lo != 0u || probe.handle_hi != 0u)) {
+            slot.state = TrackedSpawnState::ready;
+            slot.handle_lo = probe.handle_lo;
+            slot.handle_hi = probe.handle_hi;
+        } else {
+            slot.state = TrackedSpawnState::failed;
+            slot.handle_lo = 0u;
+            slot.handle_hi = 0u;
+        }
+
+        if (unpin_faulted)
+            return;
+    }
 }
 
 bool id_in_use(const TrackedSpawnNative& native, uint32_t id) noexcept
@@ -177,13 +262,21 @@ bool pin_slot_task(TrackedSpawnNative& native, std::size_t slot_index, uintptr_t
 bool prepare_tracked_submit(TrackedSpawnNative& native, std::size_t& out_slot_index,
                             uintptr_t& out_owner) noexcept
 {
-    collect_tracked_spawns(native);
     if (native.stopping.load(std::memory_order_acquire) ||
-        native.disabled.load(std::memory_order_acquire))
+        native.disabled.load(std::memory_order_acquire)) {
+        if (native.live_mask != 0u && native.collector && native.probe_task)
+            collect_tracked_spawns_with_owner(native, native.collector());
         return false;
+    }
+    out_owner = native.collector ? native.collector() : 0u;
+    if (out_owner != 0u && native.live_mask != 0u && native.probe_task) {
+        collect_tracked_spawns_with_owner(native, out_owner);
+        if (native.stopping.load(std::memory_order_acquire) ||
+            native.disabled.load(std::memory_order_acquire))
+            return false;
+    }
     if (!native.natives)
         return false;
-    out_owner = native.collector ? native.collector() : 0u;
     if (out_owner == 0u || !native.probe_task)
         return false;
     if (native.unpin_task && !native.pin_task)
@@ -225,60 +318,7 @@ void collect_tracked_spawns(TrackedSpawnNative& native) noexcept
     if (native.live_mask == 0u || !native.thread_ready || !native.thread_ready() ||
         !native.collector || !native.probe_task)
         return;
-    const uintptr_t owner = native.collector();
-    if (owner == 0u)
-        return;
-
-    uint64_t mask = native.live_mask;
-    while (mask != 0u) {
-        const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
-        mask &= mask - 1u;
-        if (bit >= native.slots.size())
-            break;
-        auto& slot = native.slots[bit];
-        if (!slot.occupied || slot.collector != owner)
-            continue;
-
-        TrackedSpawnTaskProbe probe{};
-        if (!native.probe_task(owner, slot.holder_words[0], probe) || !probe.finished)
-            continue;
-
-        bool unpin_faulted = false;
-        if (slot.pinned && native.unpin_task) {
-            PinCall call{native.unpin_task, slot.holder_words.data(), nullptr};
-            const FaultReport report = invoke_guarded(pin_thunk, &call);
-            if (report.faulted) {
-                unpin_faulted = true;
-                native.disabled.store(true, std::memory_order_release);
-                if (native.on_fault) {
-                    native.on_fault("unpin_task",
-                                    reinterpret_cast<const void*>(native.unpin_task), report);
-                }
-            }
-        }
-
-        native.live_mask &= ~(uint64_t{1} << bit);
-        native.pending.fetch_sub(1u, std::memory_order_release);
-        slot.pinned = false;
-        slot.collector = 0u;
-        slot.holder_words = {};
-
-        if (slot.detached) {
-            slot = {};
-        } else if (!unpin_faulted && probe.succeeded &&
-                   (probe.handle_lo != 0u || probe.handle_hi != 0u)) {
-            slot.state = TrackedSpawnState::ready;
-            slot.handle_lo = probe.handle_lo;
-            slot.handle_hi = probe.handle_hi;
-        } else {
-            slot.state = TrackedSpawnState::failed;
-            slot.handle_lo = 0u;
-            slot.handle_hi = 0u;
-        }
-
-        if (unpin_faulted)
-            return;
-    }
+    collect_tracked_spawns_with_owner(native, native.collector());
 }
 
 void release_all_tracked_spawns(TrackedSpawnNative& native) noexcept

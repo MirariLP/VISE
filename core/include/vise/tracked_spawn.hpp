@@ -92,8 +92,10 @@ struct TrackedSpawnNative {
         uintptr_t collector = 0u;
     };
 
-    // Game STREAMING::REQUEST_MODEL native handler (optional in offline tests).
+    // Game STREAMING::REQUEST_MODEL and optional STREAMING::HAS_MODEL_LOADED
+    // native handlers (optional in offline tests).
     void* request_model = nullptr;
+    void* has_model_loaded = nullptr;
     // Production native dispatcher used for PED::_CREATE_PED_OUTFIT_VARIANT,
     // VEHICLE::_CREATE_VEHICLE_FROM_SETUP_ASYNC, and OBJECT::CREATE_OBJECT_NO_OFFSET.
     NativeRegistry* natives = nullptr;
@@ -118,7 +120,7 @@ struct TrackedSpawnNative {
     uint64_t live_mask = 0u;
     uint32_t next_id = 0u;
     uint8_t hot_cursor = 0u;
-    std::array<uint64_t, 4> hot_models{};
+    std::array<uint64_t, 16> hot_models{};
 };
 
 void collect_tracked_spawns(TrackedSpawnNative& native) noexcept;

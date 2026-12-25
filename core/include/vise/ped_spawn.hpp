@@ -65,11 +65,12 @@ struct PedSpawnCall {
 };
 
 // The game functions the native calls, at their addresses in the running game
-// (or fakes, in tests). Both are GTA VI native handlers: void(ctx*) where ctx
+// (or fakes, in tests). All are GTA VI native handlers: void(ctx*) where ctx
 // points at 32-byte-aligned arg/result qword arrays.
 struct PedSpawnGame {
-    void* request_model = nullptr; // STREAMING::REQUEST_MODEL (model)
-    void* create_ped = nullptr;    // PED::_CREATE_PED_OUTFIT (13 cells)
+    void* request_model = nullptr;    // STREAMING::REQUEST_MODEL (model)
+    void* create_ped = nullptr;       // PED::_CREATE_PED_OUTFIT (13 cells)
+    void* has_model_loaded = nullptr; // STREAMING::HAS_MODEL_LOADED (model -> bool), optional
 };
 
 // What the native needs at run time; `user` of ped_spawn_native.
@@ -124,8 +125,10 @@ struct PedSpawnNative {
     uint32_t live_mask = 0;
     uint8_t holder_hint = 0;
     uint8_t hot_cursor = 0;
-    // Models already handed to STREAMING::REQUEST_MODEL. A repeat skips that call.
-    std::array<uint64_t, 4> hot_models{};
+    // Models recently handed to STREAMING::REQUEST_MODEL while still streaming.
+    // A repeat skips that call; models already resident via HAS_MODEL_LOADED skip
+    // REQUEST_MODEL without needing an entry here.
+    std::array<uint64_t, 16> hot_models{};
     bool poll_registered = false;
 };
 

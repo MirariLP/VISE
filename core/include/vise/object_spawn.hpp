@@ -61,8 +61,9 @@ struct ObjectSpawnCall {
 // (or fakes, in tests). Both are GTA VI native handlers: void(ctx*) where ctx
 // points at 32-byte-aligned arg/result qword arrays.
 struct ObjectSpawnGame {
-    void* request_model = nullptr; // STREAMING::REQUEST_MODEL (model)
-    void* create_object = nullptr; // OBJECT::CREATE_OBJECT_NO_OFFSET (11 cells)
+    void* request_model = nullptr;    // STREAMING::REQUEST_MODEL (model)
+    void* create_object = nullptr;    // OBJECT::CREATE_OBJECT_NO_OFFSET (11 cells)
+    void* has_model_loaded = nullptr; // STREAMING::HAS_MODEL_LOADED (model -> bool), optional
 };
 
 // What the native needs at run time; `user` of object_spawn_native.
@@ -107,7 +108,7 @@ struct ObjectSpawnNative {
     uint32_t live_mask = 0;
     uint8_t holder_hint = 0;
     uint8_t hot_cursor = 0;
-    std::array<uint64_t, 4> hot_models{};
+    std::array<uint64_t, 16> hot_models{};
     bool poll_registered = false;
 };
 
