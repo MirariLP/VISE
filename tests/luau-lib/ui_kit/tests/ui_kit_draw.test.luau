@@ -103,6 +103,60 @@ T.test("ui_kit_draw supplemental Unicode/CJK glyph atlas, wrapping, and truncati
     Draw.text("你好世界", 10, 20, { size = 36, max_width = 90 })
     T.equal(#Draw.state.record >= 2 and #Draw.state.record < 4, true)
 
+    -- Non-BMP codepoints (e.g. emoji U+1F697) are skipped rather than stalling text_ready().
+    local calls_before_emoji = #need_calls
+    local emoji = "\240\159\154\151"
+    T.equal(Draw.text_ready("你好" .. emoji), true)
+    T.equal(Draw.need_text("你好" .. emoji), true)
+    T.equal(#need_calls, calls_before_emoji)
+
+    -- A cross-script atlas revision event refreshes a cached atlas key so a
+    -- second script rebuilding the shared glyph atlas does not leave this
+    -- script drawing from a released texture key.
+    local EXTRA2 = "0x000000000000BEEF"
+    Draw.hooks.glyph_atlas = function()
+        atlas_polls += 1
+        return {
+            key = EXTRA2,
+            name = "vise_ui_kit_glyph_atlas",
+            hash = 98766,
+            width = 2048,
+            height = 128,
+            fonts = {
+                {
+                    face = "plain",
+                    size = 36,
+                    line = 44,
+                    ascent = 35,
+                    descent = 9,
+                    pad = 2,
+                    cap_top = 8,
+                    cap = 26,
+                    glyphs = {
+                        0x4F60, 0, 0, 40, 48, 0, 36,
+                        0x597D, 41, 0, 40, 48, 0, 36,
+                    },
+                },
+            },
+            shapes = {},
+            icons = {},
+        }
+    end
+    if vise ~= nil and vise.events ~= nil and vise.events.emit ~= nil then
+        local polls_before_sync = atlas_polls
+        vise.events.emit("vise.ui_kit.glyph_atlas", { key = EXTRA2 })
+        Draw.begin_frame(0.016)
+        T.equal(atlas_polls, polls_before_sync + 1)
+        Draw.text("你好", 10, 20, { size = 36 })
+        local rev2_count = 0
+        for _, piece in ipairs(Draw.state.record) do
+            if piece[10] == EXTRA2 and piece[11] == 98766 then
+                rev2_count += 1
+            end
+        end
+        T.equal(rev2_count, 2)
+    end
+
     Draw.hooks.need_text = nil
     Draw.hooks.glyph_atlas = nil
     Draw.use(nil)

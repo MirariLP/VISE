@@ -147,6 +147,12 @@ not active, `VISE_ERR_NOT_SUPPORTED` when the close symbol could not be
 verified on this build (or was disabled after a fault), and
 `VISE_ERR_INTERNAL` if the call faults (disabling `pause_close` until game
 restart).
+`need_text(ctx, utf8, len)` and `glyph_atlas(ctx, out_atlas, out_reason)` follow
+`pause_close`. `need_text` collects non-Latin BMP UTF-8 codepoints across
+scripts, and `glyph_atlas` builds and publishes the shared supplemental Unicode
+atlas (`2048x<=1024`) on demand (returning `VISE_OK` with `*out_atlas == NULL`
+and `*out_reason` `"empty"` or `"building"` until ready; see
+[pictures.md](pictures.md#supplemental-unicode-and-cjk-glyph-atlas)).
 Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
 before calling any of them. The Luau plugin binds older tables and returns

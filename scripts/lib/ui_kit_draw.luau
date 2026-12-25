@@ -210,6 +210,8 @@ local extra_building = false
 local extra_sent_while_building = false
 local extra_flush_failed = false
 local EXTRA_MAX_CODES = 1024
+local GLYPH_ATLAS_EVENT = "vise.ui_kit.glyph_atlas"
+local glyph_atlas_sync_hooked = false
 
 local function index_extra_glyphs()
     table.clear(extra_glyphs)
@@ -233,7 +235,10 @@ local function want_extra_code(code: number): boolean
     if (code >= 0x80 and code <= 0x9F) or (code >= 0x200B and code <= 0x200D) then
         return false
     end
-    if (code >= 0xD800 and code <= 0xDFFF) or code > 0x10FFFF then
+    -- The supplemental glyph atlas rasterizes BMP codepoints (<= 0xFFFF), matching
+    -- core/src/unicode_glyph_atlas.cpp. Skip supplementary-plane codepoints (e.g.
+    -- emoji) so they do not consume extra_needed slots or stall text_ready().
+    if (code >= 0xD800 and code <= 0xDFFF) or code > 0xFFFF then
         return false
     end
     return true
@@ -296,6 +301,7 @@ local function check_extra()
     local atlas, why = gameui_call("glyph_atlas")
     if type(atlas) == "table" and type(atlas.key) == "string" and type(atlas.fonts) == "table"
         and #atlas.fonts > 0 and (atlas.width or 0) > 0 and (atlas.height or 0) > 0 then
+        local prev_key = if Extra ~= nil then Extra.key else nil
         Extra = atlas
         EW, EH = atlas.width, atlas.height
         index_extra_glyphs()
@@ -306,6 +312,9 @@ local function check_extra()
             state.extra_asked = -math.huge
         else
             extra_dirty = false
+        end
+        if prev_key ~= atlas.key and vise ~= nil and vise.events ~= nil and vise.events.emit ~= nil then
+            pcall(vise.events.emit, GLYPH_ATLAS_EVENT, { key = atlas.key })
         end
     elseif why == "building" then
         extra_building = true
@@ -1420,9 +1429,29 @@ function Draw.count(): number
     return state.count
 end
 
+local function hook_glyph_atlas_sync()
+    if glyph_atlas_sync_hooked or not (vise ~= nil and vise.events ~= nil and vise.events.on ~= nil) then
+        return
+    end
+    glyph_atlas_sync_hooked = true
+    local ok = pcall(vise.events.on, GLYPH_ATLAS_EVENT, function(payload: any)
+        if type(payload) ~= "table" or type(payload.key) ~= "string" then
+            return
+        end
+        if (Extra ~= nil and Extra.key ~= payload.key) or (Extra == nil and extra_needed_count > 0) then
+            extra_dirty = true
+            state.extra_asked = -math.huge
+        end
+    end)
+    if not ok then
+        glyph_atlas_sync_hooked = false
+    end
+end
+
 -- Hooked now, while the script that requires the kit is loading: later the
 -- overlay fallback could not be hooked. It draws nothing unless that
 -- fallback is chosen.
 Draw.hook_overlay()
+hook_glyph_atlas_sync()
 
 return Draw

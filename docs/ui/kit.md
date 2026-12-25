@@ -443,6 +443,19 @@ says where each one is.
   Until then, and wherever VISE can't reach them, the kit draws with its own
   atlas and stand-ins, and logs once why. Nothing from the game is ever
   written to disk or shipped.
+- **Chinese, Japanese, Korean, Cyrillic and other non-Latin text.** The game's
+  Latin atlas holds 122 characters per font. Call `UI.need_text("車庫 價格 ...")`
+  (or `Draw.need_text(...)`) at startup with your localized strings so VISE
+  builds a shared on-demand supplemental Unicode glyph atlas (BMP codepoints up
+  to `U+FFFF`, rasterized from system fonts via `vise.gameui.need_text` /
+  `vise.gameui.glyph_atlas`; see [pictures.md](pictures.md#supplemental-unicode-and-cjk-glyph-atlas)).
+  Any non-Latin character drawn later is also queued automatically, and when
+  another `ui_kit` script expands the shared atlas, peers refresh to the new
+  revision on the next frame. `UI.text_ready(text)` returns `true` once every
+  BMP character in `text` is ready to draw (so a script can stay in English
+  until then), and `UI.text_ready()` with no argument returns `true` when no
+  glyph build is pending. `Draw.measure`, `max_width` truncation, and `wrap`
+  measure supplemental glyphs and wrap space-less CJK lines across characters.
 
 ## Limits
 

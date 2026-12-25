@@ -11308,6 +11308,29 @@ R"(            assert(alert.drawn.hints == 1, "one hint: GOT IT")
             assert(Draw.state.record[4][10] == EXTRA and Draw.state.record[4][11] == 7777, "Korean uses extra atlas")
             local _, wrap_h = Draw.text("你好你好你好", 0, 0, { size = 36, wrap = 80, measure = true })
             assert(wrap_h > Draw.line_height(36) * 2, "CJK wraps without spaces")
+            -- Non-BMP codepoints (emoji) do not stall text_ready() or send extra requests.
+            local batches_before_emoji = #need_batches
+            local emoji = "\240\159\154\151"
+            assert(UI.text_ready("你好" .. emoji) and UI.need_text("你好" .. emoji), "non-BMP does not stall readiness")
+            assert(#need_batches == batches_before_emoji, "non-BMP does not queue C++ need_text")
+            -- Another script rebuilding the shared atlas notifies peers to adopt the new key.
+            local EXTRA2 = "0x000000000000C1C3"
+            Draw.hooks.glyph_atlas = function()
+                extra_polls += 1
+                return { key = EXTRA2, name = "vise_ui_kit_glyph_atlas", hash = 7778, width = 2048, height = 128,
+                    fonts = { { face = "plain", size = 36, line = 44, ascent = 35, descent = 9, pad = 2,
+                        cap_top = 8, cap = 26, glyphs = {
+                            0x4F60, 0, 0, 40, 48, 0, 36,
+                            0x597D, 41, 0, 40, 48, 0, 36,
+                            0xC548, 82, 0, 40, 48, 0, 36,
+                        } } },
+                    shapes = {}, icons = {} }
+            end
+            vise.events.emit("vise.ui_kit.glyph_atlas", { key = EXTRA2 })
+            Draw.begin_frame(0.016)
+            assert(extra_polls == 3, "peer atlas revision notification triggers refresh")
+            Draw.text("你好", 0, 0, { size = 36 })
+            assert(Draw.state.record[1][10] == EXTRA2 and Draw.state.record[1][11] == 7778, "uses refreshed atlas key")
             Draw.hooks.need_text, Draw.hooks.glyph_atlas = nil, nil
 
             -- No keys or delayed releases from the old host survive a rebind.
