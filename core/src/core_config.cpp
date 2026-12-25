@@ -549,6 +549,13 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.game_ui_text = enabled;
+        } else if (key == "pause_plugins_submenu") {
+            bool enabled = true;
+            if (!parse_bool(value, enabled)) {
+                note(line_number, "pause_plugins_submenu must be true, false, 1, or 0");
+                continue;
+            }
+            parsed.pause_plugins_submenu = enabled;
         } else if (key == "text_label_max_overrides") {
             if (!parse_clamped_u32(value, text_label_min_overrides, text_label_max_overrides_upper,
                                    parsed.text_label_max_overrides))

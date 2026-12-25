@@ -658,8 +658,21 @@ bool test_game_ui_hook_group_switches()
     return true;
 }
 
+bool test_pause_plugins_submenu_switch()
+{
+    CHECK(parse_core_config("").config.pause_plugins_submenu);
+    const auto off = parse_core_config("[vise]\npause_plugins_submenu = false\n");
+    CHECK(off.ok && !off.config.pause_plugins_submenu);
+    const auto bad = parse_core_config("pause_plugins_submenu = maybe\n");
+    CHECK(!bad.ok && bad.config.pause_plugins_submenu);
+    CHECK(bad.error.find("pause_plugins_submenu") != std::string::npos);
+    return true;
+}
+
 int main()
 {
+    if (!test_pause_plugins_submenu_switch())
+        return 1;
     if (!test_missing_file_returns_defaults())
         return 1;
     if (!test_valid_full_ini_parsing())

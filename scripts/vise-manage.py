@@ -75,6 +75,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "skip_intro_videos": False,
     "game_ui_phone": True,
     "game_ui_text": True,
+    "pause_plugins_submenu": True,
     "text_label_max_overrides": 1024,
     "text_label_store_kib": 256,
     "profiles_dir": "profiles",
@@ -142,6 +143,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "skip_intro_videos",
     "game_ui_phone",
     "game_ui_text",
+    "pause_plugins_submenu",
     *TEXT_LABEL_LIMIT_BOUNDS,
     "profiles_dir",
     "plugins_dir",
@@ -787,6 +789,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             "skip_intro_videos",
             "game_ui_phone",
             "game_ui_text",
+            "pause_plugins_submenu",
         ):
             lower = value.lower()
             if lower in ("true", "1"):

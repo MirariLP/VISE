@@ -101,6 +101,8 @@ The existing `vise_pause_entry_desc_v1.flags` field controls placement without c
 | `VISE_PAUSE_ENTRY_FLAG_NONE` (0) | The full-page **VISE Plugins** list. Existing zero-initialized descriptors, including the 48-byte ABI 1.5 prefix, work unchanged. |
 | `VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL` (bit 0) | A dedicated native row with its own icon, such as Quit Game. |
 
+Players can set `pause_plugins_submenu = false` in `vise.ini` to give the first two default entries a native row too. The rest stay in **VISE Plugins**.
+
 The host supports 64 entries in total. The first bundled entry adds one shared native row and the last removal releases it. Dedicated rows still count against the game's native row limit. Hosts configured without the overlay retain individual rows. Other flag bits are invalid. Older hosts may reject bit 0 with `VISE_ERR_INVALID_ARG`.
 
 ABI 1.6 appends game function hooks directly after `return_to_pause_entry` on `vise_host_api_v1` (`"hooks"` capability, Windows x64 inside the game only; see [Game function hooks](hooks.md)):

@@ -7331,6 +7331,7 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (!config.game_ui_phone ? " game_ui_phone=false" : "") +
            (!config.game_ui_text ? " game_ui_text=false" : "") +
+           (!config.pause_plugins_submenu ? " pause_plugins_submenu=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.hide_cursor ? " hide_cursor=true" : "") +
            (config.auto_skip_intro ? " auto_skip_intro=true" : "") +
@@ -10805,7 +10806,8 @@ private:
             struct PauseMenuBridgeGuard {
                 vise::offline::Core& core_ref;
                 bool active = false;
-                explicit PauseMenuBridgeGuard(vise::offline::Core& c) noexcept : core_ref(c)
+                PauseMenuBridgeGuard(vise::offline::Core& c, bool plugins_submenu) noexcept
+                    : core_ref(c)
                 {
                     if (!g_game_ui.pause_ready.load(std::memory_order_acquire))
                         return;
@@ -10845,6 +10847,9 @@ private:
                         };
                     }
 #endif
+                    // The game menu holds four VISE rows. Two stay free for Quit Game
+                    // and for the VISE Plugins row that lists the remaining entries.
+                    backend.direct_rows = plugins_submenu ? 0u : 2u;
                     core_ref.set_pause_menu_backend(&backend);
                     vise::core::game_ui_set_pause_callbacks(
                         g_game_ui,
@@ -10881,7 +10886,7 @@ private:
                         g_game_ui, nullptr, nullptr, nullptr, nullptr);
                     core_ref.set_pause_menu_backend(nullptr);
                 }
-            } pause_menu_bridge_guard(core);
+            } pause_menu_bridge_guard(core, config.pause_plugins_submenu);
 
             struct ViseSettingsBridgeGuard {
                 vise::offline::Core& core_ref;

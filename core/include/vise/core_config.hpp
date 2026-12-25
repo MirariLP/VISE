@@ -91,6 +91,9 @@ struct CoreConfig {
     // Set false in vise.ini to skip installing the GameUI text lookup hook
     // (title+0x37580D0) when coexisting with another mod hooking text lookup.
     bool game_ui_text = true;
+    // Set false in vise.ini to give the first plugin pause entries their own
+    // native row instead of listing them in the VISE Plugins submenu.
+    bool pause_plugins_submenu = true;
     uint32_t text_label_max_overrides = text_label_default_overrides;
     uint32_t text_label_store_kib = text_label_default_store_kib;
     std::string profiles_dir = "profiles";

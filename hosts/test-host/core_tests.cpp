@@ -2823,6 +2823,75 @@ bool abi_15_pause_menu()
         plugin.stop();
     }
 
+    // 7. pause_plugins_submenu = false: the first default entries get a native row,
+    //    the rest share VISE Plugins, also when the game menu has no free row.
+    {
+        struct DirectState {
+            std::vector<std::pair<uint32_t, std::string>> rows;
+            std::size_t capacity = 4;
+            uint32_t next_id = 1;
+            uint32_t last_icon = 0;
+        } state{};
+        Core::PauseMenuBackend backend{};
+        backend.user = &state;
+        backend.add_row_ex = [](void* user, std::string_view label, uint32_t, uint32_t icon,
+                                uint64_t, uint32_t* out_id) noexcept -> vise_status_t {
+            auto& s = *static_cast<DirectState*>(user);
+            if (s.rows.size() >= s.capacity)
+                return VISE_ERR_OUT_OF_MEMORY;
+            s.last_icon = icon;
+            *out_id = s.next_id++;
+            s.rows.emplace_back(*out_id, label);
+            return VISE_OK;
+        };
+        backend.remove_row = [](void* user, uint32_t id) noexcept -> vise_status_t {
+            auto& s = *static_cast<DirectState*>(user);
+            return std::erase_if(s.rows, [id](const auto& row) { return row.first == id; })
+                       ? VISE_OK : VISE_ERR_NOT_FOUND;
+        };
+        backend.plugins_ready = []() noexcept { return true; };
+        backend.direct_rows = 2;
+        Core core;
+        core.set_pause_menu_backend(&backend);
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        PauseTestContext ctx{api};
+        ctx.open_page_on_select = false;
+        const auto add = [&](const char* name, vise_handle_t& handle) {
+            vise_pause_entry_desc_v1 desc{};
+            desc.size = sizeof(desc);
+            desc.label = vise::view(name);
+            desc.on_select = pause_test_select;
+            desc.user = &ctx;
+            desc.icon_kind = VISE_PAUSE_ICON_STOCK;
+            desc.icon_index = 1u;
+            return api.register_pause_entry(&desc, &handle);
+        };
+        vise_handle_t a{}, b{}, c{}, d{}, e{};
+        CHECK(add("A", a) == VISE_OK && state.last_icon == 1u);
+        CHECK(add("B", b) == VISE_OK && add("C", c) == VISE_OK && add("D", d) == VISE_OK);
+        CHECK(state.rows.size() == 3u && state.rows[0].second == "A" &&
+              state.rows[1].second == "B" && state.rows[2].second == "VISE Plugins");
+
+        // A direct row runs its callback instead of opening the list.
+        (void)core.dispatch_pause_select_row(state.rows[0].first);
+        CHECK(ctx.select_calls == 1 && !core.pause_plugins_open());
+        (void)core.dispatch_pause_select_row(state.rows[2].first);
+        CHECK(ctx.select_calls == 1 && core.pause_plugins_open());
+
+        // Removing a direct entry frees its place for the next one.
+        CHECK(api.unregister_pause_entry(a) == VISE_OK && state.rows.size() == 2u);
+        CHECK(add("E", e) == VISE_OK && state.rows.back().second == "E");
+
+        // No free native row: the entry is listed, not refused.
+        CHECK(api.unregister_pause_entry(e) == VISE_OK);
+        state.capacity = state.rows.size();
+        CHECK(add("F", e) == VISE_OK && state.rows.size() == 2u);
+        plugin.stop();
+        CHECK(state.rows.empty() && core.pause_entry_count() == 0u);
+    }
+
     return true;
 }
 

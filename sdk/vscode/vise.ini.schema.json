@@ -135,6 +135,11 @@
           "default": true,
           "description": "Installs the GameUI text lookup hook (title+0x37580D0). Set false to coexist with another mod that hooks text lookup."
         },
+        "pause_plugins_submenu": {
+          "type": "boolean",
+          "default": true,
+          "description": "Lists plugin pause entries in the VISE Plugins submenu. Set false to give the first two their own row in the Pause Menu."
+        },
         "text_label_max_overrides": {
           "type": "integer",
           "minimum": 1,

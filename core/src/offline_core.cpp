@@ -907,7 +907,20 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     const bool bundled = pause_backend_.plugins_ready &&
                          (desc.flags & VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL) == 0u &&
                          !is_legacy_top_level_plugin(owner);
-    uint32_t row_id = bundled ? plugins_row_ : 0u;
+    uint32_t row_id = 0u;
+    bool direct = false;
+    if (bundled) {
+        const auto direct_count = static_cast<std::size_t>(
+            std::count_if(pause_slots_.begin(), pause_slots_.end(),
+                          [](const PauseSlot& slot) { return slot.owner && slot.direct; }));
+        if (direct_count < pause_backend_.direct_rows && pause_backend_.add_row_ex) {
+            // No free native row is not an error here: the entry goes to the list.
+            direct = pause_backend_.add_row_ex(pause_backend_.user, label, icon_kind, icon_index,
+                         has_icon ? desc.icon_key : 0u, &row_id) == VISE_OK && row_id != 0u;
+        }
+        if (!direct)
+            row_id = plugins_row_;
+    }
     if (!row_id) {
         if (pause_backend_.add_row_ex || pause_backend_.add_row) {
             if (!bundled && !pause_backend_.add_row_ex &&
@@ -942,6 +955,7 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     available->backend_row_id = row_id;
     available->icon_kind = icon_kind;
     available->icon_index = icon_index;
+    available->direct = direct;
     available->page_active = false;
     std::memcpy(available->label.data(), label.data(), label.size());
     available->label_len = label.size();

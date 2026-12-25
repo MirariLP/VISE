@@ -55,6 +55,9 @@ public:
         bool (*is_pause_open)(void* user) noexcept = nullptr;
         // Providing a renderer bundles default rows. Check readiness before taking input.
         bool (*plugins_ready)() noexcept = nullptr;
+        // How many default entries may take a native row of their own before the
+        // rest share VISE Plugins. 0 bundles all of them.
+        std::size_t direct_rows = 0;
     };
 
     enum class StartFailure {
@@ -407,6 +410,7 @@ private:
         uint32_t backend_row_id = 0;
         uint32_t icon_kind = VISE_PAUSE_ICON_DEFAULT;
         uint32_t icon_index = 5u;
+        bool direct = false; // default entry placed outside VISE Plugins
         bool page_active = false;
         std::array<char, max_pause_label> label{};
         std::size_t label_len = 0;

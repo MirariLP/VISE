@@ -369,12 +369,13 @@ class ViseManageTests(unittest.TestCase):
             self.assertFalse(parsed.config["skip_intro_videos"])
             self.assertTrue(parsed.config["game_ui_phone"])
             self.assertTrue(parsed.config["game_ui_text"])
+            self.assertTrue(parsed.config["pause_plugins_submenu"])
         for key in ("hide_cursor", "auto_skip_intro", "skip_intro_videos"):
             self.assertIn(f"{key} = false", mod.DEFAULT_VISE_INI)
             parsed = mod.parse_vise_ini_text(f"[vise]\n{key} = true\n")
             self.assertTrue(parsed.ok, parsed.errors)
             self.assertTrue(parsed.config[key])
-        for key in ("game_ui_phone", "game_ui_text"):
+        for key in ("game_ui_phone", "game_ui_text", "pause_plugins_submenu"):
             parsed = mod.parse_vise_ini_text(f"[vise]\n{key} = false\n")
             self.assertTrue(parsed.ok, parsed.errors)
             self.assertFalse(parsed.config[key])
