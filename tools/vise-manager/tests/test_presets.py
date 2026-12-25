@@ -1358,3 +1358,90 @@ def test_detect_patch_conflicts_skips_invalid_patch_files(tmp_path):
     assert _conflict_tuples(ours) == _conflict_tuples(expected)
     assert [(c.mod_a, c.mod_b) for c in ours] == [("modA", "modB")]
     assert detect_patch_conflicts(tmp_path / "missing") == []
+
+
+def test_package_presets_and_conflicts_with_pkg_prefix(tmp_path):
+    mods = tmp_path / "mods"
+    packages = tmp_path / "packages"
+
+    # Active package with a preset and a standalone patch
+    pkg_a = packages / "vice_tuning" / "patches"
+    _write_preset(
+        pkg_a,
+        "handling",
+        _preset_manifest("pkg-drift", default_enabled=False, patches=["drift.vpatch.json"]),
+        patches={
+            "drift.vpatch.json": _patch_doc(
+                "pkgDrift",
+                "common:/data/handling.meta",
+                [{"op": "set_text", "path": "TopSpeed", "value": "200"}],
+            )
+        },
+    )
+    # Disabled sub-patch inside active package must be ignored by conflict detection
+    disabled_sub = pkg_a / ".disabled"
+    disabled_sub.mkdir(parents=True)
+    (disabled_sub / "off.vpatch.json").write_text(
+        json.dumps(
+            _patch_doc(
+                "offSub",
+                "common:/data/handling.meta",
+                [{"op": "set_text", "path": "TopSpeed", "value": "999"}],
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    # Disabled package must be ignored completely
+    _write_preset(
+        packages / ".disabled" / "disabled_pkg" / "patches",
+        "ignored",
+        _preset_manifest("disabled-pkg-preset", patches=["ig.vpatch.json"]),
+        patches={
+            "ig.vpatch.json": _patch_doc(
+                "disabledPkg",
+                "common:/data/handling.meta",
+                [{"op": "set_text", "path": "TopSpeed", "value": "500"}],
+            )
+        },
+    )
+
+    # Works even before mods/ exists
+    pkg_only = scan_presets(mods, packages_root=packages)
+    assert len(pkg_only) == 1
+    assert pkg_only[0].id == "pkg-drift"
+    assert pkg_only[0].relative_dir == "@pkg/vice_tuning/patches/handling"
+    assert pkg_only[0].enabled is False
+
+    # Add a conflicting loose patch in mods/patches/
+    (mods / "patches").mkdir(parents=True)
+    (mods / "patches" / "loose.vpatch.json").write_text(
+        json.dumps(
+            _patch_doc(
+                "looseMod",
+                "common:/data/handling.meta",
+                [{"op": "set_text", "path": "TopSpeed", "value": "150"}],
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    # All-patches conflict check finds the @pkg conflict (and ignores disabled sub/pkg)
+    all_conflicts = detect_patch_conflicts(mods, packages_root=packages)
+    assert len(all_conflicts) == 1
+    assert {all_conflicts[0].source_a, all_conflicts[0].source_b} == {
+        "patches/loose.vpatch.json",
+        "@pkg/vice_tuning/patches/handling/drift.vpatch.json",
+    }
+
+    # With enabled_only=True, disabled pkg-drift preset produces no conflict
+    assert detect_patch_conflicts(mods, enabled_only=True, packages_root=packages) == []
+
+    # Enabling pkg-drift persists into mods/.vise_presets.json and surfaces the conflict
+    updated = set_preset_enabled(mods, "pkg-drift", True, packages_root=packages)
+    assert updated[0].enabled is True
+    en_conflicts = detect_patch_conflicts(mods, enabled_only=True, packages_root=packages)
+    assert len(en_conflicts) == 1
+    assert en_conflicts[0].source_b == "@pkg/vice_tuning/patches/handling/drift.vpatch.json" or (
+        en_conflicts[0].source_a == "@pkg/vice_tuning/patches/handling/drift.vpatch.json"
+    )

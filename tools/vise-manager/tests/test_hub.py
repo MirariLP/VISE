@@ -527,3 +527,58 @@ def test_invalid_ledger_path_cannot_remove_outside_file(live):
     assert not bridge.uninstall_hub_mod("drift")["ok"]
     assert victim.read_bytes() == server.package
     assert (root / "scripts/drift.luau").is_file()
+
+
+def test_hub_zip_with_vise_mod_json_routes_into_packages_and_uninstalls(live):
+    bridge, server, root, _ = live
+    manifest = json.dumps(
+        {
+            "schema": "vise.mod.v1",
+            "id": "com.vice.drift_pkg",
+            "name": "Drift Package",
+            "version": "1.0.0",
+            "entry": "scripts/main.luau",
+        }
+    )
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("drift_wrap/vise.mod.json", manifest)
+        archive.writestr("drift_wrap/scripts/main.luau", "return true\n")
+        archive.writestr("drift_wrap/stream/addon/drift_car.zdr", b"RSC8CAR")
+        archive.writestr("drift_wrap/textures/drift_livery.dgtex", b"DGTX")
+    server.package = stream.getvalue()
+    server.header = hashlib.sha256(server.package).hexdigest()
+    server.item.update(file_name="drift_pkg.zip", sha256=server.header)
+
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"], res
+    pkg_dir = root / "packages" / "com.vice.drift_pkg"
+    assert (pkg_dir / "vise.mod.json").is_file()
+    assert (pkg_dir / "scripts" / "main.luau").read_text(encoding="utf-8") == "return true\n"
+    assert (pkg_dir / "stream" / "addon" / "drift_car.zdr").read_bytes() == b"RSC8CAR"
+    assert (pkg_dir / "textures" / "drift_livery.dgtex").read_bytes() == b"DGTX"
+    # Must NOT leak into flat scripts/ or mods/
+    assert not (root / "scripts" / "main.luau").exists()
+    assert not (root / "mods" / "textures" / "drift_livery.dgtex").exists()
+
+    # Disable package via VISE Manager, then uninstall cleanly from Hub
+    assert bridge.toggle_asset("package", "com.vice.drift_pkg", False)["ok"] is True
+    assert (root / "packages" / ".disabled" / "com.vice.drift_pkg" / "vise.mod.json").is_file()
+    assert bridge.uninstall_hub_mod("drift")["ok"] is True
+    assert not (root / "packages" / ".disabled" / "com.vice.drift_pkg").exists()
+    assert hub_mod.load_ledger(root) == {}
+
+
+def test_hub_zip_rejects_protected_core_inside_package(live):
+    bridge, server, root, _ = live
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("vise.mod.json", '{"schema":"vise.mod.v1","id":"evil_pkg"}')
+        archive.writestr("sub/vise_core.dll", b"BAD")
+    server.package = stream.getvalue()
+    server.header = hashlib.sha256(server.package).hexdigest()
+    server.item.update(file_name="evil_pkg.zip", sha256=server.header)
+
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is False
+    assert not (root / "packages" / "evil_pkg").exists()

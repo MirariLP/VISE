@@ -37,6 +37,7 @@
     mods: { plugins: [], scripts: [], assets: [] },
     modsFilter: "all",
     modsQuery: "",
+    modsExpanded: new Set(),
     hub: {
       loading: false,
       error: "",
@@ -329,7 +330,7 @@
         return $$("#patch-panel .preset-tile, #conflict-toggle, #btn-open-presets-folder").filter(isVisibleFocusable);
       }
       return [
-        ...$$("#page-mods .mod-row"),
+        ...$$("#page-mods .mod-row, #page-mods .mod-child-row"),
         $("#btn-browse-mod"),
         $("#btn-open-mods-folder"),
       ].filter(isVisibleFocusable);
@@ -387,6 +388,43 @@
       }
     }
 
+    // Mods page: D-pad Left/Right collapses/expands focused collapsible group row
+    if (
+      state.page === "mods" &&
+      dx !== 0 &&
+      state.modsFilter !== "patches" &&
+      $("#modal-backdrop").hidden &&
+      !$("#activity-drawer").classList.contains("open")
+    ) {
+      if (state.gpFocused.matches(".mod-group-row")) {
+        const key = state.gpFocused.dataset.groupKey;
+        if (key) {
+          const isOpen = state.modsExpanded.has(key);
+          if (dx > 0 && !isOpen) {
+            state.modsExpanded.add(key);
+            renderMods();
+            const restored = document.querySelector(`#mod-list .mod-group-row[data-group-key="${CSS.escape(key)}"]`);
+            if (restored) focusElement(restored);
+            tickSound(540);
+          } else if (dx < 0 && isOpen) {
+            state.modsExpanded.delete(key);
+            renderMods();
+            const restored = document.querySelector(`#mod-list .mod-group-row[data-group-key="${CSS.escape(key)}"]`);
+            if (restored) focusElement(restored);
+            tickSound(440);
+          }
+          return;
+        }
+      } else if (dx < 0 && state.gpFocused.matches(".mod-child-row")) {
+        const parentRow = state.gpFocused.closest(".mod-group-wrap")?.querySelector(".mod-group-row");
+        if (parentRow) {
+          focusElement(parentRow);
+          tickSound(440);
+          return;
+        }
+      }
+    }
+
     const idx = list.indexOf(state.gpFocused);
     const step = dy !== 0 ? dy : dx;
     const next = list[(idx + step + list.length) % list.length];
@@ -407,10 +445,15 @@
         return;
       }
     }
-    if (target.matches(".mod-row, .preset-tile, .cfg-row, .proxy-strip, .inline-switch")) {
+    if (target.matches(".mod-row, .mod-child-row, .preset-tile, .cfg-row, .proxy-strip, .inline-switch")) {
       const cb = target.querySelector('input[type="checkbox"]');
       if (cb && !cb.disabled) {
-        cb.checked = !cb.checked;
+        if (cb.indeterminate) {
+          cb.indeterminate = false;
+          cb.checked = true;
+        } else {
+          cb.checked = !cb.checked;
+        }
         cb.dispatchEvent(new Event("change", { bubbles: true }));
         return;
       }
@@ -839,17 +882,420 @@
     }
   }
 
+  const ASSET_CAT_LABELS = {
+    model: "MODEL",
+    texture: "TEXTURE",
+    anim: "ANIM",
+    stream: "STREAM",
+    package: "PACKAGE",
+    override: "VFS",
+    patch: "PATCH",
+    script: "LUAU",
+    plugin: "ASI",
+    asset: "ASSET",
+  };
+
+  const DOMINANT_CAT_PRIORITY = { model: 5, texture: 4, anim: 3, override: 2, stream: 1 };
+
+  function formatSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function parentFolderPath(filePath, levelsUp) {
+    const raw = String(filePath || "");
+    if (!raw || levelsUp <= 0) return raw;
+    const sep = raw.includes("\\") ? "\\" : "/";
+    const parts = raw.split(/[\\/]/);
+    if (parts.length <= levelsUp) return raw;
+    return parts.slice(0, parts.length - levelsUp).join(sep);
+  }
+
+  function looseFolderMeta(item) {
+    const rel = String(item.relative || "").replace(/\\/g, "/");
+    const parts = rel.split("/").filter(Boolean);
+    if (item.category === "override") {
+      if (parts.length < 3) return null;
+      const mount = parts[0];
+      const folder = parts[1];
+      return {
+        bucketKey: `override:${mount.toLowerCase()}/${folder.toLowerCase()}`,
+        groupKey: `dir:override:${mount.toLowerCase()}/${folder.toLowerCase()}`,
+        folderName: folder,
+        rootTag: `${mount}:/`,
+        childRel: parts.slice(2).join("/"),
+        depthUp: parts.length - 2,
+      };
+    }
+    if (item.detail === "mods/stream") {
+      if (parts.length < 2) return null;
+      if (parts[0].toLowerCase() === "addon" && parts.length >= 3) {
+        const folder = parts[1];
+        return {
+          bucketKey: `mods/stream/addon/${folder.toLowerCase()}`,
+          groupKey: `dir:mods/stream/addon/${folder.toLowerCase()}`,
+          folderName: folder,
+          rootTag: "mods/stream/addon",
+          childRel: parts.slice(2).join("/"),
+          depthUp: parts.length - 2,
+        };
+      }
+      const folder = parts[0];
+      return {
+        bucketKey: `mods/stream/${folder.toLowerCase()}`,
+        groupKey: `dir:mods/stream/${folder.toLowerCase()}`,
+        folderName: folder,
+        rootTag: "mods/stream",
+        childRel: parts.slice(1).join("/"),
+        depthUp: parts.length - 1,
+      };
+    }
+    if (item.detail === "mods/textures") {
+      if (parts.length < 2) return null;
+      const folder = parts[0];
+      return {
+        bucketKey: `mods/textures/${folder.toLowerCase()}`,
+        groupKey: `dir:mods/textures/${folder.toLowerCase()}`,
+        folderName: folder,
+        rootTag: "mods/textures",
+        childRel: parts.slice(1).join("/"),
+        depthUp: parts.length - 1,
+      };
+    }
+    return null;
+  }
+
+  function groupLooseAssets(looseAssets) {
+    const buckets = new Map();
+    const standalone = [];
+
+    for (const item of looseAssets || []) {
+      const meta = looseFolderMeta(item);
+      if (!meta) {
+        standalone.push(item);
+        continue;
+      }
+      let bucket = buckets.get(meta.bucketKey);
+      if (!bucket) {
+        bucket = {
+          bucketKey: meta.bucketKey,
+          groupKey: meta.groupKey,
+          folderName: meta.folderName,
+          rootTag: meta.rootTag,
+          entries: [],
+        };
+        buckets.set(meta.bucketKey, bucket);
+      }
+      bucket.entries.push({ item, childRel: meta.childRel, depthUp: meta.depthUp });
+    }
+
+    const result = [];
+    for (const bucket of buckets.values()) {
+      if (bucket.entries.length < 2) {
+        standalone.push(bucket.entries[0].item);
+        continue;
+      }
+      bucket.entries.sort((a, b) => a.childRel.toLowerCase().localeCompare(b.childRel.toLowerCase()));
+      const items = bucket.entries.map((e) => ({ ...e.item, _childRel: e.childRel }));
+      const totalCount = items.length;
+      const enabledCount = items.filter((i) => i.enabled).length;
+      const groupState = enabledCount === totalCount ? "on" : enabledCount === 0 ? "off" : "mixed";
+      const totalSize = items.reduce((sum, i) => sum + Number(i.size || 0), 0);
+
+      const catCounts = new Map();
+      for (const i of items) {
+        const c = i.category || "stream";
+        catCounts.set(c, (catCounts.get(c) || 0) + 1);
+      }
+      let dominantCategory = "stream";
+      let bestScore = -1;
+      for (const [cat, cnt] of catCounts.entries()) {
+        const prio = DOMINANT_CAT_PRIORITY[cat] || 0;
+        const score = cnt * 10 + prio;
+        if (score > bestScore) {
+          bestScore = score;
+          dominantCategory = cat;
+        }
+      }
+
+      const activeEntry = bucket.entries.find((e) => e.item.enabled) || bucket.entries[0];
+      const folderPath = parentFolderPath(activeEntry.item.path, activeEntry.depthUp);
+
+      result.push({
+        kind: "folder_group",
+        key: bucket.bucketKey,
+        groupKey: bucket.groupKey,
+        folderName: bucket.folderName,
+        rootTag: bucket.rootTag,
+        dominantCategory,
+        dominantBadge: ASSET_CAT_LABELS[dominantCategory] || dominantCategory.toUpperCase(),
+        items,
+        totalSize,
+        sizeLabel: formatSize(totalSize),
+        enabledCount,
+        totalCount,
+        groupState,
+        folderPath,
+      });
+    }
+
+    result.sort((a, b) => a.folderName.toLowerCase().localeCompare(b.folderName.toLowerCase()));
+    standalone.sort((a, b) => String(a.name || "").toLowerCase().localeCompare(String(b.name || "").toLowerCase()));
+    return [...result, ...standalone];
+  }
+
+  function formatPackageSummary(contents) {
+    const c = (contents && contents.counts) || {};
+    const specs = [
+      ["scripts", "script", "scripts"],
+      ["plugins", "plugin", "plugins"],
+      ["models", "model", "models"],
+      ["textures", "texture", "textures"],
+      ["anims", "anim", "anims"],
+      ["stream", "stream", "stream"],
+      ["patches", "patch", "patches"],
+      ["overrides", "override", "overrides"],
+      ["assets", "asset", "assets"],
+    ];
+    const parts = [];
+    for (const [key, singular, plural] of specs) {
+      const n = Number(c[key] || 0);
+      if (n > 0) parts.push(`${n} ${n === 1 ? singular : plural}`);
+    }
+    return parts.length ? parts.join(" · ") : "Empty package";
+  }
+
+  function childDisplayPath(child) {
+    if (["stream", "textures", "patches", "overrides"].includes(child.sub_category)) {
+      return `${child.sub_category}/${child.relative}`;
+    }
+    return child.relative || child.name;
+  }
+
+  function packageMatchesFilter(pkg, filter) {
+    const c = (pkg.contents && pkg.contents.counts) || {};
+    const total = Number(c.total || 0);
+    if (filter === "all") return true;
+    if (filter === "script") return Number(c.scripts || 0) > 0;
+    if (filter === "user") {
+      return Number(c.plugins || 0) > 0 || Number(c.scripts || 0) > 0;
+    }
+    if (filter === "assets") {
+      const assetish =
+        Number(c.models || 0) +
+        Number(c.textures || 0) +
+        Number(c.anims || 0) +
+        Number(c.stream || 0) +
+        Number(c.patches || 0) +
+        Number(c.overrides || 0) +
+        Number(c.assets || 0);
+      return assetish > 0 || total === 0;
+    }
+    return false;
+  }
+
+  function renderPackageRow(item, query) {
+    const groupKey = `pkg:${item.relative}`;
+    const contents = item.contents || { counts: { total: 0 }, children: [], version: "" };
+    const children = contents.children || [];
+    const versionTag = contents.version
+      ? `v${contents.version}`
+      : item.detail && item.detail.startsWith("v")
+      ? item.detail
+      : "";
+
+    const parentMatch =
+      !query ||
+      String(item.name || "").toLowerCase().includes(query) ||
+      String(item.relative || "").toLowerCase().includes(query) ||
+      versionTag.toLowerCase().includes(query) ||
+      "package".includes(query);
+
+    const matchingChildren = query
+      ? children.filter(
+          (ch) =>
+            String(ch.name || "").toLowerCase().includes(query) ||
+            String(ch.relative || "").toLowerCase().includes(query) ||
+            childDisplayPath(ch).toLowerCase().includes(query) ||
+            String(ch.badge || "").toLowerCase().includes(query) ||
+            String(ch.sub_category || "").toLowerCase().includes(query)
+        )
+      : [];
+
+    if (query && !parentMatch && !matchingChildren.length) return "";
+
+    const isExpanded = state.modsExpanded.has(groupKey) || (Boolean(query) && matchingChildren.length > 0);
+    const visibleChildren = query && !parentMatch && matchingChildren.length > 0 ? matchingChildren : children;
+    const hitSet = new Set(matchingChildren);
+    const undeclaredCount = children.filter((ch) => ch.undeclared).length;
+
+    const childHtml = isExpanded
+      ? `<div class="mod-children ${item.enabled ? "" : "pkg-disabled"}">
+          ${
+            visibleChildren.length
+              ? visibleChildren
+                  .map((ch) => {
+                    const badge = String(ch.badge || ASSET_CAT_LABELS[ch.category] || "ASSET").toUpperCase();
+                    const badgeCls = badge.toLowerCase();
+                    const dispPath = childDisplayPath(ch);
+                    const sz = ch.size_label || formatSize(ch.size || 0);
+                    const isHit = Boolean(query) && hitSet.has(ch);
+                    const ctrl = ch.toggleable
+                      ? `<label class="geo-switch">
+                           <input type="checkbox" data-toggle-kind="pkg-subitem" data-pkg-id="${esc(item.relative)}" data-pkg-subcat="${esc(ch.sub_category)}" data-pkg-subrel="${esc(ch.relative)}" ${ch.enabled ? "checked" : ""}>
+                           <span class="geo-track"></span>
+                         </label>`
+                      : `<span class="mod-pkg-pill" title="Controlled by package master toggle">PKG</span>`;
+                    return `
+                      <div class="mod-child-row ${ch.enabled ? "" : "disabled"} ${ch.toggleable ? "is-toggleable" : ""} ${isHit ? "search-hit" : ""}">
+                        <div class="mod-child-name-wrap">
+                          <span class="mod-badge badge-${esc(badgeCls)}">${esc(badge)}</span>
+                          <span class="mod-child-path" title="${esc(dispPath)}">${esc(dispPath)}</span>
+                          ${ch.undeclared ? `<span class="mod-warn-tag" title="${esc(ch.warning || "Undeclared in manifest")}">Undeclared</span>` : ""}
+                        </div>
+                        <span class="mod-size">${esc(sz)}</span>
+                        <div class="mod-ctrl">
+                          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(ch.path)}" title="Reveal in Explorer">
+                            <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                          </button>
+                          ${ctrl}
+                        </div>
+                      </div>`;
+                  })
+                  .join("")
+              : `<div class="mod-child-empty">No files inside package.</div>`
+          }
+        </div>`
+      : "";
+
+    return `
+      <div class="mod-group-wrap ${isExpanded ? "is-expanded" : ""}">
+        <div class="mod-row mod-group-row mod-pkg-row ${item.enabled ? "" : "disabled"} ${isExpanded ? "expanded" : ""}" data-group-key="${esc(groupKey)}" aria-expanded="${isExpanded}">
+          <div class="mod-name-wrap">
+            <button type="button" class="mod-chevron" tabindex="-1" aria-label="${isExpanded ? "Collapse package" : "Expand package"}">
+              <svg class="ic ic-13 mod-chev-ic" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+            </button>
+            <div class="mod-title-col">
+              <div class="mod-title-line">
+                <span class="mod-name">${esc(item.name)}</span>
+                ${versionTag ? `<span class="mod-core-mark">${esc(versionTag)}</span>` : ""}
+                ${undeclaredCount > 0 ? `<span class="mod-warn-tag" title="${undeclaredCount} undeclared .asi file(s) not listed in vise.mod.json">${undeclaredCount} undeclared</span>` : ""}
+              </div>
+              <div class="mod-sub-summary">${esc(formatPackageSummary(contents))}</div>
+            </div>
+          </div>
+          <span class="mod-ext">PACKAGE</span>
+          <span class="mod-size">${esc(item.size_label)}</span>
+          <div class="mod-ctrl">
+            <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="Reveal package folder">
+              <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            </button>
+            <label class="geo-switch">
+              <input type="checkbox" data-toggle-kind="asset" data-toggle-category="package" data-toggle-name="${esc(item.relative)}" ${item.enabled ? "checked" : ""}>
+              <span class="geo-track"></span>
+            </label>
+          </div>
+        </div>
+        ${childHtml}
+      </div>`;
+  }
+
+  function renderFolderGroupRow(group, query) {
+    const groupKey = group.groupKey;
+    const parentMatch =
+      !query ||
+      group.folderName.toLowerCase().includes(query) ||
+      group.rootTag.toLowerCase().includes(query) ||
+      group.dominantCategory.toLowerCase().includes(query) ||
+      group.dominantBadge.toLowerCase().includes(query);
+
+    const matchingItems = query
+      ? group.items.filter(
+          (i) =>
+            String(i.name || "").toLowerCase().includes(query) ||
+            String(i.relative || "").toLowerCase().includes(query) ||
+            String(i.category || "").toLowerCase().includes(query)
+        )
+      : [];
+
+    if (query && !parentMatch && !matchingItems.length) return "";
+
+    const isExpanded = state.modsExpanded.has(groupKey) || (Boolean(query) && matchingItems.length > 0);
+    const visibleItems = query && !parentMatch && matchingItems.length > 0 ? matchingItems : group.items;
+    const hitSet = new Set(matchingItems);
+    const isMixed = group.groupState === "mixed";
+    const isOff = group.groupState === "off";
+    const countLabel = isMixed
+      ? `<span class="is-mixed">${group.enabledCount}/${group.totalCount} on</span>`
+      : `${group.totalCount} files`;
+    const groupPayload = JSON.stringify(group.items.map((i) => [i.category, i.relative]));
+
+    const childHtml = isExpanded
+      ? `<div class="mod-children">
+          ${visibleItems
+            .map((ch) => {
+              const badge = ASSET_CAT_LABELS[ch.category] || String(ch.category || "ASSET").toUpperCase();
+              const badgeCls = badge.toLowerCase();
+              const disp = ch._childRel || ch.name;
+              const isHit = Boolean(query) && hitSet.has(ch);
+              return `
+                <div class="mod-child-row is-toggleable ${ch.enabled ? "" : "disabled"} ${isHit ? "search-hit" : ""}">
+                  <div class="mod-child-name-wrap">
+                    <span class="mod-badge badge-${esc(badgeCls)}">${esc(badge)}</span>
+                    <span class="mod-child-path" title="${esc(ch.name)}">${esc(disp)}</span>
+                  </div>
+                  <span class="mod-size">${esc(ch.size_label)}</span>
+                  <div class="mod-ctrl">
+                    <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(ch.path)}" title="Reveal in Explorer">
+                      <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                    </button>
+                    <label class="geo-switch">
+                      <input type="checkbox" data-toggle-kind="asset" data-toggle-category="${esc(ch.category)}" data-toggle-name="${esc(ch.relative)}" ${ch.enabled ? "checked" : ""}>
+                      <span class="geo-track"></span>
+                    </label>
+                  </div>
+                </div>`;
+            })
+            .join("")}
+        </div>`
+      : "";
+
+    return `
+      <div class="mod-group-wrap ${isExpanded ? "is-expanded" : ""}">
+        <div class="mod-row mod-group-row mod-folder-row ${isOff ? "disabled" : ""} ${isExpanded ? "expanded" : ""}" data-group-key="${esc(groupKey)}" aria-expanded="${isExpanded}">
+          <div class="mod-name-wrap">
+            <button type="button" class="mod-chevron" tabindex="-1" aria-label="${isExpanded ? "Collapse folder" : "Expand folder"}">
+              <svg class="ic ic-13 mod-chev-ic" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+            </button>
+            <div class="mod-title-col">
+              <div class="mod-title-line">
+                <span class="mod-name">${esc(group.folderName)}</span>
+                <span class="mod-core-mark">${esc(group.rootTag)}</span>
+              </div>
+              <div class="mod-sub-summary">${countLabel}</div>
+            </div>
+          </div>
+          <span class="mod-ext">${esc(group.dominantBadge)}</span>
+          <span class="mod-size">${esc(group.sizeLabel)}</span>
+          <div class="mod-ctrl">
+            <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(group.folderPath)}" title="Reveal folder">
+              <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            </button>
+            <label class="geo-switch">
+              <input type="checkbox" data-toggle-kind="asset-group" data-group-items="${esc(groupPayload)}" ${group.groupState === "on" ? "checked" : ""} ${isMixed ? 'data-indeterminate="1"' : ""}>
+              <span class="geo-track"></span>
+            </label>
+          </div>
+        </div>
+        ${childHtml}
+      </div>`;
+  }
+
   function renderModRow(item) {
     if (item.kind === "asset") {
-      const catLabels = {
-        model: "MODEL",
-        texture: "TEXTURE",
-        anim: "ANIM",
-        stream: "STREAM",
-        package: "PACKAGE",
-        override: "VFS",
-      };
-      const ext = catLabels[item.category] || String(item.category || "ASSET").toUpperCase();
+      const ext = ASSET_CAT_LABELS[item.category] || String(item.category || "ASSET").toUpperCase();
       return `
       <div class="mod-row ${item.enabled ? "" : "disabled"}">
         <div class="mod-name-wrap">
@@ -1134,19 +1580,41 @@
     const corePlugins = state.mods.plugins.filter((p) => p.is_core);
     const scripts = state.mods.scripts;
     const assets = state.mods.assets || [];
+    const packages = assets.filter((a) => a.category === "package");
+    const looseAssets = assets.filter((a) => a.category !== "package");
+    const groupedLoose = groupLooseAssets(looseAssets);
 
+    const subParts = [];
+    if (active) {
+      subParts.push(active.title);
+      if (packages.length) subParts.push(`${packages.length} package${packages.length === 1 ? "" : "s"}`);
+      subParts.push(`${userPlugins.length} user mod${userPlugins.length === 1 ? "" : "s"}`);
+      subParts.push(`${scripts.length} script${scripts.length === 1 ? "" : "s"}`);
+      subParts.push(`${groupedLoose.length} asset ${groupedLoose.length === 1 ? "item" : "items"}`);
+      subParts.push(`${corePlugins.length} core module${corePlugins.length === 1 ? "" : "s"}`);
+    }
     $("#mods-sub").textContent = active
-      ? `${active.title}  ·  ${userPlugins.length} user mods  ·  ${scripts.length} scripts  ·  ${assets.length} models & assets  ·  ${corePlugins.length} core modules`
+      ? subParts.join("  ·  ")
       : "Select an installation on Play to manage mods.";
 
     if (patches) return;
 
     const q = state.modsQuery.trim().toLowerCase();
-    const matches = (item) =>
+    const matchesFlat = (item) =>
       !q ||
       item.name.toLowerCase().includes(q) ||
       (item.category && item.category.toLowerCase().includes(q)) ||
       (item.detail && item.detail.toLowerCase().includes(q));
+
+    const renderLooseEntry = (entry) =>
+      entry.kind === "folder_group"
+        ? renderFolderGroupRow(entry, q)
+        : matchesFlat(entry)
+        ? renderModRow(entry)
+        : "";
+
+    const renderPkgList = (list) => list.map((pkg) => renderPackageRow(pkg, q)).filter(Boolean);
+    const renderLooseList = (list) => list.map(renderLooseEntry).filter(Boolean);
 
     const listEl = $("#mod-list");
     if (!active) {
@@ -1157,32 +1625,61 @@
 
     let html = "";
     if (state.modsFilter === "all") {
-      const userGroup = [...userPlugins, ...scripts].filter(matches);
-      const assetGroup = assets.filter(matches);
-      const coreGroup = corePlugins.filter(matches);
+      const pkgRows = renderPkgList(packages);
+      const userGroup = [...userPlugins, ...scripts].filter(matchesFlat);
+      const looseRows = renderLooseList(groupedLoose);
+      const coreGroup = corePlugins.filter(matchesFlat);
+      if (pkgRows.length) {
+        html += `<div class="mod-group-head"><span>Mod Packages</span><span>${pkgRows.length}</span></div>`;
+        html += pkgRows.join("");
+      }
       if (userGroup.length) {
         html += `<div class="mod-group-head"><span>User Mods &amp; Scripts</span><span>${userGroup.length}</span></div>`;
         html += userGroup.map(renderModRow).join("");
       }
-      if (assetGroup.length) {
-        html += `<div class="mod-group-head"><span>Models, Textures &amp; Packages</span><span>${assetGroup.length}</span></div>`;
-        html += assetGroup.map(renderModRow).join("");
+      if (looseRows.length) {
+        html += `<div class="mod-group-head"><span>Models, Textures &amp; Assets</span><span>${looseRows.length}</span></div>`;
+        html += looseRows.join("");
       }
       if (coreGroup.length) {
         html += `<div class="mod-group-head"><span>Core VISE Modules</span><span>${coreGroup.length}</span></div>`;
         html += coreGroup.map(renderModRow).join("");
       }
     } else if (state.modsFilter === "user") {
-      const rows = userPlugins.filter(matches);
-      if (rows.length) html = rows.map(renderModRow).join("");
+      const pkgRows = renderPkgList(packages.filter((p) => packageMatchesFilter(p, "user")));
+      const pluginRows = userPlugins.filter(matchesFlat).map(renderModRow);
+      if (pkgRows.length) {
+        html += `<div class="mod-group-head"><span>Mod Packages</span><span>${pkgRows.length}</span></div>`;
+        html += pkgRows.join("");
+      }
+      if (pluginRows.length) {
+        if (pkgRows.length) html += `<div class="mod-group-head"><span>User ASI Plugins</span><span>${pluginRows.length}</span></div>`;
+        html += pluginRows.join("");
+      }
     } else if (state.modsFilter === "script") {
-      const rows = scripts.filter(matches);
-      if (rows.length) html = rows.map(renderModRow).join("");
+      const pkgRows = renderPkgList(packages.filter((p) => packageMatchesFilter(p, "script")));
+      const scriptRows = scripts.filter(matchesFlat).map(renderModRow);
+      if (pkgRows.length) {
+        html += `<div class="mod-group-head"><span>Script Packages</span><span>${pkgRows.length}</span></div>`;
+        html += pkgRows.join("");
+      }
+      if (scriptRows.length) {
+        if (pkgRows.length) html += `<div class="mod-group-head"><span>Standalone Scripts</span><span>${scriptRows.length}</span></div>`;
+        html += scriptRows.join("");
+      }
     } else if (state.modsFilter === "assets") {
-      const rows = assets.filter(matches);
-      if (rows.length) html = rows.map(renderModRow).join("");
+      const pkgRows = renderPkgList(packages.filter((p) => packageMatchesFilter(p, "assets")));
+      const looseRows = renderLooseList(groupedLoose);
+      if (pkgRows.length) {
+        html += `<div class="mod-group-head"><span>Asset &amp; Mod Packages</span><span>${pkgRows.length}</span></div>`;
+        html += pkgRows.join("");
+      }
+      if (looseRows.length) {
+        if (pkgRows.length) html += `<div class="mod-group-head"><span>Models, Textures &amp; Overrides</span><span>${looseRows.length}</span></div>`;
+        html += looseRows.join("");
+      }
     } else if (state.modsFilter === "core") {
-      const rows = corePlugins.filter(matches);
+      const rows = corePlugins.filter(matchesFlat);
       if (rows.length) html = rows.map(renderModRow).join("");
     }
 
@@ -1192,6 +1689,9 @@
         : `<div class="empty-block"><strong>Nothing installed in this category</strong>Drag and drop any .asi, .luau, .zdr/.zft model, .dgtex texture, .vpatch.json, or .zip onto this window to install.</div>`;
     }
     listEl.innerHTML = html;
+    listEl.querySelectorAll('input[data-indeterminate="1"]').forEach((el) => {
+      el.indeterminate = true;
+    });
 
     const all = [...state.mods.plugins, ...scripts, ...assets];
     const enabledCount = all.filter((x) => x.enabled).length;
@@ -1941,11 +2441,29 @@
       if (!input) return;
       tickSound(input.checked ? 600 : 420);
       const kind = input.dataset.toggleKind;
-      const res =
-        kind === "asset"
-          ? await callApi("toggle_asset", input.dataset.toggleCategory, input.dataset.toggleName, input.checked)
-          : await callApi(kind === "plugin" ? "toggle_plugin" : "toggle_script", input.dataset.toggleName, input.checked);
-      if (res.ok) {
+      let res;
+      if (kind === "asset-group") {
+        let items = [];
+        try {
+          items = JSON.parse(input.dataset.groupItems || "[]");
+        } catch (_) {
+          items = [];
+        }
+        res = await callApi("toggle_asset_group", items, input.checked);
+      } else if (kind === "pkg-subitem") {
+        res = await callApi(
+          "toggle_package_subitem",
+          input.dataset.pkgId,
+          input.dataset.pkgSubcat,
+          input.dataset.pkgSubrel,
+          input.checked
+        );
+      } else if (kind === "asset") {
+        res = await callApi("toggle_asset", input.dataset.toggleCategory, input.dataset.toggleName, input.checked);
+      } else {
+        res = await callApi(kind === "plugin" ? "toggle_plugin" : "toggle_script", input.dataset.toggleName, input.checked);
+      }
+      if (res && res.ok) {
         state.mods = {
           plugins: res.mods.plugins || [],
           scripts: res.mods.scripts || [],
@@ -1955,13 +2473,29 @@
         renderGlobal();
         renderMods();
       } else {
-        input.checked = !input.checked;
-        showToast(res.error || "Toggle failed", "error");
+        renderMods();
+        showToast((res && res.error) || "Toggle failed", "error");
       }
     });
     $("#mod-list").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-reveal-file]");
-      if (btn) callApi("reveal_file", btn.dataset.revealFile);
+      if (btn) {
+        callApi("reveal_file", btn.dataset.revealFile);
+        return;
+      }
+      if (e.target.closest(".mod-ctrl")) return;
+      const groupRow = e.target.closest(".mod-group-row");
+      if (groupRow && groupRow.dataset.groupKey) {
+        const key = groupRow.dataset.groupKey;
+        if (state.modsExpanded.has(key)) {
+          state.modsExpanded.delete(key);
+          tickSound(440);
+        } else {
+          state.modsExpanded.add(key);
+          tickSound(540);
+        }
+        renderMods();
+      }
     });
 
     // Patches filter
@@ -2169,7 +2703,8 @@
     $("#hud-secondary-hint").onclick = triggerSecondaryShortcut;
     $("#hud-back-hint").onclick = triggerGamepadBack;
 
-    // Expose hook for preview/testing input mode glyphs
+    // Expose hooks for preview/testing
+    window.__viseGroupLooseAssets = groupLooseAssets;
     window.__viseSetInputMode = (mode) => {
       setInputMode(mode);
       if (mode !== "keyboard") {

@@ -22,6 +22,7 @@ ACCEPTED_BUNDLE_MANIFEST_SCHEMAS: frozenset[str] = frozenset(
 PRESET_MANIFEST_SCHEMA = "vise.xml_preset.v1"
 PRESET_STATE_SCHEMA = "vise.xml_preset_state.v1"
 XML_PATCH_SCHEMA = "vise.xml_patch.v1"
+MOD_PACKAGE_SCHEMA = "vise.mod.v1"
 REPORT_BUNDLE_SCHEMA = "vise.report_bundle.v1"
 
 

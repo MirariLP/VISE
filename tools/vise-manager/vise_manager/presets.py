@@ -373,34 +373,77 @@ def _load_state_overrides(mods_root: Path) -> dict[str, bool]:
     return overrides
 
 
-def scan_presets(mods_root: Path) -> list[PresetInfo]:
-    """Discover, validate and resolve all presets under ``mods_root``.
+def _iter_active_package_patch_dirs(packages_root: Optional[Path]) -> list[tuple[str, Path]]:
+    """Return ``(pkg_id, packages/<pkg_id>/patches)`` for active packages."""
+    if packages_root is None:
+        return []
+    pkg_root = Path(packages_root)
+    if _is_link(pkg_root) or not pkg_root.is_dir():
+        return []
+    try:
+        children = sorted(pkg_root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+    found: list[tuple[str, Path]] = []
+    for child in children:
+        try:
+            if child.name.startswith(".") or _is_link(child) or not child.is_dir():
+                continue
+            patches_dir = child / "patches"
+            if _is_link(patches_dir) or not patches_dir.is_dir():
+                continue
+            found.append((child.name, patches_dir))
+        except OSError:
+            continue
+    return found
 
-    Returns presets in sorted manifest path order with state overrides applied
-    and radio groups enforced. Invalid manifests, dot directories, symlinks,
-    manifests deeper than 8 levels and duplicate ids are skipped silently.
-    Missing ``mods_root`` yields an empty list.
+
+def scan_presets(
+    mods_root: Path,
+    packages_root: Optional[Path] = None,
+) -> list[PresetInfo]:
+    """Discover, validate and resolve all presets under ``mods_root`` and active packages.
+
+    When ``packages_root`` is provided, active ``packages/<id>/patches/**/preset.json``
+    manifests are discovered alongside ``mods/`` using the ``@pkg/<id>/patches/...``
+    relative prefix matching C++ ``PresetRegistry``. Returns presets in sorted
+    manifest path order with state overrides applied and radio groups enforced.
     """
     mods_root = Path(mods_root)
-    if _is_link(mods_root) or not mods_root.is_dir():
+    has_mods = not _is_link(mods_root) and mods_root.is_dir()
+    pkg_patch_dirs = _iter_active_package_patch_dirs(packages_root)
+    if not has_mods and not pkg_patch_dirs:
         return []
 
-    found: list[Path] = []
-    _collect_manifests(mods_root, found, 0)
+    manifests: list[tuple[str, Path]] = []
+    if has_mods:
+        found: list[Path] = []
+        _collect_manifests(mods_root, found, 0)
 
-    def _sort_key(path: Path) -> str:
-        try:
-            return path.relative_to(mods_root).as_posix()
-        except ValueError:
-            return path.as_posix()
+        def _sort_key(path: Path) -> str:
+            try:
+                return path.relative_to(mods_root).as_posix()
+            except ValueError:
+                return path.as_posix()
 
-    found.sort(key=_sort_key)
+        found.sort(key=_sort_key)
+        for path in found:
+            relative_parent = path.parent.relative_to(mods_root)
+            relative_dir = "" if relative_parent == Path(".") else relative_parent.as_posix()
+            manifests.append((relative_dir, path))
+
+    for pkg_id, patches_dir in pkg_patch_dirs:
+        pkg_found: list[Path] = []
+        _collect_manifests(patches_dir, pkg_found, 0)
+        pkg_found.sort(key=lambda p: p.relative_to(patches_dir).as_posix())
+        for path in pkg_found:
+            rel_parent = path.parent.relative_to(patches_dir)
+            suffix = "" if rel_parent == Path(".") else "/" + rel_parent.as_posix()
+            manifests.append((f"@pkg/{pkg_id}/patches{suffix}", path))
 
     presets: list[PresetInfo] = []
     seen_ids: set[str] = set()
-    for path in found:
-        relative_parent = path.parent.relative_to(mods_root)
-        relative_dir = "" if relative_parent == Path(".") else relative_parent.as_posix()
+    for relative_dir, path in manifests:
         raw = _read_limited(path)
         if raw is None:
             continue
@@ -412,7 +455,7 @@ def scan_presets(mods_root: Path) -> list[PresetInfo]:
         seen_ids.add(preset.id)
         presets.append(preset)
 
-    overrides = _load_state_overrides(mods_root)
+    overrides = _load_state_overrides(mods_root) if has_mods else {}
     explicit_on: set[str] = set()
     for preset in presets:
         if preset.id in overrides:
@@ -465,14 +508,19 @@ def save_preset_state(mods_root: Path, presets: Sequence[PresetInfo]) -> Path:
     return destination
 
 
-def set_preset_enabled(mods_root: Path, preset_id: str, enabled: bool) -> list[PresetInfo]:
+def set_preset_enabled(
+    mods_root: Path,
+    preset_id: str,
+    enabled: bool,
+    packages_root: Optional[Path] = None,
+) -> list[PresetInfo]:
     """Enable/disable one preset, persist state and return the refreshed list.
 
     Enabling a grouped preset turns off every other preset in the same group.
     Raises :class:`PresetError` when ``preset_id`` does not exist.
     """
     mods_root = Path(mods_root)
-    presets = scan_presets(mods_root)
+    presets = scan_presets(mods_root, packages_root=packages_root)
     target: Optional[PresetInfo] = None
     for preset in presets:
         if preset.id == preset_id:
@@ -486,7 +534,7 @@ def set_preset_enabled(mods_root: Path, preset_id: str, enabled: bool) -> list[P
             if preset is not target and preset.group == target.group:
                 preset.enabled = False
     save_preset_state(mods_root, presets)
-    return scan_presets(mods_root)
+    return scan_presets(mods_root, packages_root=packages_root)
 
 
 # ---------------------------------------------------------------------------
@@ -1366,35 +1414,60 @@ def _is_patch_enabled(rel_path: str, presets: Sequence[PresetInfo]) -> bool:
 
 
 def detect_patch_conflicts(
-    mods_root: Path, *, enabled_only: bool = False
+    mods_root: Path,
+    *,
+    enabled_only: bool = False,
+    packages_root: Optional[Path] = None,
 ) -> list[PresetConflict]:
-    """Scan ``mods_root`` for ``.vpatch.json`` files and report conflicts.
+    """Scan ``mods_root`` (and optional active packages) for ``.vpatch.json`` conflicts.
 
     With ``enabled_only=True`` patch files owned by a disabled preset are
     skipped (replicating ``PresetRegistry::is_patch_file_enabled``); standalone
-    patches always stay active. With ``enabled_only=False`` every patch file is
-    included, matching ``tools/vpatch_check.py conflicts <mods_root>``.
+    patches always stay active. Active package patches use the
+    ``@pkg/<id>/patches/...`` relative prefix matching C++ ``XmlPatchStore``.
     """
     mods_root = Path(mods_root)
-    if not mods_root.is_dir():
+    has_mods = not _is_link(mods_root) and mods_root.is_dir()
+    pkg_patch_dirs = _iter_active_package_patch_dirs(packages_root)
+    if not has_mods and not pkg_patch_dirs:
         return []
 
-    files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(mods_root, followlinks=False):
-        dirnames.sort()
-        for name in sorted(filenames):
-            if name.endswith(".vpatch.json"):
-                files.append(Path(dirpath) / name)
-    if not files:
+    found_entries: list[tuple[str, Path]] = []
+    if has_mods:
+        for dirpath, dirnames, filenames in os.walk(mods_root, followlinks=False):
+            dirnames.sort()
+            for name in sorted(filenames):
+                if name.endswith(".vpatch.json"):
+                    full = Path(dirpath) / name
+                    try:
+                        relative = full.relative_to(mods_root).as_posix()
+                    except ValueError:
+                        relative = full.as_posix()
+                    found_entries.append((relative, full))
+
+    for pkg_id, patches_dir in pkg_patch_dirs:
+        for dirpath, dirnames, filenames in os.walk(patches_dir, followlinks=False):
+            cur = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not _is_link(cur / d)
+            )
+            for name in sorted(filenames):
+                if not name.endswith(".vpatch.json"):
+                    continue
+                full = cur / name
+                if _is_link(full):
+                    continue
+                rel_inside = full.relative_to(patches_dir).as_posix()
+                found_entries.append((f"@pkg/{pkg_id}/patches/{rel_inside}", full))
+
+    if not found_entries:
         return []
 
-    presets: list[PresetInfo] = scan_presets(mods_root) if enabled_only else []
+    presets: list[PresetInfo] = (
+        scan_presets(mods_root, packages_root=packages_root) if enabled_only else []
+    )
     documents: list[tuple[str, dict[str, Any]]] = []
-    for path in files:
-        try:
-            relative = path.relative_to(mods_root).as_posix()
-        except ValueError:
-            relative = path.as_posix()
+    for relative, path in found_entries:
         if enabled_only and not _is_patch_enabled(relative, presets):
             continue
         payload = _load_patch_file(path)

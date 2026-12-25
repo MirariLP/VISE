@@ -19,7 +19,14 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from .mods import _route_single_mod_name, _validate_zip_rel
+from .mods import (
+    _PROTECTED_CORE_NAMES,
+    _is_valid_package_id,
+    _prune_empty_parents,
+    _route_single_mod_name,
+    _sanitize_package_id,
+    _validate_zip_rel,
+)
 from .models import APP_VERSION, ViseManagerError
 from .settings import DEFAULT_HUB_URL
 
@@ -267,6 +274,8 @@ def _parts(name):
 
 def _route(name):
     parts = _parts(name)
+    if parts[-1].lower() in _PROTECTED_CORE_NAMES:
+        raise HubError(f"Protected runtime file is not allowed: {name}")
     if len(parts) == 1:
         target = _route_single_mod_name(name)
         if target:
@@ -276,6 +285,14 @@ def _route(name):
         return Path(*parts)
     if len(parts) >= 3 and parts[:2] in (("mods", "stream"), ("mods", "patches"), ("mods", "textures")):
         return Path(*parts)
+    if len(parts) >= 3 and parts[0] == "packages":
+        pkg_id = parts[1]
+        if pkg_id == ".disabled":
+            if len(parts) >= 4 and _is_valid_package_id(parts[2]):
+                return Path(*parts)
+            raise HubError(f"Unsupported Hub file: {name}")
+        if _is_valid_package_id(pkg_id):
+            return Path(*parts)
     raise HubError(f"Unsupported Hub file: {name}")
 
 
@@ -294,7 +311,7 @@ def _target(root, name):
 
 
 _SAFE_ZIP_SKIP_EXTS = (".txt", ".md")
-_SAFE_ZIP_SKIP_NAMES = {"license", "readme", "changelog", "manifest.json", "vise.mod.json"}
+_SAFE_ZIP_SKIP_NAMES = {"license", "readme", "changelog", "manifest.json"}
 
 
 def _is_skippable_zip_doc(parts) -> bool:
@@ -326,21 +343,62 @@ def _stage(package, filename, stage):
             if not entry.is_dir():
                 files.append((entry, parts))
         roots = {parts[0] for _, parts in files}
-        wrapped = len(roots) == 1 and roots.isdisjoint({"scripts", "plugins", "mods"})
-        for entry, parts in files:
-            if wrapped and len(parts) > 1:
-                parts = parts[1:]
-            if _is_skippable_zip_doc(parts):
-                continue
-            name = _route("/".join(parts)).as_posix()
-            dest = stage / str(len(planned))
-            with archive.open(entry) as source, dest.open("xb") as output:
-                shutil.copyfileobj(source, output)
-            planned[name] = dest
-            staged_count += 1
+        wrapped = (
+            len(roots) == 1
+            and roots.isdisjoint({"scripts", "plugins", "mods", "packages"})
+            and all(len(parts) > 1 for _, parts in files)
+        )
+        logical = [
+            (entry, parts[1:] if wrapped else parts)
+            for entry, parts in files
+        ]
+        manifest_entry = next(
+            (entry for entry, parts in logical if len(parts) == 1 and parts[0].lower() == "vise.mod.json"),
+            None,
+        )
+        if manifest_entry is not None:
+            fallback_id = _sanitize_package_id(
+                next(iter(roots)) if wrapped else Path(filename).stem,
+                replace_sep="-",
+                fallback="mod",
+            )
+            pkg_id = fallback_id
+            try:
+                meta = json.loads(archive.read(manifest_entry).decode("utf-8-sig"))
+                raw_id = meta.get("id") if isinstance(meta, dict) else None
+                if isinstance(raw_id, str) and raw_id.strip():
+                    pkg_id = _sanitize_package_id(raw_id, fallback=fallback_id)
+            except (OSError, ValueError, UnicodeDecodeError):
+                pass
+            for entry, parts in logical:
+                name = _route("/".join(("packages", pkg_id, *parts))).as_posix()
+                dest = stage / str(len(planned))
+                with archive.open(entry) as source, dest.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                planned[name] = dest
+                staged_count += 1
+        else:
+            for entry, parts in logical:
+                if _is_skippable_zip_doc(parts):
+                    continue
+                name = _route("/".join(parts)).as_posix()
+                dest = stage / str(len(planned))
+                with archive.open(entry) as source, dest.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                planned[name] = dest
+                staged_count += 1
     if not planned or len({key.casefold() for key in planned}) != staged_count:
         raise HubError("Empty or duplicate archive paths.")
     return planned
+
+
+def _disabled_counterpart(root: Path, name: str) -> Path | None:
+    parts = _parts(name)
+    if len(parts) == 2 and parts[0] in ("scripts", "plugins"):
+        return _target(root, f"{parts[0]}/.disabled/{parts[1]}")
+    if len(parts) >= 3 and parts[0] == "packages" and parts[1] != ".disabled":
+        return _target(root, "/".join(("packages", ".disabled", *parts[1:])))
+    return None
 
 
 def _commit(root, ledger, slug, record, planned, stage):
@@ -348,8 +406,10 @@ def _commit(root, ledger, slug, record, planned, stage):
     old = {}
     for name in previous.get("files", []):
         path = _target(root, name)
-        if not path.exists() and path.parent.name in ("scripts", "plugins"):
-            path = _target(root, f"{path.parent.name}/.disabled/{path.name}")
+        if not path.exists():
+            alt = _disabled_counterpart(root, name)
+            if alt is not None and alt.exists():
+                path = alt
         if path.exists():
             if not path.is_file() or _digest(path) != previous["hashes"][name]:
                 raise HubError(f"Locally modified file: {name}")
@@ -358,10 +418,9 @@ def _commit(root, ledger, slug, record, planned, stage):
     targets = {}
     for name, source in planned.items():
         path = _target(root, name)
-        if path.parent.name in ("scripts", "plugins"):
-            disabled = _target(root, f"{path.parent.name}/.disabled/{path.name}")
-            if disabled.exists():
-                path = disabled
+        alt = _disabled_counterpart(root, name)
+        if alt is not None and alt.exists():
+            path = alt
         if path.exists() and path not in old.values():
             raise HubError(f"File already exists: {name}")
         targets[path] = source
@@ -389,6 +448,15 @@ def _commit(root, ledger, slug, record, planned, stage):
         for path, backup in backups.items():
             backup.replace(path)
         raise
+    # Prune empty package subdirectories left behind after an uninstall/update.
+    pkg_stop = root / "packages"
+    for removed in old.values():
+        if removed not in targets:
+            try:
+                removed.relative_to(pkg_stop)
+            except ValueError:
+                continue
+            _prune_empty_parents(removed.parent, pkg_stop)
 
 
 def install(root, item, package):

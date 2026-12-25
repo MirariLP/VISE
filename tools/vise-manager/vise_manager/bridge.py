@@ -745,8 +745,11 @@ class ManagerBridge:
             if active_install is not None:
                 try:
                     mods_root = active_install.runner_dir / "mods"
-                    if mods_root.is_dir():
-                        conflict_count = len(presets_mod.detect_patch_conflicts(mods_root))
+                    packages_root = active_install.runner_dir / "packages"
+                    if mods_root.is_dir() or packages_root.is_dir():
+                        conflict_count = len(
+                            presets_mod.detect_patch_conflicts(mods_root, packages_root=packages_root)
+                        )
                 except Exception:
                     conflict_count = 0
             from .protocol import is_protocol_registered
@@ -1302,8 +1305,9 @@ class ManagerBridge:
             }
             for item in mods_mod.list_scripts(install.runner_dir)
         ]
-        assets = [
-            {
+        assets: list[dict[str, Any]] = []
+        for item in mods_mod.list_assets(install.runner_dir):
+            asset_entry: dict[str, Any] = {
                 "name": item.name,
                 "kind": "asset",
                 "category": item.category,
@@ -1315,8 +1319,12 @@ class ManagerBridge:
                 "detail": item.detail,
                 "toggleable": item.toggleable,
             }
-            for item in mods_mod.list_assets(install.runner_dir)
-        ]
+            if item.category == "package":
+                contents = mods_mod.inspect_package_contents(item.path, item.enabled)
+                for child in contents.get("children", []):
+                    child["size_label"] = _format_size(int(child.get("size", 0)))
+                asset_entry["contents"] = contents
+            assets.append(asset_entry)
         return {
             "ok": True,
             "runner_id": install.id,
@@ -1344,6 +1352,75 @@ class ManagerBridge:
         state = self.get_state()
         self._emit("state", state)
         return {"ok": True, "enabled": item.enabled, "mods": self.get_mods(install.id), "state": state}
+
+    def toggle_asset_group(
+        self,
+        items: list[Any],
+        enabled: bool,
+        runner_id: str | None = None,
+    ) -> dict[str, Any]:
+        install = self._get_install(runner_id)
+        if install is None:
+            return {"ok": False, "error": "No runner selected."}
+        if not isinstance(items, (list, tuple)) or not items:
+            return {"ok": False, "error": "No assets provided for group toggle."}
+        pairs: list[tuple[str, str]] = []
+        for raw in items:
+            if isinstance(raw, (list, tuple)) and len(raw) == 2:
+                pairs.append((str(raw[0]), str(raw[1])))
+            elif isinstance(raw, Mapping) and "category" in raw and "relative" in raw:
+                pairs.append((str(raw["category"]), str(raw["relative"])))
+            else:
+                return {"ok": False, "error": "Invalid asset item in group toggle."}
+        try:
+            toggled = mods_mod.toggle_asset_group(install.runner_dir, pairs, bool(enabled))
+        except ViseManagerError as exc:
+            return {"ok": False, "error": _friendly_error(exc)}
+        self._log(f"{'Enabled' if enabled else 'Disabled'} {len(toggled)} asset(s).")
+        state = self.get_state()
+        self._emit("state", state)
+        return {
+            "ok": True,
+            "enabled": bool(enabled),
+            "count": len(toggled),
+            "mods": self.get_mods(install.id),
+            "state": state,
+        }
+
+    def toggle_package_subitem(
+        self,
+        pkg_id: str,
+        sub_category: str,
+        sub_relative: str,
+        enabled: bool,
+        runner_id: str | None = None,
+    ) -> dict[str, Any]:
+        install = self._get_install(runner_id)
+        if install is None:
+            return {"ok": False, "error": "No runner selected."}
+        try:
+            sub = mods_mod.toggle_package_subitem(
+                install.runner_dir,
+                pkg_id,
+                sub_category,
+                sub_relative,
+                bool(enabled),
+            )
+        except ViseManagerError as exc:
+            return {"ok": False, "error": _friendly_error(exc)}
+        self._log(
+            f"Package {sub['pkg_id']} {sub['sub_category']}/{sub['relative']} "
+            f"{'enabled' if sub['enabled'] else 'disabled'}."
+        )
+        state = self.get_state()
+        self._emit("state", state)
+        return {
+            "ok": True,
+            "enabled": sub["enabled"],
+            "item": sub,
+            "mods": self.get_mods(install.id),
+            "state": state,
+        }
 
     def toggle_plugin(self, name: str, enabled: bool, runner_id: str | None = None) -> dict[str, Any]:
         install = self._get_install(runner_id)
@@ -1622,8 +1699,14 @@ class ManagerBridge:
         if install is None:
             return {"ok": True, "presets": [], "conflicts": [], "mods_dir": ""}
         mods_root = install.runner_dir / "mods"
-        items = presets_mod.scan_presets(mods_root) if mods_root.is_dir() else []
-        conflicts = presets_mod.detect_patch_conflicts(mods_root) if mods_root.is_dir() else []
+        packages_root = install.runner_dir / "packages"
+        has_any = mods_root.is_dir() or packages_root.is_dir()
+        items = presets_mod.scan_presets(mods_root, packages_root=packages_root) if has_any else []
+        conflicts = (
+            presets_mod.detect_patch_conflicts(mods_root, packages_root=packages_root)
+            if has_any
+            else []
+        )
         return {
             "ok": True,
             "runner_id": install.id,
@@ -1668,8 +1751,14 @@ class ManagerBridge:
         if install is None:
             return {"ok": False, "error": "No runner selected."}
         mods_root = install.runner_dir / "mods"
+        packages_root = install.runner_dir / "packages"
         try:
-            presets_mod.set_preset_enabled(mods_root, preset_id, bool(enabled))
+            presets_mod.set_preset_enabled(
+                mods_root,
+                preset_id,
+                bool(enabled),
+                packages_root=packages_root,
+            )
         except ViseManagerError as exc:
             return {"ok": False, "error": _friendly_error(exc)}
         self._log(f"Preset {preset_id} {'enabled' if enabled else 'disabled'}.")

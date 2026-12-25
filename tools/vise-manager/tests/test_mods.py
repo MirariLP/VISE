@@ -317,7 +317,7 @@ def test_install_mod_file_routes_single_files_and_zips(tmp_path: Path) -> None:
     with pytest.raises(ModToggleError):
         install_mod_file(runner, bad_zip)
 
-    # One-folder VISE mod package zip -> packages/<id>/ + projected stream/ & textures/
+    # One-folder VISE mod package zip -> packages/<id>/ ONLY (zero duplication into mods/)
     pkg_zip = staging / "roblox_jason-v1.0.0.zip"
     with zipfile.ZipFile(pkg_zip, "w") as zf:
         zf.writestr(
@@ -329,13 +329,17 @@ def test_install_mod_file_routes_single_files_and_zips(tmp_path: Path) -> None:
         zf.writestr("roblox_jason/stream/addon/roblox_jason_head.ztyp", b"RSC8TYP")
         zf.writestr("roblox_jason/textures/roblox_jason_diff.dgtex", b"DGTXDIFF")
     installed_pkg = install_mod_file(runner, pkg_zip)
-    assert "packages/roblox_jason/vise.mod.json" in installed_pkg
-    assert "packages/roblox_jason/scripts/main.luau" in installed_pkg
-    assert "mods/stream/roblox_jason/addon/roblox_jason_head.zdr" in installed_pkg
-    assert "mods/stream/roblox_jason/addon/roblox_jason_head.ztyp" in installed_pkg
-    assert "mods/textures/roblox_jason_diff.dgtex" in installed_pkg
-    assert (runner / "mods" / "stream" / "roblox_jason" / "addon" / "roblox_jason_head.zdr").read_bytes() == b"RSC8HEAD"
-    assert (runner / "mods" / "textures" / "roblox_jason_diff.dgtex").read_bytes() == b"DGTXDIFF"
+    assert set(installed_pkg) == {
+        "packages/roblox_jason/vise.mod.json",
+        "packages/roblox_jason/scripts/main.luau",
+        "packages/roblox_jason/stream/addon/roblox_jason_head.zdr",
+        "packages/roblox_jason/stream/addon/roblox_jason_head.ztyp",
+        "packages/roblox_jason/textures/roblox_jason_diff.dgtex",
+    }
+    assert (runner / "packages" / "roblox_jason" / "stream" / "addon" / "roblox_jason_head.zdr").read_bytes() == b"RSC8HEAD"
+    assert (runner / "packages" / "roblox_jason" / "textures" / "roblox_jason_diff.dgtex").read_bytes() == b"DGTXDIFF"
+    assert not (runner / "mods" / "stream" / "roblox_jason").exists()
+    assert not (runner / "mods" / "textures" / "roblox_jason_diff.dgtex").exists()
 
 
 def test_list_toggle_and_summarize_existing_models_and_assets(tmp_path: Path) -> None:
@@ -408,3 +412,293 @@ def test_list_toggle_and_summarize_existing_models_and_assets(tmp_path: Path) ->
         toggle_asset(runner, "model", "../evil.zdr", False)
     with pytest.raises(ModToggleError):
         toggle_asset(runner, "override", "stream/cheetah.zdr", False)
+
+
+def test_inspect_package_contents_and_toggle_subitems(tmp_path) -> None:
+    import json
+    from vise_manager.mods import inspect_package_contents, toggle_asset, toggle_package_subitem
+
+    runner = tmp_path / "runner"
+    pkg = runner / "packages" / "com.vice.rig_pack"
+    (pkg / "scripts" / "lib").mkdir(parents=True)
+    (pkg / "plugins").mkdir(parents=True)
+    (pkg / "stream" / "addon").mkdir(parents=True)
+    (pkg / "stream" / ".disabled").mkdir(parents=True)
+    (pkg / "textures").mkdir(parents=True)
+    (pkg / "patches").mkdir(parents=True)
+    (pkg / "overrides" / "common" / "data").mkdir(parents=True)
+    (pkg / "assets").mkdir(parents=True)
+
+    (pkg / "vise.mod.json").write_text(
+        json.dumps(
+            {
+                "schema": "vise.mod.v1",
+                "id": "com.vice.rig_pack",
+                "name": "Vice Rig Pack",
+                "version": "2.1.0",
+                "entry": "scripts/main.luau",
+                "plugins": ["plugins/rig_native.asi"],
+                "load_order": 5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "scripts" / "main.luau").write_text("return true\n", encoding="utf-8")
+    (pkg / "scripts" / "lib" / "helpers.luau").write_text("return {}\n", encoding="utf-8")
+    (pkg / "plugins" / "rig_native.asi").write_bytes(b"MZ-DECLARED")
+    (pkg / "plugins" / "sneaky.asi").write_bytes(b"MZ-UNDECLARED")
+    (pkg / "stream" / "addon" / "head.zdr").write_bytes(b"RSC8HEAD")
+    (pkg / "stream" / ".disabled" / "emote.zcd").write_bytes(b"RSC8ANIM")
+    (pkg / "textures" / "diff.dgtex").write_bytes(b"DGTX1")
+    (pkg / "patches" / "tune.vpatch.json").write_text("{}", encoding="utf-8")
+    (pkg / "overrides" / "common" / "data" / "peds.meta").write_text("<xml/>", encoding="utf-8")
+    (pkg / "assets" / "preview.png").write_bytes(b"PNG")
+
+    info = inspect_package_contents(pkg, True)
+    assert info["has_manifest"] is True
+    assert info["id"] == "com.vice.rig_pack"
+    assert info["name"] == "Vice Rig Pack"
+    assert info["version"] == "2.1.0"
+    assert info["entry"] == "scripts/main.luau"
+    assert info["plugins"] == ["plugins/rig_native.asi"]
+    assert info["load_order"] == 5
+    assert info["counts"] == {
+        "scripts": 2,
+        "plugins": 2,
+        "models": 1,
+        "textures": 1,
+        "anims": 1,
+        "stream": 0,
+        "patches": 1,
+        "overrides": 1,
+        "assets": 1,
+        "total": 10,
+    }
+
+    by_rel = {(c["sub_category"], c["relative"]): c for c in info["children"]}
+    assert by_rel[("scripts", "scripts/main.luau")]["toggleable"] is False
+    assert by_rel[("scripts", "scripts/lib/helpers.luau")]["badge"] == "LUAU"
+    assert by_rel[("plugins", "plugins/rig_native.asi")]["undeclared"] is False
+    assert by_rel[("plugins", "plugins/sneaky.asi")]["undeclared"] is True
+    assert by_rel[("plugins", "plugins/sneaky.asi")]["warning"]
+    assert by_rel[("stream", "addon/head.zdr")]["enabled"] is True
+    assert by_rel[("stream", "addon/head.zdr")]["toggleable"] is True
+    assert by_rel[("stream", "emote.zcd")]["enabled"] is False
+    assert by_rel[("stream", "emote.zcd")]["badge"] == "ANIM"
+    assert by_rel[("textures", "diff.dgtex")]["badge"] == "TEXTURE"
+    assert by_rel[("patches", "tune.vpatch.json")]["badge"] == "PATCH"
+    assert by_rel[("overrides", "common/data/peds.meta")]["badge"] == "VFS"
+    assert by_rel[("assets", "assets/preview.png")]["toggleable"] is False
+
+    # Toggle sub-items on an active package (stream, textures, patches, overrides)
+    t_stream = toggle_package_subitem(runner, "com.vice.rig_pack", "stream", "addon/head.zdr", False)
+    assert t_stream["enabled"] is False
+    assert (pkg / "stream" / ".disabled" / "addon" / "head.zdr").is_file()
+    assert not (pkg / "stream" / "addon").exists()  # empty parent pruned
+
+    t_tex = toggle_package_subitem(runner, "com.vice.rig_pack", "textures", "diff.dgtex", False)
+    assert t_tex["enabled"] is False
+    assert (pkg / "textures" / ".disabled" / "diff.dgtex").is_file()
+
+    t_patch = toggle_package_subitem(runner, "com.vice.rig_pack", "patches", "tune.vpatch.json", False)
+    assert t_patch["enabled"] is False
+    assert (pkg / "patches" / ".disabled" / "tune.vpatch.json").is_file()
+
+    t_ov = toggle_package_subitem(runner, "com.vice.rig_pack", "overrides", "common/data/peds.meta", False)
+    assert t_ov["enabled"] is False
+    assert (pkg / "overrides" / ".disabled" / "common" / "data" / "peds.meta").is_file()
+
+    # Disable the whole package, then re-enable a sub-item inside packages/.disabled/<id>/!
+    toggle_asset(runner, "package", "com.vice.rig_pack", False)
+    disabled_pkg = runner / "packages" / ".disabled" / "com.vice.rig_pack"
+    assert disabled_pkg.is_dir()
+    t_re = toggle_package_subitem(runner, "com.vice.rig_pack", "stream", "addon/head.zdr", True)
+    assert t_re["pkg_enabled"] is False
+    assert t_re["enabled"] is True
+    assert (disabled_pkg / "stream" / "addon" / "head.zdr").is_file()
+
+    # Non-toggleable sub-categories and traversal refused
+    for bad_args in (
+        ("com.vice.rig_pack", "scripts", "main.luau", False),
+        ("com.vice.rig_pack", "plugins", "rig_native.asi", False),
+        ("com.vice.rig_pack", "assets", "preview.png", False),
+        ("com.vice.rig_pack", "stream", "../escape.zdr", False),
+        ("../evil", "stream", "addon/head.zdr", False),
+        ("com.vice.rig_pack", "textures", "not_tex.png", False),
+        ("com.vice.rig_pack", "patches", "not_patch.json", False),
+        ("com.vice.rig_pack", "overrides", "flat.meta", False),
+    ):
+        with pytest.raises(ModToggleError):
+            toggle_package_subitem(runner, *bad_args)
+
+
+def test_toggle_asset_group_all_mixed_invalid_and_rollback(tmp_path, monkeypatch) -> None:
+    import shutil as _shutil
+    from vise_manager.mods import toggle_asset_group
+
+    runner = tmp_path / "runner"
+    (runner / "mods" / "stream" / "cars").mkdir(parents=True)
+    (runner / "mods" / "stream" / ".disabled" / "cars").mkdir(parents=True)
+    (runner / "mods" / "stream" / "cars" / "adder.zdr").write_bytes(b"A")
+    (runner / "mods" / "stream" / "cars" / "cheetah.zdr").write_bytes(b"C")
+    (runner / "mods" / "stream" / ".disabled" / "cars" / "banshee.zdr").write_bytes(b"B")
+
+    group_items = [
+        ("model", "cars/adder.zdr"),
+        ("model", "cars/cheetah.zdr"),
+        ("model", "cars/banshee.zdr"),
+    ]
+
+    # Mixed group -> enable all skips already-enabled adder/cheetah and enables banshee
+    enabled_res = toggle_asset_group(runner, group_items, True)
+    assert len(enabled_res) == 3
+    assert all(item.enabled is True for item in enabled_res)
+    assert (runner / "mods" / "stream" / "cars" / "banshee.zdr").read_bytes() == b"B"
+    assert not (runner / "mods" / "stream" / ".disabled" / "cars").exists()
+
+    # All-enabled -> disable all moves every file cleanly
+    disabled_res = toggle_asset_group(runner, group_items, False)
+    assert all(item.enabled is False for item in disabled_res)
+    assert not (runner / "mods" / "stream" / "cars").exists()
+    assert (runner / "mods" / "stream" / ".disabled" / "cars" / "adder.zdr").is_file()
+
+    # Invalid item in batch must fail upfront with ZERO filesystem changes
+    with pytest.raises(ModToggleError):
+        toggle_asset_group(
+            runner,
+            [("model", "cars/adder.zdr"), ("model", "cars/missing.zdr")],
+            True,
+        )
+    assert not (runner / "mods" / "stream" / "cars" / "adder.zdr").exists()
+    assert (runner / "mods" / "stream" / ".disabled" / "cars" / "adder.zdr").is_file()
+
+    with pytest.raises(ModToggleError):
+        toggle_asset_group(runner, [], True)
+
+    # Mid-batch move failure rolls back previously moved files atomically
+    real_move = _shutil.move
+    calls = {"count": 0}
+
+    def flaky_move(src, dst):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("disk locked")
+        return real_move(src, dst)
+
+    monkeypatch.setattr("vise_manager.mods.shutil.move", flaky_move)
+    with pytest.raises(ModToggleError, match="disk locked"):
+        toggle_asset_group(runner, group_items, True)
+    assert not (runner / "mods" / "stream" / "cars" / "adder.zdr").exists()
+    assert (runner / "mods" / "stream" / ".disabled" / "cars" / "adder.zdr").read_bytes() == b"A"
+
+
+def test_install_mod_file_auto_wrap_grouping_and_protection(tmp_path) -> None:
+    import json
+    import zipfile
+    from vise_manager.mods import install_mod_file
+
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    staging = tmp_path / "zips"
+    staging.mkdir()
+
+    # 1. Manifest package with dotted id (matching mod_package.hpp)
+    dotted_zip = staging / "dotted.zip"
+    with zipfile.ZipFile(dotted_zip, "w") as zf:
+        zf.writestr(
+            "vise.mod.json",
+            json.dumps({"schema": "vise.mod.v1", "id": "com.vice.drift.v2", "name": "Drift V2", "entry": "scripts/main.luau"}),
+        )
+        zf.writestr("scripts/main.luau", "return 1\n")
+    written = install_mod_file(runner, dotted_zip)
+    assert "packages/com.vice.drift.v2/vise.mod.json" in written
+    assert "packages/com.vice.drift.v2/scripts/main.luau" in written
+
+    # 2. Protected core file rejected at ANY depth inside any ZIP
+    for bad_name, entry in (
+        ("deep_core.zip", "mods/sub/deep/vise_core.dll"),
+        ("preset_ini.zip", "my_preset/preset.json"),
+    ):
+        zpath = staging / bad_name
+        with zipfile.ZipFile(zpath, "w") as zf:
+            if bad_name == "preset_ini.zip":
+                zf.writestr("my_preset/preset.json", "{}")
+                zf.writestr("my_preset/nested/vise.ini", "[vise]\n")
+            else:
+                zf.writestr(entry, b"EVIL")
+        with pytest.raises(ModToggleError, match="protected"):
+            install_mod_file(runner, zpath)
+
+    # 3. Non-manifest ZIP with top-level stream/ & textures/ -> auto-generated vise.mod.json in packages/
+    auto_dirs_zip = staging / "vice_cars_pack.zip"
+    with zipfile.ZipFile(auto_dirs_zip, "w") as zf:
+        zf.writestr("stream/cheetah.zdr", b"RSC8CAR")
+        zf.writestr("textures/cheetah.dgtex", b"DGTXCAR")
+    res_auto = install_mod_file(runner, auto_dirs_zip)
+    assert "packages/vice_cars_pack/vise.mod.json" in res_auto
+    assert "packages/vice_cars_pack/stream/cheetah.zdr" in res_auto
+    assert "packages/vice_cars_pack/textures/cheetah.dgtex" in res_auto
+    auto_meta = json.loads((runner / "packages" / "vice_cars_pack" / "vise.mod.json").read_text(encoding="utf-8"))
+    assert auto_meta == {
+        "schema": "vise.mod.v1",
+        "id": "vice_cars_pack",
+        "name": "Vice Cars Pack",
+        "version": "1.0.0",
+    }
+
+    # 4. Non-manifest ZIP mixing flat stream + patch without .asi -> auto-wrapped package
+    mixed_zip = staging / "neon_kit.zip"
+    with zipfile.ZipFile(mixed_zip, "w") as zf:
+        zf.writestr("neon_car.zdr", b"RSC8NEON")
+        zf.writestr("neon.vpatch.json", "{}")
+    res_mixed = install_mod_file(runner, mixed_zip)
+    assert "packages/neon_kit/vise.mod.json" in res_mixed
+    assert "packages/neon_kit/stream/neon_car.zdr" in res_mixed
+    assert "packages/neon_kit/patches/neon.vpatch.json" in res_mixed
+
+    # 5. >= 2 loose stream files with addon/ immediate parent preserved -> mods/stream/<slug>/addon/...
+    addon_zip = staging / "lucia_outfit.zip"
+    with zipfile.ZipFile(addon_zip, "w") as zf:
+        zf.writestr("lucia_outfit/addon/lucia_top.zdr", b"TOP")
+        zf.writestr("lucia_outfit/addon/lucia_top.ztyp", b"TYP")
+    res_addon = install_mod_file(runner, addon_zip)
+    assert set(res_addon) == {
+        "mods/stream/lucia_outfit/addon/lucia_top.zdr",
+        "mods/stream/lucia_outfit/addon/lucia_top.ztyp",
+    }
+
+    # 6. >= 2 flat stream files -> mods/stream/<slug>/...
+    multi_stream = staging / "wheel_pack.zip"
+    with zipfile.ZipFile(multi_stream, "w") as zf:
+        zf.writestr("wheel_a.zdr", b"WA")
+        zf.writestr("wheel_b.zdr", b"WB")
+    assert set(install_mod_file(runner, multi_stream)) == {
+        "mods/stream/wheel_pack/wheel_a.zdr",
+        "mods/stream/wheel_pack/wheel_b.zdr",
+    }
+
+    # 7. >= 2 .dgtex textures -> mods/textures/<slug>/...
+    multi_tex = staging / "hd_roads.zip"
+    with zipfile.ZipFile(multi_tex, "w") as zf:
+        zf.writestr("asphalt.dgtex", b"D1")
+        zf.writestr("curb.dgtex", b"D2")
+    assert set(install_mod_file(runner, multi_tex)) == {
+        "mods/textures/hd_roads/asphalt.dgtex",
+        "mods/textures/hd_roads/curb.dgtex",
+    }
+
+    # 8. >= 2 .vpatch.json files (no preset.json) -> mods/patches/<slug>/...
+    multi_patch = staging / "weather_tweaks.zip"
+    with zipfile.ZipFile(multi_patch, "w") as zf:
+        zf.writestr("rain.vpatch.json", "{}")
+        zf.writestr("fog.vpatch.json", "{}")
+    assert set(install_mod_file(runner, multi_patch)) == {
+        "mods/patches/weather_tweaks/rain.vpatch.json",
+        "mods/patches/weather_tweaks/fog.vpatch.json",
+    }
+
+    # 9. Single-file ZIP flat routing remains unchanged
+    single_zip = staging / "one_model.zip"
+    with zipfile.ZipFile(single_zip, "w") as zf:
+        zf.writestr("single_car.zdr", b"ONE")
+    assert install_mod_file(runner, single_zip) == ["mods/stream/single_car.zdr"]
