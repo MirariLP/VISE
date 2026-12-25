@@ -44,9 +44,10 @@ DEFAULT_VISE_INI = (
     "enable_luau_watch = true\n"
     "enable_plugin_watch = false\n"
     "enable_overlay = true\n"
-    "# Optional QoL: set either to true to enable.\n"
+    "# Optional QoL: set any to true to enable.\n"
     "hide_cursor = false\n"
     "auto_skip_intro = false\n"
+    "skip_intro_videos = false\n"
     "profiles_dir = profiles\n"
     "plugins_dir = plugins\n"
     "scripts_dir = scripts\n"
@@ -71,6 +72,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "stop_game_watchdog": False,
     "hide_cursor": False,
     "auto_skip_intro": False,
+    "skip_intro_videos": False,
     "game_ui_phone": True,
     "game_ui_text": True,
     "text_label_max_overrides": 1024,
@@ -137,6 +139,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "stop_game_watchdog",
     "hide_cursor",
     "auto_skip_intro",
+    "skip_intro_videos",
     "game_ui_phone",
     "game_ui_text",
     *TEXT_LABEL_LIMIT_BOUNDS,
@@ -781,6 +784,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             "stop_game_watchdog",
             "hide_cursor",
             "auto_skip_intro",
+            "skip_intro_videos",
             "game_ui_phone",
             "game_ui_text",
         ):

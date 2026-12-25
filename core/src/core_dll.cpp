@@ -4,6 +4,7 @@
 #include <vise/core_config.hpp>
 #include <vise/update_reminder.hpp>
 #include <vise/overlay_boot_gate.hpp>
+#include <vise/bink_skip.hpp>
 #include <vise/qol_worker.hpp>
 #include <vise/dev_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
@@ -5912,6 +5913,7 @@ void script_tick_detour(void* script_thread)
                             }
                             in_vise_tick = false;
 
+                            vise::core::bink_skip_notify_world_entered();
                             publish_script_dispatch(now, false);
                         }
                     }
@@ -7068,6 +7070,7 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.hide_cursor ? " hide_cursor=true" : "") +
            (config.auto_skip_intro ? " auto_skip_intro=true" : "") +
+           (config.skip_intro_videos ? " skip_intro_videos=true" : "") +
            " update_reminder=" + std::string(config.update_reminder ? "true" : "false") +
            (config.dev_bridge_enabled
                 ? (" dev_bridge=127.0.0.1:" + std::to_string(config.dev_bridge_port) +
@@ -8379,6 +8382,30 @@ private:
                     "hooks need; stopping");
                 g_state.store(VISE_CORE_FAILED, std::memory_order_release);
                 return;
+            }
+
+            vise::core::BinkSkipGuard bink_skip_guard{};
+            if (config.skip_intro_videos) {
+                const auto bink_report = bink_skip_guard.install(
+                    matched_base, match->identity.image_size,
+                    [](void* user, const char* msg) noexcept {
+                        if (user && msg)
+                            static_cast<CoreRuntime*>(user)->log(VISE_LOG_INFO, msg);
+                    },
+                    this);
+                switch (bink_report.status) {
+                case vise::core::BinkSkipInstallStatus::installed:
+                    log(VISE_LOG_INFO, "bink skip: " + bink_report.detail);
+                    break;
+                case vise::core::BinkSkipInstallStatus::yielded_runner_env:
+                case vise::core::BinkSkipInstallStatus::yielded_iat_redirected:
+                case vise::core::BinkSkipInstallStatus::yielded_inline_hooked:
+                    log(VISE_LOG_INFO, "bink skip: yielding (" + bink_report.detail + ")");
+                    break;
+                case vise::core::BinkSkipInstallStatus::unavailable:
+                    log(VISE_LOG_WARN, "bink skip: inactive (" + bink_report.detail + ")");
+                    break;
+                }
             }
 
             // The game opens some archives (its font archive among them) only
@@ -10629,6 +10656,7 @@ private:
                 {
                     cached.hide_cursor = cfg.hide_cursor;
                     cached.auto_skip_intro = cfg.auto_skip_intro;
+                    cached.skip_intro_videos = cfg.skip_intro_videos;
                     cached.update_reminder = cfg.update_reminder;
                     cached.frame_gen_compat = encode_fg(cfg.frame_gen_compat);
                     cached.enable_luau_watch = cfg.enable_luau_watch;
@@ -10694,6 +10722,8 @@ private:
                                 content = rewrite_ini_key(content, "hide_cursor", bstr(v.hide_cursor));
                             if (v.auto_skip_intro != prev.auto_skip_intro)
                                 content = rewrite_ini_key(content, "auto_skip_intro", bstr(v.auto_skip_intro));
+                            if (v.skip_intro_videos != prev.skip_intro_videos)
+                                content = rewrite_ini_key(content, "skip_intro_videos", bstr(v.skip_intro_videos));
                             if (v.update_reminder != prev.update_reminder)
                                 content = rewrite_ini_key(content, "update_reminder", bstr(v.update_reminder), "check_updates");
                             if (v.frame_gen_compat != prev.frame_gen_compat)
@@ -12061,6 +12091,7 @@ private:
             (void)phone_focus_pick_hook.uninstall_keep_trampoline();
             if (qol_worker)
                 qol_worker->stop();
+            bink_skip_guard.uninstall();
             vise::core::game_ui_shutdown(g_game_ui);
             (void)radio_parser_hook.uninstall();
             (void)archive_create_hook.uninstall_keep_trampoline();

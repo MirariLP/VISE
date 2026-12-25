@@ -233,6 +233,7 @@ void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page
 enum class SettingKey : uint8_t {
     HideCursor = 0,
     AutoSkipIntro,
+    SkipIntroVideos,
     UpdateReminder,
     FrameGenCompat,
     SaveBlob,
@@ -257,6 +258,9 @@ constexpr SettingRowDef kGeneralRows[] = {
      true, false},
     {SettingKey::AutoSkipIntro, nullptr, "Auto-Skip Title Screen",
      "Automatically advances past the startup title screen into gameplay, even if the game window is in the background.",
+     false, false},
+    {SettingKey::SkipIntroVideos, nullptr, "Skip Intro Videos",
+     "Skips startup logo and intro Bink videos before gameplay begins while leaving in-world TVs and menus untouched. Yields to recognized runner skip settings and common IAT/inline hooks.",
      false, false},
     {SettingKey::UpdateReminder, nullptr, "Update Reminder",
      "Checks GitHub once per session and displays a subtle bottom-right watermark when a newer VISE release is available.",
@@ -296,6 +300,7 @@ bool get_bool_setting(const SettingsValues& v, SettingKey k) noexcept
     switch (k) {
     case SettingKey::HideCursor: return v.hide_cursor;
     case SettingKey::AutoSkipIntro: return v.auto_skip_intro;
+    case SettingKey::SkipIntroVideos: return v.skip_intro_videos;
     case SettingKey::UpdateReminder: return v.update_reminder;
     case SettingKey::SaveBlob: return v.enable_save_blob;
     case SettingKey::LuauWatch: return v.enable_luau_watch;
@@ -330,6 +335,7 @@ bool apply_setting_delta(SettingsValues& v, SettingKey k, int delta) noexcept
     switch (k) {
     case SettingKey::HideCursor: v.hide_cursor = !v.hide_cursor; return true;
     case SettingKey::AutoSkipIntro: v.auto_skip_intro = !v.auto_skip_intro; return true;
+    case SettingKey::SkipIntroVideos: v.skip_intro_videos = !v.skip_intro_videos; return true;
     case SettingKey::UpdateReminder: v.update_reminder = !v.update_reminder; return true;
     case SettingKey::SaveBlob: v.enable_save_blob = !v.enable_save_blob; return true;
     case SettingKey::LuauWatch: v.enable_luau_watch = !v.enable_luau_watch; return true;

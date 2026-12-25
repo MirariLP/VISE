@@ -1758,6 +1758,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertIn("enable_overlay = true", self.read("vise.ini"))
         self.assertIn("hide_cursor = false", self.read("vise.ini"))
         self.assertIn("auto_skip_intro = false", self.read("vise.ini"))
+        self.assertIn("skip_intro_videos = false", self.read("vise.ini"))
         self.assertNotIn("hides ViceHook overlay draws", fresh)
         self.assertNotIn(r"Stale mods\Kerosene.asi", fresh)
 

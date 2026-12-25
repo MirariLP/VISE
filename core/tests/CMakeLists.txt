@@ -424,6 +424,19 @@ endif()
 add_test(NAME vise.core.mod_package COMMAND vise_mod_package_tests)
 set_tests_properties(vise.core.mod_package PROPERTIES TIMEOUT 20)
 
+add_executable(vise_bink_skip_tests
+    bink_skip_tests.cpp
+)
+target_link_libraries(vise_bink_skip_tests PRIVATE vise::offline_core)
+target_compile_features(vise_bink_skip_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_bink_skip_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_bink_skip_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.bink_skip COMMAND vise_bink_skip_tests)
+set_tests_properties(vise.core.bink_skip PROPERTIES TIMEOUT 15)
+
 add_custom_target(vise_core_tests DEPENDS
     vise_core_reliability_tests
     vise_program_task_cache_tests
@@ -451,6 +464,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_overlay_hdr_tests
     vise_sdk_builtins_tests
     vise_mod_package_tests
+    vise_bink_skip_tests
 )
 if(TARGET vise_mapped_image_tests)
     add_dependencies(vise_core_tests vise_mapped_image_tests)

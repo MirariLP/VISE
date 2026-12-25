@@ -217,6 +217,7 @@ public:
     struct ViseSettingsValues {
         bool hide_cursor = false;
         bool auto_skip_intro = false;
+        bool skip_intro_videos = false;
         bool update_reminder = true;
         uint8_t frame_gen_compat = 0; // 0 = auto, 1 = safe, 2 = off
         bool enable_luau_watch = true;

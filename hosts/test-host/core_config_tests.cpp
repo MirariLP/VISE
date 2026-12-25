@@ -523,31 +523,47 @@ bool test_qol_opt_in_defaults_and_overrides()
     CHECK(def.ok);
     CHECK(!def.config.hide_cursor);
     CHECK(!def.config.auto_skip_intro);
+    CHECK(!def.config.skip_intro_videos);
 
-    const auto on = parse_core_config("hide_cursor = true\nauto_skip_intro = true\n");
+    const auto on = parse_core_config("hide_cursor = true\nauto_skip_intro = true\nskip_intro_videos = true\n");
     CHECK(on.ok);
     CHECK(on.config.hide_cursor);
     CHECK(on.config.auto_skip_intro);
+    CHECK(on.config.skip_intro_videos);
 
     const auto cursor_only = parse_core_config("hide_cursor = 1\n");
     CHECK(cursor_only.ok);
     CHECK(cursor_only.config.hide_cursor);
     CHECK(!cursor_only.config.auto_skip_intro);
+    CHECK(!cursor_only.config.skip_intro_videos);
 
     const auto skip_only = parse_core_config("auto_skip_intro = 1\n");
     CHECK(skip_only.ok);
     CHECK(!skip_only.config.hide_cursor);
     CHECK(skip_only.config.auto_skip_intro);
+    CHECK(!skip_only.config.skip_intro_videos);
 
-    const auto off = parse_core_config("hide_cursor = false\nauto_skip_intro = 0\n");
+    const auto videos_only = parse_core_config("skip_intro_videos = 1\n");
+    CHECK(videos_only.ok);
+    CHECK(!videos_only.config.hide_cursor);
+    CHECK(!videos_only.config.auto_skip_intro);
+    CHECK(videos_only.config.skip_intro_videos);
+
+    const auto off = parse_core_config("hide_cursor = false\nauto_skip_intro = 0\nskip_intro_videos = 0\n");
     CHECK(off.ok);
     CHECK(!off.config.hide_cursor);
     CHECK(!off.config.auto_skip_intro);
+    CHECK(!off.config.skip_intro_videos);
 
-    const auto bad = parse_core_config("hide_cursor = maybe\nauto_skip_intro = nope\n");
+    const auto bad = parse_core_config("hide_cursor = maybe\nauto_skip_intro = nope\nskip_intro_videos = nah\n");
     CHECK(!bad.ok);
     CHECK(!bad.config.hide_cursor);
     CHECK(!bad.config.auto_skip_intro);
+    CHECK(!bad.config.skip_intro_videos);
+
+    const auto bad_videos = parse_core_config("skip_intro_videos = nah\n");
+    CHECK(!bad_videos.ok);
+    CHECK(!bad_videos.config.skip_intro_videos);
     return true;
 }
 
