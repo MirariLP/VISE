@@ -2124,3 +2124,161 @@ count_in_radius(vise::Host host, Kind kind, vise::Vec3 position, float radius) n
 }
 
 } // namespace vise::pools
+
+namespace vise::weather {
+
+inline constexpr uint64_t type_count_hash = 0x5649534557544354ull;             // "VISEWTCT"
+inline constexpr uint64_t type_at_hash = 0x5649534557544154ull;                // "VISEWTAT"
+inline constexpr uint64_t get_snow_override_hash = 0x5649534557534E47ull;      // "VISEWSNG"
+inline constexpr uint64_t set_snow_override_hash = 0x5649534557534E53ull;      // "VISEWSNS"
+inline constexpr uint64_t clear_snow_override_hash = 0x5649534557534E43ull;    // "VISEWSNC"
+inline constexpr uint64_t get_wetness_hash = 0x5649534557575447ull;            // "VISEWWTG"
+inline constexpr uint64_t set_wetness_override_hash = 0x5649534557575453ull;   // "VISEWWTS"
+inline constexpr uint64_t clear_wetness_override_hash = 0x5649534557575443ull; // "VISEWWTC"
+inline constexpr uint64_t wind_set_dir_override_hash = 0x56495345574E4453ull;  // "VISEWNDS"
+inline constexpr uint64_t wind_clear_dir_override_hash = 0x56495345574E4443ull;// "VISEWNDC"
+inline constexpr uint64_t clock_get_ms_per_min_hash = 0x56495345434C4D47ull;   // "VISECLMG"
+inline constexpr uint64_t clock_set_ms_per_min_hash = 0x56495345434C4D53ull;   // "VISECLMS"
+
+// VISE::_WEATHER_TYPE_COUNT() -> i32 count of live loaded weather types.
+[[nodiscard]] inline std::optional<int32_t> type_count(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(type_count_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+// VISE::_WEATHER_TYPE_AT(index) -> u32 weather JOAAT32 hash (0 if out of range).
+[[nodiscard]] inline std::optional<uint32_t> type_at(vise::Host host, int32_t index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(index))
+        return std::nullopt;
+    if (host.invoke_native(type_at_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_u32();
+}
+
+// VISE::_WEATHER_GET_SNOW_OVERRIDE() -> f32 snow override (< 0 when inactive).
+[[nodiscard]] inline std::optional<float> get_snow_override(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(get_snow_override_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_f32();
+}
+
+// VISE::_WEATHER_SET_SNOW_OVERRIDE(level) -> bool (clamped/validated [0.0, 1.0]).
+[[nodiscard]] inline std::optional<bool> set_snow_override(vise::Host host, float level) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_f32(level))
+        return std::nullopt;
+    if (host.invoke_native(set_snow_override_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_bool();
+}
+
+// VISE::_WEATHER_CLEAR_SNOW_OVERRIDE() -> bool.
+[[nodiscard]] inline std::optional<bool> clear_snow_override(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(clear_snow_override_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+// VISE::_WEATHER_GET_WETNESS() -> f32 live surface wetness.
+[[nodiscard]] inline std::optional<float> get_wetness(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(get_wetness_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_f32();
+}
+
+// VISE::_WEATHER_SET_WETNESS_OVERRIDE(level) -> bool ([0.0, 1.0]).
+[[nodiscard]] inline std::optional<bool> set_wetness_override(vise::Host host,
+                                                              float level) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_f32(level))
+        return std::nullopt;
+    if (host.invoke_native(set_wetness_override_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+// VISE::_WEATHER_CLEAR_WETNESS_OVERRIDE() -> bool.
+[[nodiscard]] inline std::optional<bool> clear_wetness_override(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(clear_wetness_override_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+// VISE::_WIND_SET_DIRECTION_OVERRIDE(x, y, z) -> bool (normalized by core).
+[[nodiscard]] inline std::optional<bool> set_wind_direction_override(vise::Host host, float x,
+                                                                     float y, float z) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_f32(x) || !call.push_f32(y) || !call.push_f32(z))
+        return std::nullopt;
+    if (host.invoke_native(wind_set_dir_override_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+[[nodiscard]] inline std::optional<bool> set_wind_direction_override(vise::Host host,
+                                                                     vise::Vec3 dir) noexcept
+{
+    return set_wind_direction_override(host, dir.x, dir.y, dir.z);
+}
+
+// VISE::_WIND_CLEAR_DIRECTION_OVERRIDE() -> bool.
+[[nodiscard]] inline std::optional<bool> clear_wind_direction_override(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(wind_clear_dir_override_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+// VISE::_CLOCK_GET_MS_PER_MINUTE() -> i32 real milliseconds per game minute.
+[[nodiscard]] inline std::optional<int32_t> clock_get_ms_per_minute(vise::Host host) noexcept
+{
+    vise::NativeCall call{};
+    if (host.invoke_native(clock_get_ms_per_min_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_i32();
+}
+
+// VISE::_CLOCK_SET_MS_PER_MINUTE(ms) -> bool (100..600000, or 0 to restore stock).
+[[nodiscard]] inline std::optional<bool> clock_set_ms_per_minute(vise::Host host,
+                                                                 int32_t ms) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(ms))
+        return std::nullopt;
+    if (host.invoke_native(clock_set_ms_per_min_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+} // namespace vise::weather

@@ -27,6 +27,7 @@
 #include <vise/vehicle_create.hpp>
 #include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
+#include <vise/weather_wind_natives.hpp>
 
 #include "core_test_paths.hpp"
 
@@ -193,12 +194,32 @@ static_assert(vise::pools::snapshot_at_hash == vise::core::pool_snapshot_at_hash
 static_assert(vise::pools::find_nearest_hash == vise::core::pool_find_nearest_hash);
 static_assert(vise::pools::count_in_radius_hash == vise::core::pool_count_in_radius_hash);
 
+static_assert(vise::weather::type_count_hash == vise::core::weather_type_count_hash);
+static_assert(vise::weather::type_at_hash == vise::core::weather_type_at_hash);
+static_assert(vise::weather::get_snow_override_hash == vise::core::weather_get_snow_override_hash);
+static_assert(vise::weather::set_snow_override_hash == vise::core::weather_set_snow_override_hash);
+static_assert(vise::weather::clear_snow_override_hash ==
+              vise::core::weather_clear_snow_override_hash);
+static_assert(vise::weather::get_wetness_hash == vise::core::weather_get_wetness_hash);
+static_assert(vise::weather::set_wetness_override_hash ==
+              vise::core::weather_set_wetness_override_hash);
+static_assert(vise::weather::clear_wetness_override_hash ==
+              vise::core::weather_clear_wetness_override_hash);
+static_assert(vise::weather::wind_set_dir_override_hash ==
+              vise::core::wind_set_direction_override_hash);
+static_assert(vise::weather::wind_clear_dir_override_hash ==
+              vise::core::wind_clear_direction_override_hash);
+static_assert(vise::weather::clock_get_ms_per_min_hash ==
+              vise::core::clock_get_ms_per_minute_hash);
+static_assert(vise::weather::clock_set_ms_per_min_hash ==
+              vise::core::clock_set_ms_per_minute_hash);
+
 struct BuiltinSpec {
     const char* name;
     uint64_t hash;
 };
 
-constexpr std::array<BuiltinSpec, 132> kAllBuiltins{{
+constexpr std::array<BuiltinSpec, 144> kAllBuiltins{{
     // vise::subtitle (2)
     {"VISE::_SHOW_SUBTITLE", vise::subtitle::show_native_hash},
     {"VISE::_CLEAR_SUBTITLE", vise::subtitle::clear_native_hash},
@@ -349,6 +370,19 @@ constexpr std::array<BuiltinSpec, 132> kAllBuiltins{{
     {"VISE::_POOL_SNAPSHOT_AT", vise::pools::snapshot_at_hash},
     {"VISE::_POOL_FIND_NEAREST", vise::pools::find_nearest_hash},
     {"VISE::_POOL_COUNT_IN_RADIUS", vise::pools::count_in_radius_hash},
+    // vise::weather (12)
+    {"VISE::_WEATHER_TYPE_COUNT", vise::weather::type_count_hash},
+    {"VISE::_WEATHER_TYPE_AT", vise::weather::type_at_hash},
+    {"VISE::_WEATHER_GET_SNOW_OVERRIDE", vise::weather::get_snow_override_hash},
+    {"VISE::_WEATHER_SET_SNOW_OVERRIDE", vise::weather::set_snow_override_hash},
+    {"VISE::_WEATHER_CLEAR_SNOW_OVERRIDE", vise::weather::clear_snow_override_hash},
+    {"VISE::_WEATHER_GET_WETNESS", vise::weather::get_wetness_hash},
+    {"VISE::_WEATHER_SET_WETNESS_OVERRIDE", vise::weather::set_wetness_override_hash},
+    {"VISE::_WEATHER_CLEAR_WETNESS_OVERRIDE", vise::weather::clear_wetness_override_hash},
+    {"VISE::_WIND_SET_DIRECTION_OVERRIDE", vise::weather::wind_set_dir_override_hash},
+    {"VISE::_WIND_CLEAR_DIRECTION_OVERRIDE", vise::weather::wind_clear_dir_override_hash},
+    {"VISE::_CLOCK_GET_MS_PER_MINUTE", vise::weather::clock_get_ms_per_min_hash},
+    {"VISE::_CLOCK_SET_MS_PER_MINUTE", vise::weather::clock_set_ms_per_min_hash},
 }};
 
 struct MockState {
@@ -843,6 +877,42 @@ vise_status_t mock_dispatch(void* user, vise::core::NativeCallContext& ctx) noex
     } else if constexpr (Hash == vise::pools::count_in_radius_hash) {
         CHECK(ctx.arg_count == 5u && ctx.arg_i32(0) == 1 && approx_eq(ctx.arg_f32(4), 25.0f));
         ctx.set_return_i32(4);
+    } else if constexpr (Hash == vise::weather::type_count_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_i32(14);
+    } else if constexpr (Hash == vise::weather::type_at_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 0);
+        ctx.set_return_u64(0xB677829Fu);
+    } else if constexpr (Hash == vise::weather::get_snow_override_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_f32(0.4f);
+    } else if constexpr (Hash == vise::weather::set_snow_override_hash) {
+        CHECK(ctx.arg_count == 1u && approx_eq(ctx.arg_f32(0), 0.75f));
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::weather::clear_snow_override_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::weather::get_wetness_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_f32(0.6f);
+    } else if constexpr (Hash == vise::weather::set_wetness_override_hash) {
+        CHECK(ctx.arg_count == 1u && approx_eq(ctx.arg_f32(0), 0.9f));
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::weather::clear_wetness_override_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::weather::wind_set_dir_override_hash) {
+        CHECK(ctx.arg_count == 3u && approx_eq(ctx.arg_f32(0), 1.0f));
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::weather::wind_clear_dir_override_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::weather::clock_get_ms_per_min_hash) {
+        CHECK(ctx.arg_count == 0u);
+        ctx.set_return_i32(5000);
+    } else if constexpr (Hash == vise::weather::clock_set_ms_per_min_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 2000);
+        ctx.set_return_u64(1u);
     }
 
     return VISE_OK;
@@ -1142,6 +1212,26 @@ void run_wrapper_checks(vise::Host host)
         CHECK(h.has_value() && h->lo == 0xFACEB00C00000002ull && h->hi == 0x8ull);
     }
     CHECK(vise::pools::count_in_radius(host, vise::pools::Kind::vehicle, pos, 25.0f) == 4);
+
+    // 19. vise::weather (12)
+    CHECK(vise::weather::type_count(host) == 14);
+    CHECK(vise::weather::type_at(host, 0) == 0xB677829Fu);
+    {
+        const auto s = vise::weather::get_snow_override(host);
+        CHECK(s.has_value() && approx_eq(*s, 0.4f));
+    }
+    CHECK(vise::weather::set_snow_override(host, 0.75f) == true);
+    CHECK(vise::weather::clear_snow_override(host) == true);
+    {
+        const auto w = vise::weather::get_wetness(host);
+        CHECK(w.has_value() && approx_eq(*w, 0.6f));
+    }
+    CHECK(vise::weather::set_wetness_override(host, 0.9f) == true);
+    CHECK(vise::weather::clear_wetness_override(host) == true);
+    CHECK(vise::weather::set_wind_direction_override(host, {1.0f, 0.0f, 0.0f}) == true);
+    CHECK(vise::weather::clear_wind_direction_override(host) == true);
+    CHECK(vise::weather::clock_get_ms_per_minute(host) == 5000);
+    CHECK(vise::weather::clock_set_ms_per_minute(host, 2000) == true);
 }
 
 struct TestPluginContext {

@@ -49,6 +49,7 @@
 #include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
 #include <vise/entity_pools.hpp>
+#include <vise/weather_wind_natives.hpp>
 #include <vise/process_scanner.hpp>
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
@@ -1839,6 +1840,19 @@ void log_entity_pools_fault(const char* step,
     }
 }
 
+// VISE::_WEATHER_* / _WIND_* / _CLOCK_* turns itself off after a fault; this says where.
+void log_weather_wind_natives_fault(const char* step,
+                                    const void* target,
+                                    const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string("VISE::_WEATHER_* / _WIND_* / _CLOCK_*: game ") + step +
+                              " faulted; weather/wind/clock overrides are off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
 std::atomic<uint64_t> g_entity_pools_image_base{0u};
 std::atomic<uint32_t> g_entity_pools_image_size{0u};
 
@@ -2989,6 +3003,43 @@ std::string offer_entity_pools(uint64_t image_base,
     state.disabled.store(false, std::memory_order_release);
 
     if (vise::core::register_entity_pool_natives(registry, state) != VISE_OK) {
+        state.game = {};
+        return "it could not be registered";
+    }
+    return {};
+}
+
+std::string offer_weather_wind_natives(uint64_t image_base,
+                                       uint32_t image_size,
+                                       vise::core::WeatherWindNativesState& state,
+                                       vise::core::NativeRegistry& registry)
+{
+    vise::core::WeatherWindGame game{};
+    if (!vise::core::resolve_weather_wind_game(image_base, image_size, game))
+        return "image bounds do not cover 1.0.2.1 weather/wind/clock globals";
+
+    if (!is_readable_addr(game.weather_type_count_addr, sizeof(uint32_t)) ||
+        !is_readable_addr(game.weather_type_table_ptr_addr, sizeof(uintptr_t)) ||
+        !is_readable_addr(game.weather_surface_wetness_addr, sizeof(float))) {
+        return "weather table or wetness globals are not readable";
+    }
+    if (!vise::core::default_weather_wind_writable(game.weather_snow_override_addr, sizeof(float)) ||
+        !vise::core::default_weather_wind_writable(game.weather_wetness_override_addr, sizeof(float)) ||
+        !vise::core::default_weather_wind_writable(game.wind_dir_override_vec_addr, sizeof(float) * 4u) ||
+        !vise::core::default_weather_wind_writable(game.wind_dir_override_active_addr, sizeof(uint8_t)) ||
+        !vise::core::default_weather_wind_writable(game.clock_ms_per_minute_addr, sizeof(int32_t))) {
+        return "weather/wind/clock override globals are not writable";
+    }
+
+    state.game = game;
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.read_bytes = nullptr;
+    state.write_bytes = nullptr;
+    state.on_fault = &log_weather_wind_natives_fault;
+    state.reset_tracking();
+    state.disabled.store(false, std::memory_order_release);
+
+    if (vise::core::register_weather_wind_natives(registry, state) != VISE_OK) {
         state.game = {};
         return "it could not be registered";
     }
@@ -8488,6 +8539,7 @@ private:
             vise::core::PoseWeaponNativesState pose_weapon_natives_state{};
             vise::core::VehicleHandlingNativesState vehicle_handling_natives_state{};
             vise::core::EntityPoolsNative entity_pools_state{};
+            vise::core::WeatherWindNativesState weather_wind_natives_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::SubtitleNative subtitle_state{};
             vise::core::SocialFeed social_feed;
@@ -9331,6 +9383,23 @@ private:
             } else {
                 log(VISE_LOG_INFO,
                     "VISE::_POOL_* not offered: only verified for build 1.0.2.1");
+            }
+
+            // Live weather table, snow/wetness/wind-direction overrides, and clock day speed.
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused = offer_weather_wind_natives(
+                    matched_base, match->identity.image_size, weather_wind_natives_state,
+                    native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO,
+                        "VISE::_WEATHER_* / _WIND_*_DIRECTION_OVERRIDE / _CLOCK_*_MS_PER_MINUTE ready");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "VISE::_WEATHER_* / _WIND_* / _CLOCK_* not offered: " + refused);
+                }
+            } else {
+                log(VISE_LOG_INFO,
+                    "VISE::_WEATHER_* / _WIND_* / _CLOCK_* not offered: only verified for build 1.0.2.1");
             }
 
             // Record the 1.0.2.1 handlers now. The first enabled spawn filter or rule
@@ -12014,6 +12083,7 @@ private:
                 luau_weapon_bound = false;
             }
             g_weapon_register_bridge = nullptr;
+            weather_wind_natives_state.restore_all_overrides();
             pose_weapon_natives_state.restore_all_weapon_overrides();
             weapon_register_bridge.shutdown();
             if (luau_item_bound && luau_set_item_catalog_bridge != nullptr) {

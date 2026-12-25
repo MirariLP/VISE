@@ -354,6 +354,66 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345504C4352",
         "signature": "i32,f32,f32,f32,f32->i32",
     },
+    "VISE::_WEATHER_TYPE_COUNT": {
+        "name": "VISE::_WEATHER_TYPE_COUNT",
+        "hash": "0x5649534557544354",
+        "signature": "->i32",
+    },
+    "VISE::_WEATHER_TYPE_AT": {
+        "name": "VISE::_WEATHER_TYPE_AT",
+        "hash": "0x5649534557544154",
+        "signature": "i32->u32",
+    },
+    "VISE::_WEATHER_GET_SNOW_OVERRIDE": {
+        "name": "VISE::_WEATHER_GET_SNOW_OVERRIDE",
+        "hash": "0x5649534557534E47",
+        "signature": "->f32",
+    },
+    "VISE::_WEATHER_SET_SNOW_OVERRIDE": {
+        "name": "VISE::_WEATHER_SET_SNOW_OVERRIDE",
+        "hash": "0x5649534557534E53",
+        "signature": "f32->b",
+    },
+    "VISE::_WEATHER_CLEAR_SNOW_OVERRIDE": {
+        "name": "VISE::_WEATHER_CLEAR_SNOW_OVERRIDE",
+        "hash": "0x5649534557534E43",
+        "signature": "->b",
+    },
+    "VISE::_WEATHER_GET_WETNESS": {
+        "name": "VISE::_WEATHER_GET_WETNESS",
+        "hash": "0x5649534557575447",
+        "signature": "->f32",
+    },
+    "VISE::_WEATHER_SET_WETNESS_OVERRIDE": {
+        "name": "VISE::_WEATHER_SET_WETNESS_OVERRIDE",
+        "hash": "0x5649534557575453",
+        "signature": "f32->b",
+    },
+    "VISE::_WEATHER_CLEAR_WETNESS_OVERRIDE": {
+        "name": "VISE::_WEATHER_CLEAR_WETNESS_OVERRIDE",
+        "hash": "0x5649534557575443",
+        "signature": "->b",
+    },
+    "VISE::_WIND_SET_DIRECTION_OVERRIDE": {
+        "name": "VISE::_WIND_SET_DIRECTION_OVERRIDE",
+        "hash": "0x56495345574E4453",
+        "signature": "f32,f32,f32->b",
+    },
+    "VISE::_WIND_CLEAR_DIRECTION_OVERRIDE": {
+        "name": "VISE::_WIND_CLEAR_DIRECTION_OVERRIDE",
+        "hash": "0x56495345574E4443",
+        "signature": "->b",
+    },
+    "VISE::_CLOCK_GET_MS_PER_MINUTE": {
+        "name": "VISE::_CLOCK_GET_MS_PER_MINUTE",
+        "hash": "0x56495345434C4D47",
+        "signature": "->i32",
+    },
+    "VISE::_CLOCK_SET_MS_PER_MINUTE": {
+        "name": "VISE::_CLOCK_SET_MS_PER_MINUTE",
+        "hash": "0x56495345434C4D53",
+        "signature": "i32->b",
+    },
     "VISE::_GIVE_ITEM_TO_PED": {
         "name": "VISE::_GIVE_ITEM_TO_PED",
         "hash": "0x5649534547495631",
