@@ -57,7 +57,7 @@ A new section's key is `vise.joaat` of the title, and that same hash is the text
 
 `description` as a string is published with `VISE::_TEXT_SET` at `vise.joaat("vise_desc_" .. id)`. A number is kept as `description_hash` and no text is written. `icon` as a string is published at `vise.joaat(icon)`. A number is stored as `icon_hash` only. The menu name is `name`, or `label` when `name` is absent, or the id.
 
-`preload` defaults to true and calls `VISE::_ITEM_INFO_PRELOAD`, so a saved grant can load next session. `persist` defaults to true and remembers `owned:<id>` in `vise.storage`. `retry` defaults to true: a native result of `-1` or `-2` is tried again for about 30 seconds. `variant` and `slot` are optional; `slot` skips `VISE::_WARDROBE_SLOT_OF`.
+`preload` defaults to true and calls `VISE::_ITEM_INFO_PRELOAD`, so a saved grant can load next session. `persist` defaults to true and remembers `owned:<id>` in `vise.storage`. `retry` defaults to true: a native result of `-1` or `-2`, or `-3` from the menu list natives, is tried again for about 30 seconds. `variant` and `slot` are optional; `slot` skips `VISE::_WARDROBE_SLOT_OF`.
 
 A call made while natives exist but the script is not on a tick yet returns `(true, record)` with `record.queued`. The record is registered on the next tick. `WardrobeShop.available()` is false when `VISE::_ITEM_INFO_ADD` is not offered.
 

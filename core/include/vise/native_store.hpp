@@ -32,7 +32,8 @@
 //     (all sets: store racks open such a node directly, e.g. 0x2A8C895A
 //     "Baseball Caps"), with the tag of the node's first entry. Nodes that
 //     already list the item are left alone. Returns the number of nodes
-//     changed, -1 when not ready, -2 on a fault.
+//     changed, -1 when not ready, -2 on a fault, -3 when the game had no memory
+//     for at least one node (others may be changed): call it again.
 // VISE::_STORE_OPEN_SECTION(node_key, seconds) -> i32
 //     Brings a store section (a list under the clothing store root 0x44C6B5A1,
 //     e.g. one made with _ITEM_SET_ADD_SECTION) to the racks for `seconds`

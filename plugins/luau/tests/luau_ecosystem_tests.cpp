@@ -20207,6 +20207,115 @@ struct FakeWeaponBridge {
     char template_icon_name[256]{};
     uint64_t icon_key = 0u;
     uint64_t template_icon_key = 0u;
+    vise_weapon_dye_info_v1 dye{};
+    uint32_t dye_calls = 0u;
+
+    static vise_status_t VISE_CALL register_dye(void* ctx, const vise_weapon_dye_v1* request,
+                                                vise_weapon_dye_info_v1* out) noexcept
+    {
+        auto& self = *static_cast<FakeWeaponBridge*>(ctx);
+        if (!request || !out || request->size != sizeof(*request) || out->size != sizeof(*out) ||
+            request->flags != 0u)
+            return VISE_ERR_ABI_MISMATCH;
+        if (std::strcmp(request->name, "taken") == 0)
+            return VISE_ERR_ALREADY_REGISTERED;
+        ++self.dye_calls;
+        self.dye = {};
+        self.dye.size = sizeof(self.dye);
+        self.dye.rgb = request->rgb;
+        self.dye.price = request->price;
+        self.dye_sections += std::string(request->section ? request->section : "-") + '/';
+        for (uint32_t i = 0u; i < 6u; ++i)
+            self.dye.items[i] = 0xF0000000u + i;
+        copy_text(self.dye.name, sizeof(self.dye.name), request->name);
+        copy_text(self.dye.label, sizeof(self.dye.label), request->label);
+        *out = self.dye;
+        return VISE_OK;
+    }
+
+    std::string dye_sections;
+    std::string wrap_section;
+    std::string palette_section;
+    vise_weapon_cosmetic_info_v1 cosmetics[2]{};
+    uint64_t wrap_texture = 0u;
+    uint32_t wrap_like = 0u;
+    uint32_t palette_metallic = 0u;
+    std::string palette_dyes;
+
+    static void fill_cosmetic(vise_weapon_cosmetic_info_v1& out, uint32_t kind, uint32_t price, const char* name,
+                              const char* label) noexcept
+    {
+        out = {};
+        out.size = sizeof(out);
+        out.kind = kind;
+        out.item = 0xE0000000u + kind;
+        out.price = price;
+        copy_text(out.name, sizeof(out.name), name);
+        copy_text(out.label, sizeof(out.label), label);
+    }
+
+    static vise_status_t VISE_CALL register_wrap(void* ctx, const vise_weapon_wrap_v1* request,
+                                                 vise_weapon_cosmetic_info_v1* out) noexcept
+    {
+        auto& self = *static_cast<FakeWeaponBridge*>(ctx);
+        if (!request || !out || request->size != sizeof(*request) || out->size != sizeof(*out) ||
+            request->flags != 0u)
+            return VISE_ERR_ABI_MISMATCH;
+        self.wrap_texture = request->texture;
+        self.wrap_like = request->like;
+        self.wrap_section = request->section ? request->section : "-";
+        fill_cosmetic(self.cosmetics[0], VISE_WEAPON_COSMETIC_WRAP, request->price, request->name, request->label);
+        *out = self.cosmetics[0];
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL register_palette(void* ctx, const vise_weapon_palette_v1* request,
+                                                    vise_weapon_cosmetic_info_v1* out) noexcept
+    {
+        auto& self = *static_cast<FakeWeaponBridge*>(ctx);
+        if (!request || !out || request->size != sizeof(*request) || out->size != sizeof(*out) ||
+            request->flags != 0u)
+            return VISE_ERR_ABI_MISMATCH;
+        if (std::strcmp(request->main, "missing") == 0)
+            return VISE_ERR_NOT_FOUND;
+        self.palette_metallic = request->metallic;
+        self.palette_section = request->section ? request->section : "-";
+        self.palette_dyes = request->main;
+        for (const char* dye : {request->accent, request->secondary, request->minor, request->internal, request->polymer})
+            self.palette_dyes += std::string("/") + (dye ? dye : "-");
+        fill_cosmetic(self.cosmetics[1], VISE_WEAPON_COSMETIC_PALETTE, request->price, request->name, request->label);
+        *out = self.cosmetics[1];
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL list_cosmetics(void* ctx, uint32_t kind, vise_weapon_cosmetic_info_v1* out,
+                                                  uint32_t cap, uint32_t* out_count) noexcept
+    {
+        auto& self = *static_cast<FakeWeaponBridge*>(ctx);
+        if (!out_count || !out || cap == 0u || out[0].size != sizeof(*out) || kind == 0u || kind > 2u)
+            return VISE_ERR_INVALID_ARG;
+        const auto& mine = self.cosmetics[kind - 1u];
+        *out_count = mine.size != 0u ? 1u : 0u;
+        if (*out_count != 0u) {
+            out[0] = mine;
+            out[0].ready = 1u;
+        }
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL list_dyes(void* ctx, vise_weapon_dye_info_v1* out, uint32_t cap,
+                                             uint32_t* out_count) noexcept
+    {
+        auto& self = *static_cast<FakeWeaponBridge*>(ctx);
+        if (!out_count || !out || cap == 0u || out[0].size != sizeof(*out))
+            return VISE_ERR_INVALID_ARG;
+        *out_count = self.dye_calls != 0u ? 1u : 0u;
+        if (*out_count != 0u) {
+            out[0] = self.dye;
+            out[0].ready = 1u;
+        }
+        return VISE_OK;
+    }
 
     static void copy_text(char* out, size_t cap, const char* text) noexcept
     {
@@ -20335,6 +20444,101 @@ assert(bad == false and why == "invalid template")
 vise.log("weapon_register_bridge_ok")
 )lua";
 
+const char kWeaponDyeBridgeScript[] = R"lua(
+assert(#vise.weapon.list_dyes() == 0)
+local ok, dye = vise.weapon.register_dye({ name = "ember", label = "Ember Glow", color = "#fF5A1f", price = 250 })
+assert(ok == true)
+assert(dye.name == "ember" and dye.label == "Ember Glow" and dye.color == 0xFF5A1F and dye.price == 250)
+assert(dye.ready == false and #dye.items == 6 and dye.items[6] == 0xF0000005)
+local rows = vise.weapon.list_dyes()
+assert(#rows == 1 and rows[1].name == "ember" and rows[1].ready == true)
+ok, dye = vise.weapon.register_dye({ name = "night", label = "Night", color = 0x00000A, section = "My Set" })
+assert(ok == true and dye.color == 10 and dye.price == 115)
+local function refused(opts, reason)
+    local done, why = vise.weapon.register_dye(opts)
+    assert(done == false and why == reason, tostring(why))
+end
+refused(nil, "options must be a table")
+refused({ label = "A", color = 0 }, "invalid name")
+refused({ name = "a\0b", label = "A", color = 0 }, "invalid name")
+refused({ name = string.rep("a", 49), label = "A", color = 0 }, "invalid name")
+refused({ name = "a", label = 5, color = 0 }, "invalid label")
+for _, color in { "FF5A1F", "#FF5A1", "#FF5A1G", "#FF5A1F0", "#-F5A1F", 0x1000000, -1, 1.5, true } do
+    refused({ name = "a", label = "A", color = color }, "invalid color")
+end
+refused({ name = "a", label = "A" }, "invalid color")
+for _, price in { -1, 10000001, 1.5, "5", true } do
+    refused({ name = "a", label = "A", color = 0, price = price }, "invalid price")
+end
+for _, section in { "", string.rep("a", 65), "a\0b", 5, false } do
+    refused({ name = "a", label = "A", color = 0, section = section }, "invalid section")
+end
+local done, why = vise.weapon.register_dye({ name = "taken", label = "A", color = 0 })
+assert(done == false and type(why) == "string" and #why > 0)
+vise.log("weapon_dye_bridge_ok")
+)lua";
+
+const char kWeaponCosmeticBridgeScript[] = R"lua(
+assert(#vise.weapon.list_wraps() == 0 and #vise.weapon.list_palettes() == 0)
+local KEY = "0xFEDCBA9876543210"
+local function refused(fn, opts, reason)
+    local done, why = fn(opts)
+    assert(done == false and why == reason, tostring(why))
+end
+refused(vise.weapon.register_wrap, 5, "options must be a table")
+refused(vise.weapon.register_wrap, { label = "A", texture = KEY }, "invalid name")
+refused(vise.weapon.register_wrap, { name = "a", texture = KEY }, "invalid label")
+for _, texture in { "", "FEDCBA9876543210", "0xFEDCBA987654321", "0xFEDCBA98765432100", "0xFEDCBA987654321G",
+    "0x0000000000000000", "0x-EDCBA9876543210", 5, true } do
+    refused(vise.weapon.register_wrap, { name = "a", label = "A", texture = texture }, "invalid texture")
+end
+refused(vise.weapon.register_wrap, { name = "a", label = "A" }, "invalid texture")
+for _, like in { 0, -1, 1.5, 4294967296, "x" } do
+    refused(vise.weapon.register_wrap, { name = "a", label = "A", texture = KEY, like = like }, "invalid like")
+end
+refused(vise.weapon.register_wrap, { name = "a", label = "A", texture = KEY, price = -1 }, "invalid price")
+refused(vise.weapon.register_wrap, { name = "a", label = "A", texture = KEY, section = "" }, "invalid section")
+refused(vise.weapon.register_palette, { name = "a", label = "A", main = "ember", section = 5 }, "invalid section")
+refused(vise.weapon.register_palette, nil, "options must be a table")
+refused(vise.weapon.register_palette, { name = "a", main = "ember" }, "invalid label")
+refused(vise.weapon.register_palette, { name = "a", label = "A" }, "invalid main")
+refused(vise.weapon.register_palette, { name = "a", label = "A", main = "ember", accent = 5 }, "invalid accent")
+for _, part in { "secondary", "minor", "internal", "polymer" } do
+    refused(vise.weapon.register_palette, { name = "a", label = "A", main = "ember", [part] = "" }, "invalid " .. part)
+end
+refused(vise.weapon.register_palette, { name = "a", label = "A", main = "ember", metallic = 1 }, "invalid metallic")
+refused(vise.weapon.register_palette, { name = "a", label = "A", main = "ember", price = 10000001 }, "invalid price")
+refused(vise.weapon.register_palette, { name = "a", label = "A", main = "missing" },
+    "register its dyes first")
+
+local ok, wrap = vise.weapon.register_wrap({ name = "hearts", label = "Hearts", texture = KEY, section = "Mine" })
+assert(ok == true and wrap.name == "hearts" and wrap.label == "Hearts" and wrap.price == 825)
+assert(wrap.item == 0xE0000001 and wrap.ready == false)
+local set
+ok, set = vise.weapon.register_palette({ name = "doll", label = "Doll", main = "ember", accent = "night",
+    secondary = "gold", polymer = "rose", metallic = true, price = 40 })
+assert(ok == true and set.name == "doll" and set.price == 40 and set.item == 0xE0000002)
+local rows = vise.weapon.list_wraps()
+assert(#rows == 1 and rows[1].name == "hearts" and rows[1].ready == true)
+rows = vise.weapon.list_palettes()
+assert(#rows == 1 and rows[1].name == "doll" and rows[1].ready == true)
+vise.log("weapon_cosmetic_bridge_ok")
+)lua";
+
+// An older core: its table ends before the dye functions.
+const char kWeaponDyeOldCoreScript[] = R"lua(
+assert(vise.weapon.can_register() == true)
+assert(#vise.weapon.list_dyes() == 0)
+local ok, why = vise.weapon.register_dye({ name = "a", label = "A", color = 0 })
+assert(ok == false and why == "weapon dyes unavailable")
+assert(#vise.weapon.list_wraps() == 0 and #vise.weapon.list_palettes() == 0)
+ok, why = vise.weapon.register_wrap({ name = "a", label = "A", texture = "0x0000000000000001" })
+assert(ok == false and why == "weapon wraps unavailable")
+ok, why = vise.weapon.register_palette({ name = "a", label = "A", main = "b" })
+assert(ok == false and why == "weapon palettes unavailable")
+vise.log("weapon_dye_old_core_ok")
+)lua";
+
 const char kOfflineWeaponScript[] = R"lua(
 assert(type(vise.weapon) == "table")
 assert(type(vise.weapon.is_available) == "function")
@@ -20394,6 +20598,9 @@ assert(ok_register == false and reason == "weapon registration unavailable")
 assert(vise.weapon.is_registered("WEAPON_TEST_OFFLINE") == false)
 assert(vise.weapon.registered_count() == 0)
 assert(#vise.weapon.list_registered() == 0)
+assert(#vise.weapon.list_dyes() == 0)
+local ok_dye, dye_reason = vise.weapon.register_dye({ name = "a", label = "A", color = 0 })
+assert(ok_dye == false and dye_reason == "weapon dyes unavailable")
 local bad_call, bad_reason = vise.weapon.register()
 assert(bad_call == false and type(bad_reason) == "string")
 bad_call, bad_reason = vise.weapon.register(1)
@@ -20718,6 +20925,11 @@ bool weapon_catalog_tests()
         api.registered_count = &FakeWeaponBridge::registered_count;
         api.list_registered = &FakeWeaponBridge::list_registered;
         api.is_available = &FakeWeaponBridge::is_available;
+        api.register_dye = &FakeWeaponBridge::register_dye;
+        api.list_dyes = &FakeWeaponBridge::list_dyes;
+        api.register_wrap = &FakeWeaponBridge::register_wrap;
+        api.register_palette = &FakeWeaponBridge::register_palette;
+        api.list_cosmetics = &FakeWeaponBridge::list_cosmetics;
         CHECK(set_bridge(&api) == VISE_OK);
         if (!run_logged(live, kWeaponRegisterBridgeScript, "weapon_register_bridge_ok"))
             return false;
@@ -20728,6 +20940,18 @@ bool weapon_catalog_tests()
         CHECK(std::strcmp(fake.label, "Katana") == 0);
         CHECK(std::strcmp(fake.icon_name, "weaponspec_vise_katana_default") == 0);
         CHECK(std::strcmp(fake.template_icon_name, "WEAPONSPEC_MELEE_MACHETE_DEFAULT") == 0);
+        if (!run_logged(live, kWeaponDyeBridgeScript, "weapon_dye_bridge_ok"))
+            return false;
+        CHECK(fake.dye_calls == 2u && fake.dye_sections == "-/My Set/");
+        if (!run_logged(live, kWeaponCosmeticBridgeScript, "weapon_cosmetic_bridge_ok"))
+            return false;
+        CHECK(fake.wrap_texture == 0xFEDCBA9876543210ull && fake.wrap_like == 0u);
+        CHECK(fake.wrap_section == "Mine" && fake.palette_section == "-");
+        CHECK(fake.palette_metallic == 1u && fake.palette_dyes == "ember/night/gold/-/-/rose");
+        api.size = static_cast<uint32_t>(offsetof(vise_weapon_api_v1, register_dye));
+        CHECK(set_bridge(&api) == VISE_OK);
+        if (!run_logged(live, kWeaponDyeOldCoreScript, "weapon_dye_old_core_ok"))
+            return false;
         CHECK(set_bridge(nullptr) == VISE_OK);
     }
     using SetWeaponCatalog = void (VISE_CALL*)(std::uintptr_t, vise::luau::weapon::ReadMemFn, void*);

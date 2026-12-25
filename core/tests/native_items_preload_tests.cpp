@@ -48,6 +48,7 @@ constexpr uint32_t item_late = 0x40A95A01u;
 constexpr uint32_t item_shared = 0x40A95A02u;
 constexpr uint32_t item_restart = 0x40A95A03u;
 constexpr uint32_t item_script = 0x40A95A04u;
+constexpr uint32_t item_pending = 0x40A95A05u;
 constexpr uint32_t item_fault = 0x40A95B00u;
 constexpr uint32_t item_no_check = 0x40A95B01u;
 constexpr uint32_t item_unlisted = 0x40A95AA4u;
@@ -184,6 +185,7 @@ void run()
     std::fprintf(f, "%08X %08X\n%08X %08X\n%08X %08X\n%08X %08X\n%08X %08X\n", item_a, template_hash, item_late,
                  late_template, item_shared, template_hash, item_restart, template_hash, item_script, template_hash);
     std::fprintf(f, "%08X %08X\n%08X %08X\n", item_fault, template_hash, item_no_check, template_hash);
+    std::fprintf(f, "%08X %08X\n", item_pending, template_hash);
     std::fclose(f);
 
     vise::core::NativeRegistry registry;
@@ -301,6 +303,34 @@ void run()
     CHECK(offer() == VISE_OK);
     CHECK(lookup(base, item_a) == a);
     CHECK(lookup(base, item_restart) != nullptr);
+
+    // VISE's own list: refused while the hook runs, taken for a restart. The owner
+    // hears of an item that is in already from the script thread, of others on lookup.
+    static std::vector<uint32_t> requested;
+    const auto request = [](uint32_t hash) { requested.push_back(hash); };
+    constexpr uint32_t item_own = 0x40A95B02u;
+    vise::core::set_native_item_preload({{item_own, template_hash}}, request);
+    CHECK(lookup(base, item_own) == nullptr);
+    vise::core::shutdown_native_items();
+    vise::core::set_native_item_preload({{item_a, template_hash}, {item_own, template_hash}}, request);
+    CHECK(offer() == VISE_OK);
+    CHECK(requested.empty());
+    vise::core::keep_native_items();
+    CHECK(requested == std::vector<uint32_t>{item_a});
+    CHECK(lookup(base, item_own) != nullptr);
+    CHECK((requested == std::vector<uint32_t>{item_a, item_own}));
+    vise::core::keep_native_items();
+    CHECK(requested.size() == 2u);
+    vise::core::shutdown_native_items();
+
+    // An entry of the file that VISE wants too, still pending: VISE's template, and it
+    // is told.
+    vise::core::set_native_item_preload({{item_pending, late_template}}, request);
+    CHECK(offer() == VISE_OK);
+    void* pending = lookup(base, item_pending);
+    CHECK(pending != nullptr && requested.size() == 3u && requested.back() == item_pending);
+    CHECK(logged("40A95A05 from 161FE7D1 registered") == 1);
+    vise::core::shutdown_native_items();
 
     // When 0x0375D280 was modified by another mod, _TEXT_SET and _ITEM_SET_NAME
     // are still offered when a GameUI text publish callback is installed, and

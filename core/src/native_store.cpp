@@ -956,7 +956,7 @@ vise_status_t add_to_node_native(void*, NativeCallContext& ctx) noexcept
     logf(c.failed != 0u || targets.overflow,
          "VISE::_ITEM_SET_ADD_TO_NODE %08X += %08X: %d node(s) changed, %u already%s%s", key, item, c.added,
          targets.already, targets.overflow ? ", too many nodes" : "", c.failed ? ", allocation failed" : "");
-    ctx.set_return_i32(c.added);
+    ctx.set_return_i32(c.failed != 0u ? -3 : c.added);
     return VISE_OK;
 }
 

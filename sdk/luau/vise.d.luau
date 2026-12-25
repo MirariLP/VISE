@@ -8646,6 +8646,78 @@ type ViseWeaponRegistration = {
     droppable: boolean,
 }
 
+type ViseWeaponDyeOptions = {
+    -- Id of the dye, 1-48 characters of a-z, 0-9 and _. Saves refer to it: keep it.
+    name: string,
+    -- Name shown in the shop, 1-64 bytes.
+    label: string,
+    -- "#RRGGBB" or 0xRRGGBB.
+    color: string | number,
+    -- Title of an own section (subtab) of the Dye menus, 1-64 bytes; dyes with the same
+    -- title share it. The stock "Colorful" section when omitted.
+    section: string?,
+    -- Dollars, 0-10000000; 115 (the stock price) when omitted.
+    price: number?,
+}
+
+type ViseWeaponDye = {
+    name: string,
+    label: string,
+    -- 0xRRGGBB
+    color: number,
+    price: number,
+    -- True once the dye is in the game's menu, with preview tile and price.
+    ready: boolean,
+    -- Item hash per paint zone.
+    items: { number },
+}
+
+type ViseWeaponWrapOptions = {
+    -- Id and shop name, as for a dye.
+    name: string,
+    label: string,
+    -- Key of the texture ("0x" and 16 hex digits), as scripts/stream-texture prints it.
+    texture: string,
+    -- Item hash of the stock wrap to clone; "Spring is Coming" when omitted.
+    like: number?,
+    -- Title of an own section (subtab) of the menu, as for a dye.
+    section: string?,
+    -- Dollars, 0-10000000; 825 (the stock price) when omitted.
+    price: number?,
+}
+
+type ViseWeaponPaletteOptions = {
+    -- Id and shop name, as for a dye.
+    name: string,
+    label: string,
+    -- Name of a dye registered before, for the main parts.
+    main: string,
+    -- The same for the small parts and furniture; the stock palettes' dark colours when omitted.
+    accent: string?,
+    -- A dye for one entry of the Colors menu: Secondary Parts & Attachments (`main` when
+    -- omitted), Minor Parts & Fixings, Internal Mechanisms, Polymer Furniture (`accent`).
+    secondary: string?,
+    minor: string?,
+    internal: string?,
+    polymer: string?,
+    -- Metallic instead of matte finish.
+    metallic: boolean?,
+    -- Title of an own section (subtab) of the menu, as for a dye.
+    section: string?,
+    -- Dollars, 0-10000000; 25 (the stock price) when omitted.
+    price: number?,
+}
+
+type ViseWeaponCosmetic = {
+    name: string,
+    label: string,
+    price: number,
+    -- Hash of the shop item (wrap) or bundle (palette).
+    item: number,
+    -- True once it is in the game's menu, with preview tile and price.
+    ready: boolean,
+}
+
 type ViseWeaponApi = {
     -- True when the live 1.0.2.1 weapon and ammo catalogs can be read.
     is_available: () -> boolean,
@@ -8669,6 +8741,20 @@ type ViseWeaponApi = {
     is_registered: (key: number | string) -> boolean,
     registered_count: () -> number,
     list_registered: () -> { ViseWeaponRegistration },
+    -- Adds a colour to the weapon Cosmetics > Colors > Dye menu. Call it once at
+    -- script start: VISE adds it when the game's tables are loaded. The same name
+    -- again changes colour, label and price. (true, dye) or (false, reason).
+    register_dye: (opts: ViseWeaponDyeOptions) -> (boolean, ViseWeaponDye | string?),
+    -- The dyes registered in this session.
+    list_dyes: () -> { ViseWeaponDye },
+    -- Adds a wrap to the weapon Cosmetics > Wraps menu. The texture comes from a .dgtex
+    -- file in mods/textures (docs/weapon-dyes.md). (true, wrap) or (false, reason).
+    register_wrap: (opts: ViseWeaponWrapOptions) -> (boolean, ViseWeaponCosmetic | string?),
+    list_wraps: () -> { ViseWeaponCosmetic },
+    -- Adds a palette of registered dyes to the weapon Cosmetics > Palettes menu.
+    -- (true, palette) or (false, reason).
+    register_palette: (opts: ViseWeaponPaletteOptions) -> (boolean, ViseWeaponCosmetic | string?),
+    list_palettes: () -> { ViseWeaponCosmetic },
 }
 
 type ViseMod = {

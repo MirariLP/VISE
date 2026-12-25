@@ -94,9 +94,9 @@ GUID `{0x8000000000000000, 0x56495345_<hash>}`, the same every time for one item
 
 | Native | Hash | Signature | Returns |
 |---|---|---|---|
-| `VISE::_ITEM_SET_ADD_LIKE` | `0x564953455341444C` | `u64 item, u64 template -> i32` | adds the item right after the template in every list holding it; lists changed, `-1` not loaded yet, `-2` faulted |
-| `VISE::_ITEM_SET_ADD_SECTION` | `0x5649534553414453` | `u64 parent_key, u64 new_key, u64 template_key, u64 item -> i32` | under every node `parent_key`, a copy of section `template_key` keyed `new_key` holding only the item; sections made, `-1` / `-2` as above |
-| `VISE::_ITEM_SET_ADD_TO_NODE` | `0x564953455341544E` | `u64 node_key, u64 item -> i32` | appends the item to every list keyed `node_key`; lists changed, `-1` / `-2` as above |
+| `VISE::_ITEM_SET_ADD_LIKE` | `0x564953455341444C` | `u64 item, u64 template -> i32` | adds the item right after the template in every list holding it; lists changed, `-1` not loaded yet, `-2` faulted, `-3` no memory for some of the lists: call it again |
+| `VISE::_ITEM_SET_ADD_SECTION` | `0x5649534553414453` | `u64 parent_key, u64 new_key, u64 template_key, u64 item -> i32` | under every node `parent_key`, a copy of section `template_key` keyed `new_key` holding only the item; sections made, `-1` / `-2` / `-3` as above |
+| `VISE::_ITEM_SET_ADD_TO_NODE` | `0x564953455341544E` | `u64 node_key, u64 item -> i32` | appends the item to every list keyed `node_key`; lists changed, `-1` / `-2` / `-3` as above |
 
 ### Buying
 
@@ -176,7 +176,9 @@ As in the gloves mod, each session (records and menu entries last until the game
 2. `_ITEM_SET_ADD_SECTION(0x022D877B, 0x474C4F56, 0xDBE270F9, first_item)` makes a section
    (key `"GLOV"`) under Wardrobe > Accessories, copied from the Watches section, and
    `_TEXT_SET(0x474C4F56, "Gloves")` titles it; later items go in with
-   `_ITEM_SET_ADD_LIKE(item, first_item)`.
+   `_ITEM_SET_ADD_LIKE(item, first_item)`. A section's key is the text hash of its title, for
+   the game's own sections too. For weapon dyes, palettes and wraps, `vise.weapon.register_dye`,
+   `register_palette` and `register_wrap` do all of this ([weapon dyes](weapon-dyes.md)).
 3. `_STORE_ITEM_ADD(item, price, watch)` puts it on sale; `_STORE_RACKS_WATCH()` at start, then
    `_STORE_OPEN_SECTION(section, seconds)` and `_STORE_COUNTER_OPEN(x, y, z, 0)` at the counter
    open the game's own store menu on the section.

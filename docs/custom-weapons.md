@@ -95,4 +95,4 @@ Use the normal native paths on the new hashes:
 - **Icons and cards.** Icon key swapping relies on the stock item UI raw records containing the template's icon texture key. If a template's raw records don't hold that key, `icon_swapped` is 0 and the game's own spec-name resolution (or adding a card texture per convention) still applies; verify the wheel/inventory card and pickup icon live.
 - **Registrations last until VISE shuts down and are session-only.** The same request re-run after a hot reload is idempotent; different requests on the same hashes are refused, and VISE restores the original catalog headers at shutdown.
 
-See also [Custom textures](custom-textures.md), [Luau cookbook](luau-cookbook.md), and the runnable example `scripts/examples/custom_weapon_demo.luau`.
+See also [Weapon dyes, palettes and wraps](weapon-dyes.md), [Custom textures](custom-textures.md), [Luau cookbook](luau-cookbook.md), and the runnable example `scripts/examples/custom_weapon_demo.luau`.

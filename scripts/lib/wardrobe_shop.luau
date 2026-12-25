@@ -390,6 +390,11 @@ local function transient(res: any): boolean
     return res == -1 or res == -2
 end
 
+-- The item set natives also answer -3: no memory for some of the lists.
+local function list_transient(res: any): boolean
+    return transient(res) or res == -3
+end
+
 local function apply_name(record: any)
     if not native_present("VISE::_ITEM_SET_NAME") then
         warn(record, "VISE::_ITEM_SET_NAME missing")
@@ -428,7 +433,7 @@ local function apply_place(record: any, plan: any)
                 continue
             end
             warn(record, "item was not added to the rack")
-            if plan.retry and transient(res) then
+            if plan.retry and list_transient(res) then
                 schedule(record.id)
             end
         end
@@ -476,7 +481,7 @@ local function apply_place(record: any, plan: any)
             section_anchor[key] = record.hash
         else
             warn(record, "section was not created")
-            if plan.retry and (transient(added) or transient(store_added)) then
+            if plan.retry and (list_transient(added) or list_transient(store_added)) then
                 schedule(record.id)
             end
         end
@@ -486,7 +491,7 @@ local function apply_place(record: any, plan: any)
     local ok, res = call_native("VISE::_ITEM_SET_ADD_LIKE", "u64,u64->i32", record.hash, anchor)
     if not (ok and type(res) == "number" and res >= 0) then
         warn(record, "item was not listed beside the section anchor")
-        if plan.retry and transient(res) then
+        if plan.retry and list_transient(res) then
             schedule(record.id)
         end
     end

@@ -46,12 +46,14 @@
 //     holds template_hash, right after the template, with the template's tag.
 //     Nodes that already list the item are left alone, so calling it again is
 //     safe. Returns the number of nodes changed by this call, -1 when not ready
-//     (natives off or the item set db not loaded yet), -2 on a fault.
+//     (natives off or the item set db not loaded yet), -2 on a fault, -3 when
+//     the game had no memory for at least one node (others may be changed):
+//     call it again.
 // VISE::_ITEM_SET_ADD_SECTION(parent_key, new_key, template_key, item_hash) -> i32
 //     Under every set node keyed parent_key that has no child keyed new_key,
 //     appends a copy of its child keyed template_key with key new_key, no
 //     children and one entry: item_hash (tag taken from the template's first
-//     entry). Returns the number of sections added, -1 / -2 as above.
+//     entry). Returns the number of sections added, -1 / -2 / -3 as above.
 //
 // VISE::_TEXT_SET(text_hash, words buf) -> i32
 //     Hooks the game's text lookup (0x0375D280) so every lookup of text_hash
@@ -79,6 +81,8 @@
 #include <vise/native_registry.hpp>
 
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace vise::core {
 
@@ -120,6 +124,42 @@ int32_t native_wardrobe_items(uint32_t* out, int32_t cap) noexcept;
 int32_t native_item_register_labeled(uint32_t hash, uint32_t template_hash, const char* label,
                                      uint64_t template_icon_key, uint64_t icon_key,
                                      uint32_t* out_label_text, uint32_t* out_icon_swapped) noexcept;
+
+// Items VISE itself wants preloaded, besides those in vise_item_preload.txt. Call
+// before register_native_items. `requested` runs when the game first asks for
+// one of them, after its record is in, on the thread that asked. After a core
+// restart it runs on the script thread for those whose record is in already.
+struct NativeItemPreload {
+    uint32_t hash = 0u;
+    uint32_t template_hash = 0u;
+};
+void set_native_item_preload(std::vector<NativeItemPreload> items, void (*requested)(uint32_t hash)) noexcept;
+
+// A shop bundle: several items sold together as one entry with a name of its own,
+// like a weapon palette. A clone of the game's bundle `template_hash` with some of
+// its items swapped.
+struct NativeItemBundle {
+    uint32_t hash = 0u; // must not be an item
+    uint32_t template_hash = 0u;
+    const char* label = nullptr;
+    std::vector<std::pair<uint32_t, uint32_t>> swaps; // {item of the template, item in its place}
+    bool rebuild = false; // the items changed: replace the one that is there
+    int32_t result = 0;   // out: 1 in place, 0 not loaded yet, below 0 refused (-1 bad or
+                          // repeated entry, -2 fault, -3 the game has a bundle or item with
+                          // this hash, -4 template does not fit or no memory, -5 table not replaced)
+    bool live = false;    // out: it, or its version before a failed rebuild, is in the tables
+};
+// Puts the missing ones in with one copy of each table. Call it again to put them
+// back after the game loaded its tables again: it costs three lookups per bundle
+// while they are there. Shop lists, price and unlock checks then work as for a mod
+// item. Script thread only.
+void native_item_bundles_put(std::vector<NativeItemBundle>& bundles) noexcept;
+
+// Item set lists. Script thread only. The id changes when the game loads its item sets
+// again, and every list added before is gone; 0 = not loaded. native_item_set_lists: how
+// many nodes keyed `key` list `item`; -1 not loaded, -2 fault.
+uint64_t native_item_sets_id() noexcept;
+int32_t native_item_set_lists(uint32_t key, uint32_t item) noexcept;
 
 void restore_native_clothing_arrays(bool discard = true) noexcept;
 // Frees our copies of the game's item UI, tint and cost tables about ten

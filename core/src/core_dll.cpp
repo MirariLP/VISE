@@ -64,6 +64,7 @@
 #include <vise/anim_pose.hpp>
 #include <vise/item_catalog.hpp>
 #include <vise/pose_weapon_natives.hpp>
+#include <vise/weapon_dye.hpp>
 #include <vise/weapon_register.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/native_items.hpp>
@@ -5614,10 +5615,963 @@ struct WeaponRegisterBridge {
 
 WeaponRegisterBridge* g_weapon_register_bridge = nullptr;
 
+// Weapon dyes, wraps and palettes (vise.weapon.register_dye / _wrap / _palette): the
+// rows of weapon_dye.hpp plus the shop side, which goes through VISE's own item and
+// store natives. Registering only records one; the script tick puts it into the game
+// and puts rows back when the game rebuilt a table. Dyes and wraps are saved in
+// vise_weapon_dyes.txt and vise_weapon_wraps.txt next to vise_core.dll, so a weapon in
+// the story save finds them at the next start, before any script has run.
+struct WeaponDyeBridge {
+    struct Slot {
+        vise::core::WeaponDye dye{};
+        std::string section;     // of the Dye menus; empty: next to the stock dye
+        uint32_t listed = 0u;    // bit per zone: it is in the shop's lists and stays there
+        bool registered = false; // by a script in this session, not only saved
+        bool wanted = false;     // the save load asked for one of its items
+        bool rows = false;
+        bool swatches = false;
+        uint32_t sold = 0u;    // bit per zone: done in the shop
+        uint64_t retry_ms = 0u; // not before: something other than a table is in the way
+        bool reported = false;
+        vise_status_t warned = VISE_OK;
+        std::string shop_warning;
+    };
+    struct WrapSlot {
+        vise::core::WeaponWrap wrap{};
+        std::string section;
+        bool listed = false; // in the shop's lists
+        bool registered = false;
+        bool wanted = false;
+        bool rows = false;
+        bool looks = false; // preset and swatch
+        bool sold = false;
+        bool reported = false;
+        uint32_t waited = 0u; // seconds without rows or looks
+        vise_status_t warned = VISE_OK;
+        std::string shop_warning;
+    };
+    struct PaletteSlot {
+        vise::core::WeaponPalette palette{};
+        std::string section;
+        bool listed = false;  // in the shop's lists
+        bool changed = false; // since its bundle went in
+        bool bundled = false;
+        bool swatch = false;
+        bool sold = false;
+        bool reported = false;
+        int32_t warned = 0;
+        std::string shop_warning;
+    };
+    static constexpr uint32_t all_zones = (1u << vise::core::kDyeZones) - 1u;
+    struct SavedFile {
+        std::filesystem::path path;
+        std::string text;
+        bool unread = false; // there, but not read: never written over
+    };
+    struct Work {
+        WeaponDyeBridge* self = nullptr;
+        const vise::core::WeaponDye* dye = nullptr;
+        const vise::core::WeaponWrap* wrap = nullptr;
+        PaletteSlot* palette = nullptr;
+        vise_status_t status = VISE_ERR_UNAVAILABLE;
+        bool installed = false;
+        bool swatches = false;
+        bool threw = false;
+    };
+
+    WeaponRegisterBridge* weapons = nullptr;
+    const vise::core::NativeRegistry* natives = nullptr;
+    std::recursive_mutex mutex; // the lookup hook can come back in on the same thread
+    std::vector<Slot> slots;
+    std::vector<WrapSlot> wraps;
+    std::vector<PaletteSlot> palettes;
+    vise::core::WeaponDyeRows rows;
+    SavedFile dye_file;
+    SavedFile wrap_file;
+    uint64_t last_tick_ms = 0u;
+    bool faulted = false;
+    bool unpriced = false; // VISE cannot set prices in this game: nothing goes on sale
+    std::vector<uint32_t> foreign_price; // items that already had a price that is not ours
+    bool no_table = false; // the last failure of the shop side: a table every entry needs
+    uint64_t item_sets = 0u; // native_item_sets_id() our shop lists went into
+
+    void locate(WeaponRegisterBridge& bridge, const vise::core::NativeRegistry& registry,
+                const std::filesystem::path& directory) noexcept
+    {
+        try {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            weapons = &bridge;
+            natives = &registry;
+            load(dye_file, directory / "vise_weapon_dyes.txt");
+            load(wrap_file, directory / "vise_weapon_wraps.txt");
+            std::vector<vise::core::NativeItemPreload> preload;
+            for (auto& dye : vise::core::parse_weapon_dyes(dye_file.text)) {
+                for (std::size_t zone = 0u; zone < vise::core::kDyeZones; ++zone)
+                    preload.push_back({dye.items[zone], vise::core::kDyeTemplates[zone]});
+                slots.emplace_back().dye = std::move(dye);
+            }
+            for (auto& wrap : vise::core::parse_weapon_wraps(wrap_file.text)) {
+                preload.push_back({wrap.item, wrap.like});
+                wraps.emplace_back().wrap = std::move(wrap);
+            }
+            vise::core::set_native_item_preload(std::move(preload), &WeaponDyeBridge::item_requested);
+            bridge.api_table.register_dye = &WeaponDyeBridge::c_register_dye;
+            bridge.api_table.list_dyes = &WeaponDyeBridge::c_list_dyes;
+            bridge.api_table.register_wrap = &WeaponDyeBridge::c_register_wrap;
+            bridge.api_table.register_palette = &WeaponDyeBridge::c_register_palette;
+            bridge.api_table.list_cosmetics = &WeaponDyeBridge::c_list_cosmetics;
+        } catch (...) {
+            log_runtime_message(VISE_LOG_WARN, "weapon dyes: saved dyes could not be read");
+        }
+    }
+
+    static void load(SavedFile& saved, std::filesystem::path path)
+    {
+        constexpr std::uintmax_t most = 64u * 1024u;
+        saved.path = std::move(path);
+        saved.text.clear();
+        std::error_code error;
+        const auto status = std::filesystem::status(saved.path, error);
+        saved.unread = false;
+        if (status.type() == std::filesystem::file_type::not_found)
+            return;
+        const auto size = std::filesystem::file_size(saved.path, error);
+        if (!error && size <= most) {
+            std::string text(static_cast<std::size_t>(size), '\0');
+            std::ifstream in(saved.path, std::ios::binary);
+            if (in.read(text.data(), static_cast<std::streamsize>(text.size()))) {
+                saved.text = std::move(text);
+                return;
+            }
+        }
+        saved.unread = true;
+        log_runtime_message(VISE_LOG_WARN, "weapon dyes: " + saved.path.filename().string() +
+                                               " could not be read; it is left as it is and nothing new is saved");
+    }
+
+    // Guarded. The WeaponRegisterBridge checks the image and the allocator.
+    bool tables(vise::core::WeaponDyeTables& out) const noexcept
+    {
+        if (!weapons || !weapons->alloc_ok || !weapons->alloc_fn || weapons->image_base == 0u)
+            return false;
+        const auto* image = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(weapons->image_base));
+        std::memcpy(&out.db_base, image + vise::core::kWeaponDbBaseRva, sizeof(void*));
+        std::memcpy(&out.colours, image + vise::core::kDyeColourCatalogRva, sizeof(void*));
+        std::memcpy(&out.items, image + vise::core::kDyeItemCatalogRva, sizeof(void*));
+        std::memcpy(&out.lists, image + vise::core::kDyeListCatalogRva, sizeof(void*));
+        std::memcpy(&out.swatches, image + vise::core::kDyeSwatchMapRva, sizeof(void*));
+        uint8_t* presets = nullptr;
+        std::memcpy(&presets, image + vise::core::kSurfacePresetsRva, sizeof(void*));
+        out.presets = presets ? reinterpret_cast<vise::core::DyeSwatchMap*>(presets + 0x10u) : nullptr;
+        out.alloc = &WeaponRegisterBridge::live_alloc;
+        out.alloc_user = weapons;
+        return out.db_base != nullptr;
+    }
+
+    static void apply_thunk(void* user)
+    {
+        auto& w = *static_cast<Work*>(user);
+        try {
+            vise::core::WeaponDyeTables t{};
+            if (!w.self->tables(t))
+                return;
+            if (w.palette) {
+                const auto& palette = w.palette->palette;
+                std::array<std::optional<uint32_t>, vise::core::kDyeZones> rgb{};
+                for (std::size_t zone = 0u; zone < rgb.size(); ++zone) {
+                    if (const auto* slot = w.self->dye_slot(palette.dyes[zone]))
+                        rgb[zone] = slot->dye.rgb;
+                }
+                w.swatches = w.self->rows.apply_swatches(t, palette, rgb);
+                return;
+            }
+            if (w.wrap) {
+                // The look first. The item goes in without one too, or a loaded weapon
+                // would lose its wrap; the shop waits for the look.
+                const bool preset = w.self->rows.apply_preset(t, *w.wrap);
+                w.status = w.installed ? VISE_OK : w.self->rows.apply(t, *w.wrap);
+                w.swatches = preset && w.self->rows.apply_swatches(t, *w.wrap);
+                return;
+            }
+            w.status = w.installed ? VISE_OK : w.self->rows.apply(t, *w.dye);
+            if (w.status == VISE_OK)
+                w.swatches = w.self->rows.apply_swatches(t, *w.dye);
+        } catch (...) {
+            w.threw = true;
+        }
+    }
+
+    static void current_thunk(void* user)
+    {
+        auto& w = *static_cast<Work*>(user);
+        vise::core::WeaponDyeTables t{};
+        w.installed = w.self->tables(t) && w.self->rows.current(t);
+    }
+
+    static void restore_thunk(void* user)
+    {
+        auto& w = *static_cast<Work*>(user);
+        vise::core::WeaponDyeTables t{};
+        if (w.self->tables(t))
+            w.self->rows.restore(t);
+    }
+
+    bool guarded(void (*thunk)(void*), Work& work) noexcept
+    {
+        const auto fault = vise::core::invoke_guarded(thunk, &work);
+        if (!fault.faulted)
+            return true;
+        faulted = true;
+        log_runtime_fault("weapon dyes: faulted, off until restart: ", nullptr, fault);
+        return false;
+    }
+
+    // Holds the mutex.
+    void apply(Slot& slot) noexcept
+    {
+        Work work{this, &slot.dye};
+        work.installed = slot.rows;
+        if (!guarded(&WeaponDyeBridge::apply_thunk, work))
+            return;
+        slot.rows = work.status == VISE_OK && !work.threw;
+        slot.swatches = work.swatches;
+        if (slot.rows || work.status == VISE_ERR_UNAVAILABLE || work.status == slot.warned)
+            return;
+        slot.warned = work.status;
+        try {
+            log_runtime_message(VISE_LOG_WARN, "weapon dye '" + slot.dye.name + "' not added: " +
+                                                   vise_status_name(work.status));
+        } catch (...) {
+        }
+    }
+
+    // Holds the mutex.
+    void apply(WrapSlot& slot) noexcept
+    {
+        Work work{this};
+        work.wrap = &slot.wrap;
+        work.installed = slot.rows;
+        if (!guarded(&WeaponDyeBridge::apply_thunk, work))
+            return;
+        slot.rows = work.status == VISE_OK && !work.threw;
+        slot.looks = work.swatches;
+        if (slot.rows || work.status == VISE_ERR_UNAVAILABLE || work.status == slot.warned)
+            return;
+        slot.warned = work.status;
+        try {
+            log_runtime_message(VISE_LOG_WARN, "weapon wrap '" + slot.wrap.name + "' not added: " +
+                                                   vise_status_name(work.status));
+        } catch (...) {
+        }
+    }
+
+    // A dye registered in this session.
+    const Slot* dye_slot(std::string_view name) const noexcept
+    {
+        const auto it = std::find_if(slots.begin(), slots.end(),
+                                     [&](const Slot& s) { return s.registered && s.dye.name == name; });
+        return it == slots.end() ? nullptr : &*it;
+    }
+
+    static void item_requested(uint32_t item) noexcept;
+
+    void requested(uint32_t item) noexcept
+    {
+        try {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            for (auto& slot : slots) {
+                if (std::find(slot.dye.items.begin(), slot.dye.items.end(), item) == slot.dye.items.end())
+                    continue;
+                slot.wanted = true;
+                if (!slot.rows && !faulted)
+                    apply(slot);
+            }
+            for (auto& slot : wraps) {
+                if (slot.wrap.item != item)
+                    continue;
+                slot.wanted = true;
+                if (!slot.rows && !faulted)
+                    apply(slot);
+            }
+        } catch (...) {
+        }
+    }
+
+    // Calls one of VISE's own item or store natives. -1 also when it is not offered.
+    int32_t native(std::string_view name, std::initializer_list<uint64_t> args) const noexcept
+    {
+        vise::core::NativeCallContext ctx{};
+        for (const uint64_t arg : args)
+            (void)ctx.push_u64(arg);
+        const auto hash = natives ? natives->find_hash_by_name(name) : std::nullopt;
+        return hash && natives->invoke(*hash, ctx) == VISE_OK && ctx.return_count != 0u ? ctx.return_i32() : -1;
+    }
+
+    // Puts an item into the section `title` of its menus (CosmeticMenu::group), and makes
+    // the section when it is the first one there. A menu where that is not possible gets
+    // it in the stock section. `own` / `stock` / `none`: menus of each kind. `failed`: 0 or a
+    // failure (not loaded yet goes first, no memory); the other menus are done all the same.
+    struct Placed {
+        int32_t own = 0;
+        int32_t stock = 0;
+        int32_t none = 0;
+        int32_t failed = 0;
+        bool no_table = false; // one of the failures: not loaded yet
+    };
+    Placed list_in_section(uint32_t item, uint32_t group, const std::string& title) const
+    {
+        Placed placed;
+        const auto add = [&](uint32_t key) {
+            const int32_t r = native("VISE::_ITEM_SET_ADD_TO_NODE", {key, item});
+            // 0, nothing changed: in it already, or there is no such section
+            return r == 0 ? vise::core::native_item_set_lists(key, item) : r;
+        };
+        for (const auto& menu : vise::core::kCosmeticMenus) {
+            if (menu.group != group)
+                continue;
+            const uint32_t key = vise::core::weapon_section_key(title, menu.key);
+            int32_t r = add(key);
+            if (r == 0) {
+                r = native("VISE::_ITEM_SET_ADD_SECTION", {menu.key, key, menu.section, item});
+                if (r > 0)
+                    (void)native("VISE::_TEXT_SET", {key, reinterpret_cast<uintptr_t>(title.c_str())});
+            }
+            if (r > 0) {
+                ++placed.own;
+                continue;
+            }
+            if (r == 0 && (r = add(menu.section)) >= 0) {
+                ++(r > 0 ? placed.stock : placed.none);
+                continue;
+            }
+            placed.no_table = placed.no_table || r == -1;
+            if (placed.failed == 0 || r == -1)
+                placed.failed = r;
+        }
+        return placed;
+    }
+
+    // `listed`: it is in the shop's lists, and stays where it is. False: not loaded yet.
+    bool put_in_section(uint32_t item, uint32_t group, const std::string& title, const std::string& what,
+                        bool& listed, std::string& problem)
+    {
+        if (title.empty() || listed)
+            return true;
+        const auto placed = list_in_section(item, group, title);
+        if (placed.failed != 0) {
+            no_table = placed.no_table;
+            problem = "menu section " + std::to_string(placed.failed);
+            return false;
+        }
+        listed = placed.own + placed.stock > 0;
+        if (!listed) // other menus than expected: next to the stock one is better than nowhere
+            log_runtime_message(VISE_LOG_WARN, what + ": no menu for section '" + title + '\'');
+        else if (placed.stock + placed.none != 0)
+            log_runtime_message(VISE_LOG_WARN, what + ": section '" + title + "' is only in " +
+                                                   std::to_string(placed.own) + " of " +
+                                                   std::to_string(placed.own + placed.stock + placed.none) +
+                                                   " menus; next to the stock ones in " +
+                                                   std::to_string(placed.stock));
+        return true;
+    }
+
+    // Holds the mutex.
+    bool sell_zone(Slot& slot, uint32_t zone, std::string& problem)
+    {
+        const uint32_t item = slot.dye.items[zone];
+        const uint32_t bit = 1u << zone;
+        bool listed = (slot.listed & bit) != 0u;
+        const bool sold = put_in_section(item, zone, slot.section, "weapon dye '" + slot.dye.name + '\'', listed,
+                                         problem) &&
+                          sell(item, vise::core::kDyeTemplates[zone], slot.dye.label, slot.dye.price, false,
+                               problem, listed);
+        if (sold || listed)
+            slot.listed |= bit;
+        return sold;
+    }
+
+    static std::string in_section(const std::string& title)
+    {
+        return title.empty() ? std::string{} : ", section '" + title + '\'';
+    }
+
+    // An item goes on sale as a clothing mod's item does: record, name, the shop
+    // lists of the stock one (unless it is listed already), price. A bundle has the
+    // first two already. True once all of it is in the game; false: try again.
+    bool sell(uint32_t item, uint32_t like, const std::string& label, uint32_t price, bool bundle,
+              std::string& problem, bool listed = false)
+    {
+        const uint64_t words = reinterpret_cast<uintptr_t>(label.c_str());
+        const auto failed = [&](const char* step, int32_t result, bool table = false) {
+            no_table = table;
+            problem = std::string(step) + ' ' + std::to_string(result);
+            return false;
+        };
+        if (unpriced)
+            return failed("price", 4, true);
+        if (has_foreign_price(item))
+            return failed("price", 3);
+        if (!bundle) {
+            if (const int32_t r = native("VISE::_ITEM_INFO_ADD", {item, like}); r != 1)
+                return failed("item record", r);
+            if (const int32_t r = native("VISE::_ITEM_SET_NAME", {item, words}); r != 1)
+                return failed("name", r);
+        }
+        if (!listed) {
+            if (const int32_t r = native("VISE::_ITEM_SET_ADD_LIKE", {item, like}); r < 0)
+                return failed("shop lists", r, r == -1);
+        }
+        if (const int32_t r = native("VISE::_STORE_ITEM_ADD", {item, price, like}); r != 1) {
+            // 2: the cost table is not loaded yet. The other two stay as they are.
+            unpriced = r == 4;
+            if (r == 3)
+                foreign_price.push_back(item);
+            return failed("price", r, r == 2 || r == 4);
+        }
+        // Menu titles look the name up elsewhere; _TEXT_SET covers both.
+        char text[32];
+        std::snprintf(text, sizeof(text), "vise_item_%08x", item);
+        (void)native("VISE::_TEXT_SET", {vise::core::joaat(text), words});
+        return true;
+    }
+
+    bool has_foreign_price(uint32_t item) const noexcept
+    {
+        return std::find(foreign_price.begin(), foreign_price.end(), item) != foreign_price.end();
+    }
+
+    // Holds the mutex. The game loaded its shop menus again: our entries are gone.
+    void check_item_sets()
+    {
+        const uint64_t now = vise::core::native_item_sets_id();
+        if (now == item_sets)
+            return;
+        if (item_sets != 0u) {
+            for (auto& slot : slots) {
+                slot.sold = slot.listed = 0u;
+                slot.retry_ms = 0u;
+            }
+            for (auto& slot : wraps)
+                slot.sold = slot.listed = false;
+            for (auto& slot : palettes)
+                slot.sold = slot.listed = false;
+        }
+        item_sets = now;
+    }
+
+    static void note_shop(std::string& last, const std::string& problem, const std::string& what)
+    {
+        if (last == problem)
+            return;
+        last = problem;
+        if (!problem.empty())
+            log_runtime_message(VISE_LOG_INFO, what + ": shop side waits (" + problem + ")");
+    }
+
+    // Holds the mutex.
+    void tick_wraps(bool slow)
+    {
+        for (auto& slot : wraps) {
+            if (!slot.registered && !slot.wanted)
+                continue;
+            if (slow) {
+                apply(slot);
+                if (faulted)
+                    return;
+                slot.waited = slot.rows && slot.looks ? 0u : slot.waited + 1u;
+                if (slot.waited == 60u)
+                    log_runtime_message(VISE_LOG_WARN, "weapon wrap '" + slot.wrap.name + "' still waits: " +
+                                                           (slot.rows ? "no surface preset or swatch"
+                                                                      : "no weapon tables, or no stock wrap ") +
+                                                           (slot.rows ? "" : format_hex_u32(slot.wrap.like)));
+            }
+            if (!slot.rows || !slot.looks || !slot.registered)
+                continue;
+            if (!slot.sold && (slow || slot.shop_warning.empty())) {
+                std::string problem;
+                const std::string what = "weapon wrap '" + slot.wrap.name + '\'';
+                slot.sold = put_in_section(slot.wrap.item, vise::core::kWrapMenus, slot.section, what, slot.listed,
+                                           problem) &&
+                            sell(slot.wrap.item, rows.like_of(slot.wrap), slot.wrap.label, slot.wrap.price, false, problem,
+                                 slot.listed);
+                slot.listed = slot.listed || slot.sold;
+                note_shop(slot.shop_warning, problem, what);
+            }
+            if (slot.sold && slot.looks && !slot.reported) {
+                slot.reported = true;
+                log_runtime_message(VISE_LOG_INFO, "weapon wrap '" + slot.wrap.name + "' (" + slot.wrap.label +
+                                                       ", $" + std::to_string(slot.wrap.price) +
+                                                       ") added to the Wraps menu" + in_section(slot.section));
+            }
+        }
+    }
+
+    // Holds the mutex. Once a second: a palette waits for its dyes, and the game may
+    // load the bundle tables again.
+    void tick_palettes()
+    {
+        const auto on_sale = [](const Slot* s) { return s && s->rows && s->sold == all_zones; };
+        std::vector<PaletteSlot*> order;
+        std::vector<vise::core::NativeItemBundle> bundles;
+        for (auto& slot : palettes) {
+            const auto& palette = slot.palette;
+            if (!std::all_of(palette.dyes.begin(), palette.dyes.end(),
+                             [&](const std::string& dye) { return dye.empty() || on_sale(dye_slot(dye)); }))
+                continue;
+            const auto& like = palette.like();
+            vise::core::NativeItemBundle bundle{palette.bundle, like.palette, palette.label.c_str()};
+            for (std::size_t zone = 0u; zone < vise::core::kDyeZones; ++zone) {
+                if (const auto* dye = dye_slot(palette.dyes[zone]))
+                    bundle.swaps.emplace_back(like.items[zone], dye->dye.items[zone]);
+            }
+            bundle.rebuild = slot.changed;
+            bundles.push_back(std::move(bundle));
+            order.push_back(&slot);
+        }
+        if (bundles.empty())
+            return;
+        vise::core::native_item_bundles_put(bundles);
+        for (std::size_t i = 0u; i < order.size(); ++i) {
+            auto& slot = *order[i];
+            const std::string what = "weapon palette '" + slot.palette.name + '\'';
+            slot.bundled = bundles[i].result == 1;
+            if (bundles[i].result < 0 && bundles[i].result != slot.warned)
+                log_runtime_message(VISE_LOG_WARN, what + " not added: bundle " + std::to_string(bundles[i].result));
+            slot.warned = bundles[i].result;
+            if (!slot.bundled)
+                continue;
+            slot.changed = false;
+            Work work{this};
+            work.palette = &slot;
+            if (!guarded(&WeaponDyeBridge::apply_thunk, work))
+                return;
+            slot.swatch = work.swatches;
+            if (!slot.sold) {
+                std::string problem;
+                slot.sold = put_in_section(slot.palette.bundle, vise::core::kPaletteMenus, slot.section, what,
+                                           slot.listed, problem) &&
+                            sell(slot.palette.bundle, slot.palette.like().palette, slot.palette.label,
+                                 slot.palette.price, true, problem, slot.listed);
+                slot.listed = slot.listed || slot.sold;
+                note_shop(slot.shop_warning, problem, what);
+            }
+            if (slot.sold && slot.swatch && !slot.reported) {
+                slot.reported = true;
+                log_runtime_message(VISE_LOG_INFO, what + " (" + slot.palette.label + ", $" +
+                                                       std::to_string(slot.palette.price) +
+                                                       ") added to the Palettes menu" +
+                                                       in_section(slot.section));
+            }
+        }
+    }
+
+    void tick() noexcept
+    {
+        const uint64_t now = ::GetTickCount64();
+        try {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            if (faulted || !weapons || (slots.empty() && wraps.empty()))
+                return;
+            const bool slow = now - last_tick_ms >= 1000u;
+            if (slow) {
+                last_tick_ms = now;
+                Work work{this};
+                if (!guarded(&WeaponDyeBridge::current_thunk, work))
+                    return;
+                if (!work.installed) { // the game loaded a table again: all are gone from it
+                    for (auto& slot : slots)
+                        slot.rows = false;
+                    for (auto& slot : wraps)
+                        slot.rows = false;
+                }
+                check_item_sets();
+            }
+            tick_dyes(slow);
+            if (!faulted)
+                tick_wraps(slow);
+            if (!faulted && slow)
+                tick_palettes();
+        } catch (...) {
+        }
+    }
+
+    // Holds the mutex.
+    void tick_dyes(bool slow)
+    {
+        for (auto& slot : slots) {
+            if (!slot.registered && !slot.wanted)
+                continue;
+            if (slow) {
+                // Also while the rows are there: the shop swatches load
+                // on their own.
+                apply(slot);
+                if (faulted)
+                    return;
+            }
+            if (!slot.rows || !slot.registered)
+                continue;
+            if (slot.sold != all_zones) {
+                const uint64_t now = ::GetTickCount64();
+                if ((!slow && !slot.shop_warning.empty()) || now < slot.retry_ms)
+                    continue; // failed: once a second is enough
+                std::string problem; // the first one
+                bool wait = false;
+                for (uint32_t zone = 0u; zone < vise::core::kDyeZones && !wait; ++zone) {
+                    std::string failure;
+                    if ((slot.sold >> zone & 1u) != 0u)
+                        continue;
+                    if (sell_zone(slot, zone, failure)) {
+                        slot.sold |= 1u << zone;
+                        continue;
+                    }
+                    wait = no_table;
+                    if (problem.empty() || wait)
+                        problem = std::move(failure);
+                }
+                slot.retry_ms = problem.empty() || wait ? 0u : now + 5000u;
+                note_shop(slot.shop_warning, problem, "weapon dye '" + slot.dye.name + '\'');
+                if (wait)
+                    return; // the others need the same table
+                continue;   // all dyes in one tick: their names go in together
+            }
+            if (!slot.reported && slot.swatches) {
+                slot.reported = true;
+                log_runtime_message(VISE_LOG_INFO,
+                                    "weapon dye '" + slot.dye.name + "' (" + slot.dye.label + ", " +
+                                        format_hex_u32(slot.dye.rgb) + ", $" +
+                                        std::to_string(slot.dye.price) + ") added to the Dye menu" +
+                                        in_section(slot.section));
+            }
+        }
+    }
+
+    // Holds the mutex.
+    static void store(SavedFile& saved, const std::string& text)
+    {
+        if (saved.unread || text == saved.text)
+            return;
+        auto temporary = saved.path;
+        temporary += ".tmp";
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            out << text;
+            out.flush();
+            if (!out)
+                throw std::runtime_error("write failed");
+        }
+        std::filesystem::rename(temporary, saved.path);
+        saved.text = text;
+    }
+
+    // Holds the mutex.
+    void save() noexcept
+    {
+        try {
+            std::vector<vise::core::WeaponDye> dyes;
+            for (const auto& slot : slots)
+                dyes.push_back(slot.dye);
+            store(dye_file, vise::core::format_weapon_dyes(dyes));
+            std::vector<vise::core::WeaponWrap> kept;
+            for (const auto& slot : wraps)
+                kept.push_back(slot.wrap);
+            store(wrap_file, vise::core::format_weapon_wraps(kept));
+        } catch (...) {
+            log_runtime_message(VISE_LOG_WARN,
+                                "weapon dyes: vise_weapon_dyes.txt or vise_weapon_wraps.txt not written; a weapon "
+                                "may lose its dye or wrap at the next start");
+        }
+    }
+
+    static void fill(const WrapSlot& slot, vise_weapon_cosmetic_info_v1& out) noexcept
+    {
+        fill(out, VISE_WEAPON_COSMETIC_WRAP, slot.wrap.item, slot.wrap.price, slot.rows && slot.looks && slot.sold,
+             slot.wrap.name, slot.wrap.label);
+    }
+
+    static void fill(const PaletteSlot& slot, vise_weapon_cosmetic_info_v1& out) noexcept
+    {
+        fill(out, VISE_WEAPON_COSMETIC_PALETTE, slot.palette.bundle, slot.palette.price,
+             slot.bundled && slot.swatch && slot.sold, slot.palette.name, slot.palette.label);
+    }
+
+    static void fill(vise_weapon_cosmetic_info_v1& out, uint32_t kind, uint32_t item, uint32_t price, bool is_ready,
+                     const std::string& name, const std::string& label) noexcept
+    {
+        const uint32_t size = out.size;
+        out = {};
+        out.size = size;
+        out.kind = kind;
+        out.item = item;
+        out.price = price;
+        out.ready = is_ready ? 1u : 0u;
+        name.copy(out.name, sizeof(out.name) - 1u);
+        label.copy(out.label, sizeof(out.label) - 1u);
+    }
+
+    static void fill(const Slot& slot, vise_weapon_dye_info_v1& out) noexcept
+    {
+        const uint32_t size = out.size;
+        out = {};
+        out.size = size;
+        out.rgb = slot.dye.rgb;
+        out.price = slot.dye.price;
+        out.ready = slot.rows && slot.swatches && slot.sold == all_zones ? 1u : 0u;
+        std::copy(slot.dye.items.begin(), slot.dye.items.end(), out.items);
+        slot.dye.name.copy(out.name, sizeof(out.name) - 1u);
+        slot.dye.label.copy(out.label, sizeof(out.label) - 1u);
+    }
+
+    vise_status_t add(const vise_weapon_dye_v1& request, vise_weapon_dye_info_v1& out)
+    {
+        vise::core::WeaponDye dye;
+        if (!request.name || !request.label || request.flags != 0u ||
+            vise::core::make_weapon_dye(request.name, request.label, request.rgb, request.price, dye) != VISE_OK ||
+            (request.section && !vise::core::valid_weapon_section(request.section)))
+            return VISE_ERR_INVALID_ARG;
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (!weapons || !weapons->alloc_ok || faulted)
+            return VISE_ERR_UNAVAILABLE;
+        auto it = std::find_if(slots.begin(), slots.end(), [&](const Slot& s) { return s.dye.name == dye.name; });
+        if (it == slots.end()) {
+            if (slots.size() >= vise::core::kDyeMaxCustom)
+                return VISE_ERR_OUT_OF_MEMORY;
+            slots.emplace_back();
+            it = slots.end() - 1;
+        }
+        // New words, price or colour: the tick goes through every zone again.
+        const bool changed = it->dye.rgb != dye.rgb || it->dye.price != dye.price || it->dye.label != dye.label;
+        if (changed) {
+            it->rows = false;
+            it->sold = 0u;
+            it->retry_ms = 0u;
+            it->reported = false;
+            last_tick_ms = 0u;
+        }
+        it->dye = std::move(dye);
+        it->section = request.section ? request.section : ""; // zones already listed stay where they are
+        it->registered = true;
+        save();
+        fill(*it, out);
+        return VISE_OK;
+    }
+
+    vise_status_t add(const vise_weapon_wrap_v1& request, vise_weapon_cosmetic_info_v1& out)
+    {
+        vise::core::WeaponWrap wrap;
+        if (!request.name || !request.label || request.flags != 0u ||
+            vise::core::make_weapon_wrap(request.name, request.label, request.texture,
+                                         request.like != 0u ? request.like : vise::core::kWrapDefaultLike,
+                                         request.price, wrap) != VISE_OK ||
+            (request.section && !vise::core::valid_weapon_section(request.section)))
+            return VISE_ERR_INVALID_ARG;
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (!weapons || !weapons->alloc_ok || faulted)
+            return VISE_ERR_UNAVAILABLE;
+        auto it = std::find_if(wraps.begin(), wraps.end(), [&](const WrapSlot& s) { return s.wrap.name == wrap.name; });
+        if (it == wraps.end()) {
+            if (wraps.size() >= vise::core::kWrapMaxCustom)
+                return VISE_ERR_OUT_OF_MEMORY;
+            wraps.emplace_back();
+            it = wraps.end() - 1;
+        }
+        // Rows that are in the game keep their `like`: a new one counts from the next start.
+        if (it->wrap.texture != wrap.texture || it->wrap.price != wrap.price || it->wrap.label != wrap.label) {
+            it->sold = it->reported = false;
+            last_tick_ms = 0u;
+        }
+        it->wrap = std::move(wrap);
+        it->section = request.section ? request.section : "";
+        it->registered = true;
+        save();
+        fill(*it, out);
+        return VISE_OK;
+    }
+
+    vise_status_t add(const vise_weapon_palette_v1& request, vise_weapon_cosmetic_info_v1& out)
+    {
+        vise::core::WeaponPalette palette;
+        const auto text = [](const char* words) { return std::string_view(words ? words : ""); };
+        if (!request.name || !request.label || !request.main || request.flags != 0u || request.metallic > 1u ||
+            vise::core::make_weapon_palette(request.name, request.label,
+                                            {request.main, text(request.accent), text(request.secondary),
+                                             text(request.minor), text(request.internal), text(request.polymer)},
+                                            request.metallic != 0u, request.price, palette) != VISE_OK ||
+            (request.section && !vise::core::valid_weapon_section(request.section)))
+            return VISE_ERR_INVALID_ARG;
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (!weapons || !weapons->alloc_ok || faulted)
+            return VISE_ERR_UNAVAILABLE;
+        if (!std::all_of(palette.dyes.begin(), palette.dyes.end(),
+                         [&](const std::string& dye) { return dye.empty() || dye_slot(dye); }))
+            return VISE_ERR_NOT_FOUND;
+        auto it = std::find_if(palettes.begin(), palettes.end(),
+                               [&](const PaletteSlot& s) { return s.palette.name == palette.name; });
+        if (it == palettes.end()) {
+            if (palettes.size() >= vise::core::kPaletteMaxCustom)
+                return VISE_ERR_OUT_OF_MEMORY;
+            palettes.emplace_back();
+            it = palettes.end() - 1;
+        }
+        const auto& old = it->palette;
+        if (old.dyes != palette.dyes || old.metallic != palette.metallic || old.label != palette.label || old.price != palette.price) {
+            it->changed = true;
+            it->sold = it->reported = false;
+            last_tick_ms = 0u;
+        }
+        it->palette = std::move(palette);
+        it->section = request.section ? request.section : "";
+        fill(*it, out);
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_register_wrap(void* ctx, const vise_weapon_wrap_v1* request,
+                                                   vise_weapon_cosmetic_info_v1* out) noexcept;
+    static vise_status_t VISE_CALL c_register_palette(void* ctx, const vise_weapon_palette_v1* request,
+                                                      vise_weapon_cosmetic_info_v1* out) noexcept;
+    static vise_status_t VISE_CALL c_list_cosmetics(void* ctx, uint32_t kind, vise_weapon_cosmetic_info_v1* out,
+                                                    uint32_t cap, uint32_t* out_count) noexcept;
+    static vise_status_t VISE_CALL c_register_dye(void* ctx, const vise_weapon_dye_v1* request,
+                                                  vise_weapon_dye_info_v1* out) noexcept;
+    static vise_status_t VISE_CALL c_list_dyes(void* ctx, vise_weapon_dye_info_v1* out, uint32_t cap,
+                                               uint32_t* out_count) noexcept;
+
+    void shutdown() noexcept
+    {
+        try {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            if (weapons && !faulted) {
+                Work work{this};
+                (void)guarded(&WeaponDyeBridge::restore_thunk, work);
+            }
+            weapons = nullptr;
+            natives = nullptr;
+            slots.clear();
+            wraps.clear();
+            palettes.clear();
+            foreign_price.clear();
+            unpriced = false;
+            item_sets = 0u;
+        } catch (...) {
+        }
+    }
+};
+
+// Never freed: the item lookup hook may call in from any game thread.
+WeaponDyeBridge& weapon_dye_bridge()
+{
+    static auto* bridge = new WeaponDyeBridge();
+    return *bridge;
+}
+
+void WeaponDyeBridge::item_requested(uint32_t item) noexcept
+{
+    weapon_dye_bridge().requested(item);
+}
+
+vise_status_t VISE_CALL WeaponDyeBridge::c_register_dye(void* ctx, const vise_weapon_dye_v1* request,
+                                                        vise_weapon_dye_info_v1* out) noexcept
+{
+    if (!ctx || !request || !out)
+        return VISE_ERR_INVALID_ARG;
+    if (request->size < sizeof(vise_weapon_dye_v1) || out->size < sizeof(vise_weapon_dye_info_v1))
+        return VISE_ERR_ABI_MISMATCH;
+    try {
+        return weapon_dye_bridge().add(*request, *out);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
+template <typename Request>
+vise_status_t add_weapon_cosmetic(void* ctx, const Request* request, vise_weapon_cosmetic_info_v1* out) noexcept
+{
+    if (!ctx || !request || !out)
+        return VISE_ERR_INVALID_ARG;
+    if (request->size < sizeof(Request) || out->size < sizeof(vise_weapon_cosmetic_info_v1))
+        return VISE_ERR_ABI_MISMATCH;
+    try {
+        return weapon_dye_bridge().add(*request, *out);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
+vise_status_t VISE_CALL WeaponDyeBridge::c_register_wrap(void* ctx, const vise_weapon_wrap_v1* request,
+                                                         vise_weapon_cosmetic_info_v1* out) noexcept
+{
+    return add_weapon_cosmetic(ctx, request, out);
+}
+
+vise_status_t VISE_CALL WeaponDyeBridge::c_register_palette(void* ctx, const vise_weapon_palette_v1* request,
+                                                            vise_weapon_cosmetic_info_v1* out) noexcept
+{
+    return add_weapon_cosmetic(ctx, request, out);
+}
+
+vise_status_t VISE_CALL WeaponDyeBridge::c_list_cosmetics(void* ctx, uint32_t kind, vise_weapon_cosmetic_info_v1* out,
+                                                          uint32_t cap, uint32_t* out_count) noexcept
+{
+    if (!ctx || !out_count || (cap != 0u && !out) ||
+        (kind != VISE_WEAPON_COSMETIC_WRAP && kind != VISE_WEAPON_COSMETIC_PALETTE))
+        return VISE_ERR_INVALID_ARG;
+    *out_count = 0u;
+    for (uint32_t i = 0u; i < cap; ++i) {
+        if (out[i].size < sizeof(vise_weapon_cosmetic_info_v1))
+            return VISE_ERR_ABI_MISMATCH;
+    }
+    try {
+        auto& bridge = weapon_dye_bridge();
+        std::lock_guard<std::recursive_mutex> lock(bridge.mutex);
+        if (kind == VISE_WEAPON_COSMETIC_WRAP) {
+            for (const auto& slot : bridge.wraps) {
+                if (slot.registered && *out_count < cap)
+                    fill(slot, out[(*out_count)++]);
+            }
+        } else {
+            for (const auto& slot : bridge.palettes) {
+                if (*out_count < cap)
+                    fill(slot, out[(*out_count)++]);
+            }
+        }
+        return VISE_OK;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
+vise_status_t VISE_CALL WeaponDyeBridge::c_list_dyes(void* ctx, vise_weapon_dye_info_v1* out, uint32_t cap,
+                                                     uint32_t* out_count) noexcept
+{
+    if (!ctx || !out_count || (cap != 0u && !out))
+        return VISE_ERR_INVALID_ARG;
+    *out_count = 0u;
+    try {
+        auto& bridge = weapon_dye_bridge();
+        std::lock_guard<std::recursive_mutex> lock(bridge.mutex);
+        for (const auto& slot : bridge.slots) {
+            if (!slot.registered || *out_count >= cap)
+                continue;
+            if (out[*out_count].size < sizeof(vise_weapon_dye_info_v1))
+                return VISE_ERR_ABI_MISMATCH;
+            fill(slot, out[*out_count]);
+            ++*out_count;
+        }
+        return VISE_OK;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
 void run_weapon_bridge_tick() noexcept
 {
-    if (g_weapon_register_bridge)
+    if (g_weapon_register_bridge) {
         g_weapon_register_bridge->tick();
+        weapon_dye_bridge().tick();
+    }
 }
 
 struct ScriptThreadProbeContext {
@@ -9773,6 +10727,7 @@ private:
                 item_catalog_bridge.locate(matched_base, match->identity.image_size,
                                            text_labels_offered ? &text_labels_state : nullptr);
                 weapon_register_bridge.locate(matched_base, match->identity.image_size);
+                weapon_dye_bridge().locate(weapon_register_bridge, native_registry, root_path);
 
                 // Core VISE::_PED_BONE_* and VISE::_WEAPON_INFO_* natives (1.0.2.1).
                 pose_weapon_natives_state.thread_ready = &has_valid_title_thread_tls;
@@ -12523,6 +13478,7 @@ private:
                 luau_weapon_bound = false;
             }
             g_weapon_register_bridge = nullptr;
+            weapon_dye_bridge().shutdown();
             weather_wind_natives_state.restore_all_overrides();
             pose_weapon_natives_state.restore_all_weapon_overrides();
             weapon_register_bridge.shutdown();

@@ -319,6 +319,17 @@ endif()
 add_test(NAME vise.core.replaced_arrays COMMAND vise_replaced_arrays_tests)
 set_tests_properties(vise.core.replaced_arrays PROPERTIES TIMEOUT 15)
 
+add_executable(vise_native_item_bundles_tests native_item_bundles_tests.cpp)
+target_link_libraries(vise_native_item_bundles_tests PRIVATE vise::offline_core)
+target_compile_features(vise_native_item_bundles_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_native_item_bundles_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_native_item_bundles_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vise.core.native_item_bundles COMMAND vise_native_item_bundles_tests)
+set_tests_properties(vise.core.native_item_bundles PROPERTIES TIMEOUT 15)
+
 add_executable(vise_native_items_preload_tests native_items_preload_tests.cpp)
 target_link_libraries(vise_native_items_preload_tests PRIVATE vise::offline_core)
 target_compile_features(vise_native_items_preload_tests PRIVATE cxx_std_20)
@@ -370,6 +381,19 @@ else()
 endif()
 add_test(NAME vise.core.weapon_register COMMAND vise_weapon_register_tests)
 set_tests_properties(vise.core.weapon_register PROPERTIES TIMEOUT 20)
+
+add_executable(vise_weapon_dye_tests
+    weapon_dye_tests.cpp
+)
+target_link_libraries(vise_weapon_dye_tests PRIVATE vise::offline_core)
+target_compile_features(vise_weapon_dye_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_weapon_dye_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_weapon_dye_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vise.core.weapon_dye COMMAND vise_weapon_dye_tests)
+set_tests_properties(vise.core.weapon_dye PROPERTIES TIMEOUT 20)
 
 add_executable(vise_item_catalog_tests
     item_catalog_tests.cpp
@@ -509,6 +533,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_social_feed_tests
     vise_log_writer_tests
     vise_clothing_inventory_tests
+    vise_native_item_bundles_tests
     vise_native_items_preload_tests
     vise_native_store_tests
     vise_replaced_arrays_tests
@@ -516,6 +541,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_frame_gen_compat_tests
     vise_item_catalog_tests
     vise_weapon_register_tests
+    vise_weapon_dye_tests
     vise_vehicle_mod_shop_tests
     vise_vehicle_part_params_tests
     vise_pose_weapon_natives_tests

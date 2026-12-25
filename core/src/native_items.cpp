@@ -141,8 +141,11 @@ struct PreloadEntry {
     bool own_kit = false; // fixed once the worker starts
     std::atomic<bool> done{false};
     std::atomic<bool> warned{false}; // "template not loaded" logged
+    bool own = false;                // from set_native_item_preload, not the file
 };
-constexpr std::size_t max_preload = 64u;
+constexpr std::size_t max_file_preload = 64u;
+constexpr std::size_t max_preload = max_file_preload + 112u; // the file's, then VISE's own
+constexpr std::size_t max_bundles = 32u;
 
 struct State {
     uintptr_t base = 0u;
@@ -156,6 +159,9 @@ struct State {
     std::atomic<bool> stopping{false};
     std::array<ModItem, max_items> items{};
     std::atomic<uint32_t> item_count{0u};
+    std::array<std::atomic<uint32_t>, max_bundles> bundles{}; // every one we ever put in
+    std::array<std::atomic<bool>, max_bundles> bundle_live{};  // in the tables as of the last look
+    std::atomic<uint32_t> bundle_count{0u};
     bool ui_ok = false; // the game allocator matched: UI data cloning offered
     bool free_ok = false; // the game's free matched
     uint64_t last_free_ms = 0u;
@@ -186,9 +192,14 @@ struct State {
     std::array<PreloadEntry, max_preload> preload{};
     uint32_t preload_count = 0u;              // fixed before the lookup hook goes in
     std::atomic<uint32_t> preload_pending{0u}; // entries not registered yet
+    bool rearm_own = false; // restarted: tell the owner about its items that are in already
 };
 
 State* g_state = nullptr; // never freed: the hook may run on any thread
+
+// Set before the hooks go in, then read only.
+std::vector<NativeItemPreload> g_own_preload;
+void (*g_preload_requested)(uint32_t hash) = nullptr;
 
 void logf(bool warn, const char* fmt, ...) noexcept
 {
@@ -228,6 +239,28 @@ ModItem* find_mod_item(uint32_t hash) noexcept
     return nullptr;
 }
 
+// State::bundle_live of one of our bundles, null for any other hash. Entries are only
+// added, and the count is read once: any thread can ask while one is added.
+std::atomic<bool>* own_bundle(uint32_t hash) noexcept
+{
+    State* s = g_state;
+    const uint32_t n = s->bundle_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (s->bundles[i].load(std::memory_order_relaxed) == hash)
+            return &s->bundle_live[i];
+    }
+    return nullptr;
+}
+
+bool is_mod_bundle(uint32_t hash) noexcept
+{
+    const auto* live = own_bundle(hash);
+    return live && live->load(std::memory_order_acquire) && !g_state->disabled;
+}
+
+// Something a mod sells: an item or a bundle.
+bool is_mod_goods(uint32_t hash) noexcept { return find_mod_entry(hash) || is_mod_bundle(hash); }
+
 // UI data clone (defined below, with the item set helpers).
 int32_t ui_apply(ModItem& item, bool force_name) noexcept;
 void set_fault(const char* name, uint32_t a, const FaultReport& r);
@@ -250,7 +283,7 @@ void* lookup_detour(void* mgr, uint32_t hash)
 
 bool visible_detour(uint32_t hash, uint32_t arg)
 {
-    if (!g_state->stopping.load(std::memory_order_acquire) && find_mod_entry(hash))
+    if (!g_state->stopping.load(std::memory_order_acquire) && is_mod_goods(hash))
         return true;
     auto original = reinterpret_cast<UnlockFn>(g_state->visible_original.load(std::memory_order_acquire));
     return original ? original(hash, arg) : false;
@@ -258,7 +291,7 @@ bool visible_detour(uint32_t hash, uint32_t arg)
 
 bool unlocked_detour(uint32_t hash, uint32_t arg)
 {
-    if (!g_state->stopping.load(std::memory_order_acquire) && find_mod_entry(hash))
+    if (!g_state->stopping.load(std::memory_order_acquire) && is_mod_goods(hash))
         return true;
     auto original = reinterpret_cast<UnlockFn>(g_state->unlocked_original.load(std::memory_order_acquire));
     return original ? original(hash, arg) : false;
@@ -272,7 +305,7 @@ bool flag_detour(uint32_t hash, uint32_t arg)
         return r;
     ModItem* it = find_mod_item(hash);
     if (!it)
-        return false;
+        return is_mod_bundle(hash);
     uint8_t want = 0u;
     it->flag_seen.compare_exchange_strong(want, 1u, std::memory_order_relaxed);
     return true;
@@ -280,7 +313,7 @@ bool flag_detour(uint32_t hash, uint32_t arg)
 
 bool acquire_detour(uint32_t hash, uint8_t* mask, void* errors)
 {
-    if (!g_state->stopping.load(std::memory_order_acquire) && find_mod_entry(hash)) {
+    if (!g_state->stopping.load(std::memory_order_acquire) && is_mod_goods(hash)) {
         if (g_state->acquire_logged.fetch_add(1u, std::memory_order_relaxed) < 8u)
             logf(false, "VISE item %08X: the purchase's unlock check answered yes", hash);
         return true;
@@ -431,7 +464,7 @@ void refresh_kit(ModItem& item) noexcept
 // add_mu. ui_now: queue the UI data for the next flush (script thread only);
 // otherwise keep_native_items() finds it missing and queues it.
 // 1 = ready (or the game has its own record), 0 = refused, -2 = template
-// not loaded (yet).
+// not loaded (yet), -5 = no memory or no free place right now.
 int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now, bool own_kit = false,
                         bool removable = false)
 {
@@ -465,11 +498,11 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now, bool
         }
     }
     if (slot >= max_items)
-        return 0;
+        return -5;
     auto* entry = static_cast<uint8_t*>(
         ::VirtualAlloc(nullptr, entry_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!entry)
-        return 0;
+        return -5;
     std::memcpy(entry, c.template_entry, entry_size);
     // entry+0 key, info+0x08 hash. For info+0x28 (outfit/wearable kit hash):
     // preserve the template's kit when `hash` is a synthetic item hash whose
@@ -1158,7 +1191,7 @@ vise_status_t set_add_like_native(void*, NativeCallContext& ctx) noexcept
          "VISE::_ITEM_SET_ADD_LIKE %08X like %08X: added to %d node(s), %u already%s%s", item, templ, c.added,
          targets.already, targets.overflow ? ", too many nodes (some skipped)" : "",
          c.failed ? ", allocation failed" : "");
-    ctx.set_return_i32(c.added);
+    ctx.set_return_i32(c.failed != 0u ? -3 : c.added);
     return VISE_OK;
 }
 
@@ -1314,7 +1347,7 @@ vise_status_t set_add_section_native(void*, NativeCallContext& ctx) noexcept
          "%u without template, %u failed%s",
          new_key, parent_key, template_key, item, c.added, c.already, c.no_template, c.failed,
          targets.overflow ? ", too many parents (some skipped)" : "");
-    ctx.set_return_i32(c.added);
+    ctx.set_return_i32(c.failed != 0u ? -3 : c.added);
     return VISE_OK;
 }
 
@@ -1410,7 +1443,9 @@ void set_count(uint8_t* count_at, std::size_t cap_delta, uint16_t old_count, uin
 
 // Inserts or replaces `added_count` entries (t.stride bytes each, sorted by
 // key, each key once) with one new copy of the table.
-bool table_put(uintptr_t base, uint8_t* mgr, const SortedTable& t, const uint8_t* added, uint32_t added_count)
+// `mgr` is the object at `owner_rva`. `free_replaced`: see publish_array.
+bool table_put(uintptr_t base, uint8_t* mgr, const SortedTable& t, const uint8_t* added, uint32_t added_count,
+               uintptr_t owner_rva = manager_rva, bool free_replaced = true)
 {
     if (added_count == 0u)
         return true;
@@ -1426,8 +1461,8 @@ bool table_put(uintptr_t base, uint8_t* mgr, const SortedTable& t, const uint8_t
         return false;
     (void)sorted_table::merge(arr, n, added, added_count, t.stride, fresh);
     const uint16_t cap = rd<uint16_t>(mgr + t.cap_off);
-    return native_clothing::publish_array(base + manager_rva, mgr, mgr + t.ptr_off, fresh,
-                                          static_cast<uint16_t>(count), arr, n, cap >= n, true);
+    return native_clothing::publish_array(base + owner_rva, mgr, mgr + t.ptr_off, fresh,
+                                          static_cast<uint16_t>(count), arr, n, cap >= n, free_replaced);
 }
 
 // Deep copy of UI entry `src` keyed `key` into `out`. name_text != 0 makes
@@ -1703,6 +1738,181 @@ void flush_ui() noexcept
                        "game memory free: %llu of %llu MB",
          b.put, b.count, b.table_entries, failed, static_cast<unsigned long long>(h.free >> 20u),
          static_cast<unsigned long long>(h.size >> 20u));
+}
+
+// ---- bundles ----------------------------------------------------------------
+//
+// The object with the prices (native_store.cpp, cost table at +0x30) also has the
+// shop bundles. Every table is a sorted array like the UI table: ptr, u16 count,
+// u16 capacity.
+//   +0x18  bundles, stride 0x40: +0 key, +8 id, +0x10 tag pairs (8 bytes each),
+//          +0x20 members (0x30 each, sorted by item, item hash at +0), +0x30 hashes
+//   +0x90  bundle groups, stride 0x20: +0 key, +8 id, +0x10 hashes
+//   +0xD8  bundle UI data: the entries of the item UI table
+// 0x033397F0 (mgr, hash) is the one bundle lookup; it returns record + 8. A shop row
+// that is no item is looked up there (0x02EB9FB0), and buying one gives each member
+// (0x02ED2440), with the same unlock check as an item. Not every caller of the lookup
+// was followed to its end, so our replaced copies of these tables are never freed.
+
+constexpr uintptr_t shop_db_rva = 0x0ABB9AA8u;
+constexpr SortedTable bundle_table{0x18u, 0x20u, 0x22u, 0x40u};
+constexpr SortedTable bundle_group_table{0x90u, 0x98u, 0x9Au, 0x20u};
+constexpr SortedTable bundle_ui_table{0xD8u, 0xE0u, 0xE2u, ui_entry_size};
+constexpr std::size_t bundle_member_size = 0x30u;
+constexpr uint16_t max_bundle_list = 64u;
+
+struct BundleBatch {
+    uintptr_t base = 0u;
+    std::vector<NativeItemBundle>* bundles = nullptr;
+    uint32_t put = 0u;     // out
+    uint32_t entries = 0u; // out
+};
+
+// Replaces the array at `rec` + `at` {ptr, u16 count, u16 cap} with a copy of its own.
+bool own_array(uintptr_t base, uint8_t* rec, std::size_t at, std::size_t stride)
+{
+    const uint8_t* old = rd<uint8_t*>(rec + at);
+    const uint16_t n = rd<uint16_t>(rec + at + 8u);
+    uint8_t* fresh = nullptr;
+    if (n > max_bundle_list || (n != 0u && !sane_ptr4(old)))
+        return false;
+    if (n != 0u) {
+        fresh = game_alloc(base, n * stride);
+        if (!fresh)
+            return false;
+        std::memcpy(fresh, old, n * stride);
+    }
+    std::memcpy(rec + at, &fresh, 8u);
+    std::memcpy(rec + at + 10u, &n, 2u);
+    return true;
+}
+
+// Copies the record with the key and, where it repeats the key, the id changed.
+void bundle_record(uint8_t* out, const uint8_t* src, std::size_t size, uint32_t key)
+{
+    const uint32_t from = rd<uint32_t>(src);
+    std::memcpy(out, src, size);
+    std::memcpy(out, &key, 4u);
+    if (rd<uint32_t>(src + 8u) == from)
+        std::memcpy(out + 8u, &key, 4u);
+}
+
+bool swap_members(uint8_t* members, uint16_t n, const NativeItemBundle& b)
+{
+    using Member = std::array<uint8_t, bundle_member_size>;
+    std::array<Member, max_bundle_list> rows{};
+    for (uint16_t i = 0u; i < n; ++i) {
+        std::memcpy(rows[i].data(), members + i * bundle_member_size, bundle_member_size);
+        // A plain member: item, flags, amount. More would be lists to copy too.
+        for (std::size_t at = 0x0Cu; at < bundle_member_size; ++at) {
+            if (rows[i][at] != 0u)
+                return false;
+        }
+    }
+    for (const auto& [from, to] : b.swaps) {
+        const auto it = std::find_if(rows.begin(), rows.begin() + n,
+                                     [from = from](const Member& m) { return rd<uint32_t>(m.data()) == from; });
+        if (it == rows.begin() + n)
+            return false;
+        std::memcpy(it->data(), &to, 4u);
+    }
+    std::sort(rows.begin(), rows.begin() + n,
+              [](const Member& x, const Member& y) { return rd<uint32_t>(x.data()) < rd<uint32_t>(y.data()); });
+    for (uint16_t i = 0u; i < n; ++i)
+        std::memcpy(members + i * bundle_member_size, rows[i].data(), bundle_member_size);
+    return true;
+}
+
+// Before anything is changed: which are in the tables, and which hashes the game uses.
+void bundles_look_thunk(void* user)
+{
+    auto& batch = *static_cast<BundleBatch*>(user);
+    const auto* db = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(batch.base + shop_db_rva));
+    void* mgr = *reinterpret_cast<void* const*>(batch.base + manager_rva);
+    auto lookup = reinterpret_cast<LookupFn>(g_state->original.load(std::memory_order_acquire));
+    if (!lookup)
+        lookup = reinterpret_cast<LookupFn>(batch.base + lookup_rva);
+    for (auto& b : *batch.bundles) {
+        const bool there = sane_ptr(db) && table_find(db, bundle_table, b.hash) != nullptr;
+        const bool own = own_bundle(b.hash) != nullptr;
+        if ((there && !own) || (mgr && lookup(mgr, b.hash)))
+            b.result = -3;
+        b.live = there && b.result == 0;
+    }
+}
+
+void bundles_thunk(void* user)
+{
+    auto& batch = *static_cast<BundleBatch*>(user);
+    auto* db = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(batch.base + shop_db_rva));
+    if (!sane_ptr(db))
+        return;
+    std::array<NativeItemBundle*, max_bundles> order{};
+    std::size_t count = 0u;
+    for (auto& b : *batch.bundles) {
+        if (b.result == 0 && count < order.size())
+            order[count++] = &b;
+    }
+    std::sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(count),
+              [](const auto* x, const auto* y) { return x->hash < y->hash; });
+    std::array<uint8_t, max_bundles * bundle_table.stride> records{};
+    std::array<uint8_t, max_bundles * bundle_group_table.stride> groups{};
+    std::array<uint8_t, max_bundles * bundle_ui_table.stride> ui{};
+    std::array<NativeItemBundle*, max_bundles> built{};
+    uint32_t record_count = 0u;
+    uint32_t group_count = 0u;
+    uint32_t ui_count = 0u;
+    for (std::size_t k = 0u; k < count; ++k) {
+        auto& b = *order[k];
+        const uint8_t* source = table_find(db, bundle_table, b.template_hash);
+        const uint8_t* source_ui = table_find(db, bundle_ui_table, b.template_hash);
+        if (!source || !source_ui)
+            continue; // not loaded yet
+        const uint8_t* source_group = table_find(db, bundle_group_table, b.template_hash);
+        const bool there = table_find(db, bundle_table, b.hash) != nullptr;
+        if (there && !b.rebuild && table_find(db, bundle_ui_table, b.hash) &&
+            (!source_group || table_find(db, bundle_group_table, b.hash))) {
+            b.result = 1;
+            continue;
+        }
+        uint8_t* rec = records.data() + record_count * bundle_table.stride;
+        bundle_record(rec, source, bundle_table.stride, b.hash);
+        if (!own_array(batch.base, rec, 0x10u, 8u) || !own_array(batch.base, rec, 0x20u, bundle_member_size) ||
+            !own_array(batch.base, rec, 0x30u, 4u) ||
+            !swap_members(rd<uint8_t*>(rec + 0x20u), rd<uint16_t>(rec + 0x28u), b)) {
+            b.result = -4;
+            continue;
+        }
+        char name[32];
+        std::snprintf(name, sizeof(name), "vise_item_%08x", b.hash);
+        uint32_t icons = 0u;
+        if (!ui_clone(batch.base, source_ui, b.template_hash, b.hash, joaat(name),
+                      ui.data() + ui_count * bundle_ui_table.stride, 0u, 0u, icons)) {
+            b.result = -4;
+            continue;
+        }
+        if (source_group) {
+            uint8_t* group = groups.data() + group_count * bundle_group_table.stride;
+            bundle_record(group, source_group, bundle_group_table.stride, b.hash);
+            if (!own_array(batch.base, group, 0x10u, 4u)) {
+                b.result = -4;
+                continue;
+            }
+            ++group_count;
+        }
+        built[record_count++] = &b;
+        ++ui_count;
+    }
+    if (record_count == 0u)
+        return;
+    // The bundle itself last: the shop finds nothing half done.
+    const bool ok = table_put(batch.base, db, bundle_ui_table, ui.data(), ui_count, shop_db_rva, false) &&
+                    table_put(batch.base, db, bundle_group_table, groups.data(), group_count, shop_db_rva, false) &&
+                    table_put(batch.base, db, bundle_table, records.data(), record_count, shop_db_rva, false);
+    for (uint32_t i = 0u; i < record_count; ++i)
+        built[i]->result = ok ? 1 : -5;
+    batch.put = ok ? record_count : 0u;
+    batch.entries = rd<uint16_t>(db + bundle_table.count_off);
 }
 
 struct KeepCall {
@@ -2019,14 +2229,23 @@ bool preload_one(PreloadEntry& e) noexcept
                      e.template_hash);
             return false;
         }
+        // No memory or place, or VISE stopped meanwhile: not the item's fault, the next
+        // lookup tries again. When the 0 came from `stopping` it is still set here; set
+        // later, it was not the reason. The other 0 is for good: there is no hook, and
+        // then no lookup comes here.
+        if (result == -5 || (result == 0 && (g_state->stopping || g_state->disabled)))
+            return false;
         if (result != 1)
             logf(true, "VISE item preload %08X from %08X refused", e.hash, e.template_hash);
         e.done.store(true, std::memory_order_release);
         g_state->preload_pending.fetch_sub(1u, std::memory_order_acq_rel);
-        return true;
     } catch (...) {
         return false;
     }
+    // Without add_mu: the other side takes its own lock.
+    if (e.own && g_preload_requested)
+        g_preload_requested(e.hash);
+    return true;
 }
 
 // From the lookup hook, for a hash neither the game nor find_mod_entry knows.
@@ -2142,6 +2361,35 @@ void parse_kits(const std::string& text, Fn&& fn)
     }
 }
 
+// While no hook is in. Returns how many more are pending. VISE's own list counts more
+// than the file: it is what the saved weapons need, and it is told when one is asked for.
+uint32_t add_own_preload(State* s) noexcept
+{
+    uint32_t added = 0u;
+    for (const auto& item : g_own_preload) {
+        if (item.hash == 0u || item.template_hash == 0u)
+            continue;
+        if (auto* known = find_preload(item.hash)) {
+            known->own = true;
+            if (find_mod_entry(item.hash))
+                continue; // its record is in and stays as it is until the game restarts
+            known->template_hash = item.template_hash;
+            known->warned.store(false, std::memory_order_relaxed);
+            if (known->done.exchange(false, std::memory_order_acq_rel)) // refused last time
+                ++added;
+            continue;
+        }
+        if (s->preload_count >= max_preload)
+            continue;
+        auto& e = s->preload[s->preload_count++];
+        e.hash = item.hash;
+        e.template_hash = item.template_hash;
+        e.own = true;
+        ++added;
+    }
+    return added;
+}
+
 void start_preload(State* s) noexcept
 {
     try {
@@ -2150,7 +2398,7 @@ void start_preload(State* s) noexcept
             return;
         const std::string text = read_small_file(s->preload_path);
         parse_preload(text, [s](uint32_t h, uint32_t t) {
-            if (s->preload_count >= max_preload || find_preload(h))
+            if (s->preload_count >= max_file_preload || find_preload(h))
                 return;
             s->preload[s->preload_count].hash = h;
             s->preload[s->preload_count].template_hash = t;
@@ -2161,8 +2409,9 @@ void start_preload(State* s) noexcept
                 e->own_kit = true;
         });
     } catch (...) {
-        return;
+        s->preload_count = 0u;
     }
+    add_own_preload(s);
     if (s->preload_count == 0u)
         return;
     s->preload_pending.store(s->preload_count, std::memory_order_release);
@@ -2208,7 +2457,7 @@ int32_t write_preload(uint32_t hash, uint32_t template_hash, bool own_kit)
         ++lines;
     });
     if (template_hash != 0u) {
-        if (lines >= max_preload)
+        if (lines >= max_file_preload)
             return 0;
         std::snprintf(line, sizeof(line), "%08X %08X\n", hash, template_hash);
         out += line;
@@ -2373,6 +2622,14 @@ int32_t native_item_register_labeled(uint32_t hash, uint32_t template_hash, cons
     return ui > 0 ? 1 : ui;
 }
 
+void set_native_item_preload(std::vector<NativeItemPreload> items, void (*requested)(uint32_t hash)) noexcept
+{
+    if (g_state && !g_state->stopping.load(std::memory_order_acquire))
+        return; // too late: the lookup hook may be reading them
+    g_own_preload = std::move(items);
+    g_preload_requested = requested;
+}
+
 vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_base,
                                     uint32_t image_size, NativeItemsThreadReady thread_ready,
                                     NativeItemsLog log) noexcept
@@ -2413,7 +2670,10 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
     start_preload(s);
     } else if (s->base != image_base || s->image_size != image_size) {
         return VISE_ERR_INVALID_ARG;
-    } else if (s->stopping.exchange(false, std::memory_order_acq_rel)) {
+    } else if (s->stopping.load(std::memory_order_acquire)) {
+        s->preload_pending.fetch_add(add_own_preload(s), std::memory_order_acq_rel);
+        s->rearm_own = true;
+        s->stopping.store(false, std::memory_order_release);
         if (!s->disabled && (s->item_count.load() != 0u || s->preload_pending.load() != 0u)) {
             try {
                 std::lock_guard<std::mutex> lock(s->add_mu);
@@ -2470,9 +2730,145 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
     return VISE_OK;
 }
 
+void native_item_bundles_put(std::vector<NativeItemBundle>& bundles) noexcept
+{
+    State* s = g_state;
+    for (auto& b : bundles) {
+        b.result = 0;
+        b.live = false;
+    }
+    if (!s || !s->ui_ok || s->disabled || !ready())
+        return;
+    ensure_unlock_hooks();
+    BundleBatch batch{s->base, &bundles};
+    const auto run = [&](void (*thunk)(void*)) {
+        const FaultReport r = invoke_guarded(thunk, &batch);
+        if (!r.faulted)
+            return true;
+        set_fault("VISE item bundles", bundles.empty() ? 0u : bundles.front().hash, r);
+        for (auto& b : bundles) {
+            b.result = -2;
+            b.live = false;
+        }
+        for (auto& live : s->bundle_live)
+            live.store(false, std::memory_order_release);
+        return false;
+    };
+    if (!run(&bundles_look_thunk))
+        return;
+    // Only a bundle that is in the tables counts as ours for the unlock checks: first as
+    // they are now, whatever becomes of the entry below, then with what went in.
+    for (const auto& b : bundles) {
+        if (auto* live = own_bundle(b.hash))
+            live->store(b.live, std::memory_order_release);
+    }
+    uint32_t room = max_bundles - s->bundle_count.load(std::memory_order_relaxed);
+    for (auto& b : bundles) {
+        if (b.result != 0)
+            continue;
+        b.result = -1;
+        char name[32];
+        std::snprintf(name, sizeof(name), "vise_item_%08x", b.hash);
+        const uint32_t text = joaat(name);
+        WordsRead words{};
+        const bool repeated = std::any_of(bundles.data(), &b, [&](const auto& x) { return x.hash == b.hash; });
+        if (repeated || b.hash == 0u || b.template_hash == 0u || b.hash == b.template_hash || find_mod_entry(b.hash) ||
+            !read_words_arg(b.label, words))
+            continue;
+        bool named = false;
+        try {
+            // Some lookups take the bundle's hash itself for the text.
+            named = publish_mod_text(text, words) && publish_mod_text(b.hash, words);
+        } catch (...) {
+        }
+        if (!named)
+            continue;
+        if (!own_bundle(b.hash)) {
+            if (room == 0u)
+                continue;
+            --room;
+        }
+        b.result = 0;
+    }
+    if (!run(&bundles_thunk))
+        return;
+    for (auto& b : bundles) {
+        if (b.result != 1)
+            continue;
+        b.live = true;
+        const uint32_t n = s->bundle_count.load(std::memory_order_relaxed);
+        if (auto* live = own_bundle(b.hash)) {
+            live->store(true, std::memory_order_release);
+        } else {
+            s->bundles[n].store(b.hash, std::memory_order_relaxed);
+            s->bundle_live[n].store(true, std::memory_order_relaxed);
+            s->bundle_count.store(n + 1u, std::memory_order_release);
+        }
+    }
+    if (batch.put != 0u)
+        logf(false, "VISE item bundles: %u put in with one table copy (%u bundles)", batch.put, batch.entries);
+}
+
+uint64_t native_item_sets_id() noexcept
+{
+    State* s = g_state;
+    if (!s || s->disabled || !ready())
+        return 0u;
+    struct Call {
+        uintptr_t base;
+        uint64_t id;
+    } c{s->base, 0u};
+    const FaultReport r = invoke_guarded([](void* user) {
+        auto& call = *static_cast<Call*>(user);
+        const auto* db = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(call.base + set_db_rva));
+        const auto* records = sane_ptr(db) ? rd<uint8_t*>(db + 0x10u) : nullptr;
+        if (sane_ptr(records) && rd<uint16_t>(db + 0x18u) != 0u)
+            call.id = (reinterpret_cast<uintptr_t>(db) * 0x9E3779B97F4A7C15ull) ^ reinterpret_cast<uintptr_t>(records);
+    }, &c);
+    if (r.faulted)
+        set_fault("VISE item sets", 0u, r);
+    return r.faulted ? 0u : c.id;
+}
+
+int32_t native_item_set_lists(uint32_t key, uint32_t item) noexcept
+{
+    State* s = g_state;
+    if (!s || s->disabled || !ready())
+        return -1;
+    struct Call {
+        uintptr_t base;
+        uint32_t key;
+        uint32_t item;
+        bool loaded;
+        int32_t lists;
+    } c{s->base, key, item, false, 0};
+    const FaultReport r = invoke_guarded([](void* user) {
+        auto& call = *static_cast<Call*>(user);
+        uint8_t* db = nullptr;
+        call.loaded = walk_sets(call.base, [](uint8_t* node, void* at) {
+            auto& want = *static_cast<Call*>(at);
+            const auto* entries = rd<uint8_t*>(node + node_entries);
+            const uint16_t n = rd<uint16_t>(node + node_entry_count);
+            if (rd<uint32_t>(node + node_key) != want.key || n >= max_set_count || !sane_ptr(entries))
+                return;
+            for (uint16_t i = 0u; i < n; ++i) {
+                if (rd<uint32_t>(entries + static_cast<std::size_t>(i) * set_entry_size) == want.item) {
+                    ++want.lists;
+                    return;
+                }
+            }
+        }, user, db);
+    }, &c);
+    if (r.faulted) {
+        set_fault("VISE item set lists", item, r);
+        return -2;
+    }
+    return c.loaded ? c.lists : -1;
+}
+
 bool native_mod_item_known(uint32_t hash) noexcept
 {
-    return g_state && !g_state->disabled && !g_state->stopping && find_mod_entry(hash) != nullptr;
+    return g_state && !g_state->disabled && !g_state->stopping && is_mod_goods(hash);
 }
 
 bool native_items_info_ready() noexcept
@@ -2634,6 +3030,8 @@ void shutdown_native_items() noexcept
     for (JumpHook* hook : {&s->acquire_hook, &s->flag_hook, &s->unlocked_hook, &s->visible_hook, &s->text_hook, &s->hook})
         ok = native_clothing::remove_hook(*hook) && ok;
     s->hook_tried = s->text_hook_tried = s->unlock_hooks_tried = false;
+    for (auto& live : s->bundle_live)
+        live.store(false, std::memory_order_release); // the tables are put back
     for (uint32_t i = 0u; i < s->item_count.load(); ++i)
         s->items[i].name_dirty = s->items[i].name_text != 0u;
     if (!ok)
@@ -2645,6 +3043,12 @@ void keep_native_items() noexcept
     State* s = g_state;
     if (!s || s->item_count.load(std::memory_order_acquire) == 0u || !ready())
         return;
+    if (std::exchange(s->rearm_own, false) && g_preload_requested) {
+        for (const auto& item : g_own_preload) {
+            if (find_mod_entry(item.hash))
+                g_preload_requested(item.hash);
+        }
+    }
     const uint64_t now = ::GetTickCount64();
     if (now - s->last_flush_ms >= 250u) {
         s->last_flush_ms = now;
@@ -2696,6 +3100,12 @@ bool native_item_info_add(uint32_t, uint32_t) noexcept { return false; }
 bool native_item_info_remove(uint32_t) noexcept { return false; }
 int32_t native_wardrobe_items(uint32_t*, int32_t) noexcept { return -1; }
 int32_t native_item_register_labeled(uint32_t, uint32_t, const char*, uint64_t, uint64_t, uint32_t*, uint32_t*) noexcept { return 0; }
+void set_native_item_preload(std::vector<NativeItemPreload>, void (*)(uint32_t)) noexcept {}
+void native_item_bundles_put(std::vector<NativeItemBundle>& bundles) noexcept
+{
+    for (auto& b : bundles)
+        b.result = 0;
+}
 void restore_native_clothing_arrays(bool) noexcept {}
 void free_replaced_item_tables() noexcept {}
 } // namespace vise::core

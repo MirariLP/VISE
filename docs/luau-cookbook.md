@@ -1660,6 +1660,21 @@ end
 - Same request again is success and keeps the first registration; rows stay until VISE shuts down. Call it on a script tick.
 - Stats, animations, audio and model remain the template's. See [Custom weapons](custom-weapons.md) for the full options/result, icon texture steps, limits and the runnable `scripts/examples/custom_weapon_demo.luau`.
 
+### Adding Weapon Dyes, Palettes and Wraps
+
+Three functions add your own entries to the weapon Cosmetics menus on build `1.0.2.1`. Call them once at script start; VISE puts them in when the game's tables are loaded:
+
+```luau
+vise.weapon.register_dye({ name = "my_mod_ember", label = "Ember", color = "#FF5A1F", section = "My Colours" })
+vise.weapon.register_dye({ name = "my_mod_night", label = "Night", color = "#14141E", section = "My Colours" })
+vise.weapon.register_palette({ name = "my_mod_sunset", label = "Sunset", main = "my_mod_ember", accent = "my_mod_night" })
+```
+
+- Each returns `(true, info)` or `(false, reason)`. `list_dyes`, `list_palettes` and `list_wraps` return the current state.
+- `section` is a subtab of your own, for all three; without it an entry goes next to the stock one it is cloned from.
+- Keep every `name`: saved weapons refer to it.
+- `vise.weapon.register_wrap` takes the key of a `.dgtex` texture. See [Weapon dyes, palettes and wraps](weapon-dyes.md) for all options and what is confirmed in game.
+
 ---
 
 ## Subtitles, wardrobe, and story-flow inspection
@@ -1711,7 +1726,7 @@ local slot = vise.native.call("0x5649534557534C54", "u64->u32", template_hash) -
 local granted = vise.native.call("0x5649534557475254", "u64,u64,u64->i32", item_hash, slot, 1) -- _WARDROBE_GRANT
 ```
 
-`_ITEM_SET_ADD_LIKE` and `_ITEM_SET_ADD_SECTION` return `-1` until the item set database is loaded; both are safe to call again (nodes and sections already there are skipped).
+`_ITEM_SET_ADD_LIKE` and `_ITEM_SET_ADD_SECTION` return `-1` until the item set database is loaded and `-3` when there was no memory for some of the lists; both are safe to call again (nodes and sections already there are skipped).
 
 Active story nodes (see [story-flow.md](story-flow.md)). The `vise.story.flow_*` helpers wrap the same built-ins and require a script tick. A failure returns `nil` or `false` plus a reason string.
 

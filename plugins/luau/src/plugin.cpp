@@ -3,6 +3,7 @@
 #include <vise/anim_pose.hpp>
 #include <vise/clothing_inventory.hpp>
 #include <vise/item_catalog.hpp>
+#include <vise/weapon_dye.hpp>
 #include <vise/weapon_register.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
@@ -321,9 +322,20 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 
 [[nodiscard]] bool weapon_api_usable(const vise_weapon_api_v1* api) noexcept
 {
-    return api && api->ctx && api->size >= sizeof(vise_weapon_api_v1) &&
+    return api && api->ctx && api->size >= offsetof(vise_weapon_api_v1, register_dye) &&
            api->version == VISE_WEAPON_API_VERSION && api->register_weapon &&
            api->is_registered && api->registered_count && api->list_registered && api->is_available;
+}
+
+[[nodiscard]] bool weapon_dyes_usable(const vise_weapon_api_v1* api) noexcept
+{
+    return api && api->size >= offsetof(vise_weapon_api_v1, register_wrap) && api->register_dye && api->list_dyes;
+}
+
+[[nodiscard]] bool weapon_cosmetics_usable(const vise_weapon_api_v1* api) noexcept
+{
+    return api && api->size >= sizeof(vise_weapon_api_v1) && api->register_wrap && api->register_palette &&
+           api->list_cosmetics;
 }
 
 [[nodiscard]] bool shop_snapshot_ready(const vise_shop_catalog_api_v1* api) noexcept
@@ -2694,6 +2706,12 @@ private:
     static int weapon_is_registered(lua_State*);
     static int weapon_registered_count(lua_State*);
     static int weapon_list_registered(lua_State*);
+    static int weapon_register_dye(lua_State*);
+    static int weapon_list_dyes(lua_State*);
+    static int weapon_register_wrap(lua_State*);
+    static int weapon_list_wraps(lua_State*);
+    static int weapon_register_palette(lua_State*);
+    static int weapon_list_palettes(lua_State*);
     static const vise_weapon_api_v1* registered_weapon_api(lua_State* vm);
     static int vehicle_addons_list(lua_State*);
     static int vehicle_addons_has(lua_State*);
@@ -3745,6 +3763,18 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "registered_count");
     lua_pushcfunction(vm, weapon_list_registered, "vise.weapon.list_registered");
     lua_setfield(vm, -2, "list_registered");
+    lua_pushcfunction(vm, weapon_register_dye, "vise.weapon.register_dye");
+    lua_setfield(vm, -2, "register_dye");
+    lua_pushcfunction(vm, weapon_list_dyes, "vise.weapon.list_dyes");
+    lua_setfield(vm, -2, "list_dyes");
+    lua_pushcfunction(vm, weapon_register_wrap, "vise.weapon.register_wrap");
+    lua_setfield(vm, -2, "register_wrap");
+    lua_pushcfunction(vm, weapon_list_wraps, "vise.weapon.list_wraps");
+    lua_setfield(vm, -2, "list_wraps");
+    lua_pushcfunction(vm, weapon_register_palette, "vise.weapon.register_palette");
+    lua_setfield(vm, -2, "register_palette");
+    lua_pushcfunction(vm, weapon_list_palettes, "vise.weapon.list_palettes");
+    lua_setfield(vm, -2, "list_palettes");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "weapon");
 
@@ -15492,6 +15522,304 @@ int Script::weapon_list_registered(lua_State* vm)
     lua_createtable(vm, static_cast<int>(count), 0);
     for (uint32_t i = 0u; i < count; ++i) {
         push_weapon_info_table(vm, rows[i]);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+namespace {
+
+// "#RRGGBB", or a number 0xRRGGBB.
+bool read_dye_colour(lua_State* vm, int index, uint32_t& out)
+{
+    if (lua_type(vm, index) != LUA_TSTRING)
+        return lua_type(vm, index) == LUA_TNUMBER && read_shop_u32(vm, index, out, true) && out <= 0xFFFFFFu;
+    size_t length = 0u;
+    const char* text = lua_tolstring(vm, index, &length);
+    if (length != 7u || text[0] != '#')
+        return false;
+    const auto parsed = std::from_chars(text + 1, text + 7, out, 16);
+    return parsed.ec == std::errc{} && parsed.ptr == text + 7;
+}
+
+bool read_dye_text(lua_State* vm, const char* field, char* out, size_t cap)
+{
+    push_shop_field(vm, 1, field, nullptr);
+    size_t length = 0u;
+    const char* text = lua_type(vm, -1) == LUA_TSTRING ? lua_tolstring(vm, -1, &length) : nullptr;
+    const bool ok = copy_small_text(text, length, out, cap) && std::strlen(out) == length;
+    lua_pop(vm, 1);
+    return ok;
+}
+
+// The optional title of a menu section; `out` is null without one.
+bool read_menu_section(lua_State* vm, char* text, size_t cap, const char*& out)
+{
+    push_shop_field(vm, 1, "section", nullptr);
+    const bool given = !lua_isnil(vm, -1);
+    lua_pop(vm, 1);
+    out = given ? text : nullptr;
+    return !given || read_dye_text(vm, "section", text, cap);
+}
+
+// Dollars; `price` keeps its default when the field is not set.
+bool read_dye_price(lua_State* vm, uint32_t& price)
+{
+    push_shop_field(vm, 1, "price", nullptr);
+    const bool ok = lua_isnil(vm, -1) || (lua_type(vm, -1) == LUA_TNUMBER && read_shop_u32(vm, -1, price, true) &&
+                                          price <= vise::core::kDyeMaxPrice);
+    lua_pop(vm, 1);
+    return ok;
+}
+
+// "0x" and 16 hex digits: a Luau number cannot hold a 64-bit key.
+bool read_texture_key(lua_State* vm, uint64_t& out)
+{
+    char text[19]{};
+    if (!read_dye_text(vm, "texture", text, sizeof(text)) || std::strlen(text) != 18u || text[0] != '0' ||
+        (text[1] != 'x' && text[1] != 'X'))
+        return false;
+    const auto parsed = std::from_chars(text + 2, text + 18, out, 16);
+    return parsed.ec == std::errc{} && parsed.ptr == text + 18 && out != 0u;
+}
+
+void push_cosmetic_table(lua_State* vm, const vise_weapon_cosmetic_info_v1& info)
+{
+    lua_createtable(vm, 0, 5);
+    lua_pushstring(vm, info.name);
+    lua_setfield(vm, -2, "name");
+    lua_pushstring(vm, info.label);
+    lua_setfield(vm, -2, "label");
+    lua_pushnumber(vm, static_cast<double>(info.price));
+    lua_setfield(vm, -2, "price");
+    lua_pushnumber(vm, static_cast<double>(info.item));
+    lua_setfield(vm, -2, "item");
+    lua_pushboolean(vm, info.ready != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "ready");
+}
+
+int push_cosmetic_list(lua_State* vm, const vise_weapon_api_v1* api, uint32_t kind)
+{
+    std::array<vise_weapon_cosmetic_info_v1, std::max(vise::core::kWrapMaxCustom, vise::core::kPaletteMaxCustom)>
+        rows{};
+    uint32_t count = 0u;
+    if (weapon_cosmetics_usable(api)) {
+        for (auto& row : rows)
+            row.size = static_cast<uint32_t>(sizeof(row));
+        if (api->list_cosmetics(api->ctx, kind, rows.data(), static_cast<uint32_t>(rows.size()), &count) != VISE_OK ||
+            count > rows.size())
+            count = 0u;
+    }
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        push_cosmetic_table(vm, rows[i]);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+void push_dye_table(lua_State* vm, const vise_weapon_dye_info_v1& dye)
+{
+    lua_createtable(vm, 0, 6);
+    lua_pushstring(vm, dye.name);
+    lua_setfield(vm, -2, "name");
+    lua_pushstring(vm, dye.label);
+    lua_setfield(vm, -2, "label");
+    lua_pushnumber(vm, static_cast<double>(dye.rgb));
+    lua_setfield(vm, -2, "color");
+    lua_pushnumber(vm, static_cast<double>(dye.price));
+    lua_setfield(vm, -2, "price");
+    lua_pushboolean(vm, dye.ready != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "ready");
+    constexpr int zones = static_cast<int>(std::size(dye.items));
+    lua_createtable(vm, zones, 0);
+    for (int i = 0; i < zones; ++i) {
+        lua_pushnumber(vm, static_cast<double>(dye.items[i]));
+        lua_rawseti(vm, -2, i + 1);
+    }
+    lua_setfield(vm, -2, "items");
+}
+
+} // namespace
+
+int Script::weapon_register_dye(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    if (!weapon_dyes_usable(api))
+        return push_shop_fail(vm, "weapon dyes unavailable");
+    if (lua_type(vm, 1) != LUA_TTABLE)
+        return push_shop_fail(vm, "options must be a table");
+
+    vise_weapon_dye_v1 dye{};
+    dye.size = static_cast<uint32_t>(sizeof(dye));
+    char name[49]{};
+    char label[65]{};
+    if (!read_dye_text(vm, "name", name, sizeof(name)))
+        return push_shop_fail(vm, "invalid name");
+    if (!read_dye_text(vm, "label", label, sizeof(label)))
+        return push_shop_fail(vm, "invalid label");
+    dye.name = name;
+    dye.label = label;
+
+    push_shop_field(vm, 1, "color", nullptr);
+    const bool colour_ok = read_dye_colour(vm, -1, dye.rgb);
+    lua_pop(vm, 1);
+    if (!colour_ok)
+        return push_shop_fail(vm, "invalid color");
+
+    char section[65]{};
+    if (!read_menu_section(vm, section, sizeof(section), dye.section))
+        return push_shop_fail(vm, "invalid section");
+
+    dye.price = vise::core::kDyeDefaultPrice;
+    if (!read_dye_price(vm, dye.price))
+        return push_shop_fail(vm, "invalid price");
+
+    vise_weapon_dye_info_v1 info{};
+    info.size = static_cast<uint32_t>(sizeof(info));
+    const vise_status_t status = api->register_dye(api->ctx, &dye, &info);
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    push_dye_table(vm, info);
+    return 2;
+}
+
+int Script::weapon_register_wrap(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    if (!weapon_cosmetics_usable(api))
+        return push_shop_fail(vm, "weapon wraps unavailable");
+    if (lua_type(vm, 1) != LUA_TTABLE)
+        return push_shop_fail(vm, "options must be a table");
+
+    vise_weapon_wrap_v1 wrap{};
+    wrap.size = static_cast<uint32_t>(sizeof(wrap));
+    char name[49]{};
+    char label[65]{};
+    if (!read_dye_text(vm, "name", name, sizeof(name)))
+        return push_shop_fail(vm, "invalid name");
+    if (!read_dye_text(vm, "label", label, sizeof(label)))
+        return push_shop_fail(vm, "invalid label");
+    if (!read_texture_key(vm, wrap.texture))
+        return push_shop_fail(vm, "invalid texture");
+    wrap.name = name;
+    wrap.label = label;
+    push_shop_field(vm, 1, "like", nullptr);
+    const bool like_ok = lua_isnil(vm, -1) || (lua_type(vm, -1) == LUA_TNUMBER && read_shop_u32(vm, -1, wrap.like, true) &&
+                                               wrap.like != 0u);
+    lua_pop(vm, 1);
+    if (!like_ok)
+        return push_shop_fail(vm, "invalid like");
+    char section[65]{};
+    if (!read_menu_section(vm, section, sizeof(section), wrap.section))
+        return push_shop_fail(vm, "invalid section");
+    wrap.price = vise::core::kWrapDefaultPrice;
+    if (!read_dye_price(vm, wrap.price))
+        return push_shop_fail(vm, "invalid price");
+
+    vise_weapon_cosmetic_info_v1 info{};
+    info.size = static_cast<uint32_t>(sizeof(info));
+    const vise_status_t status = api->register_wrap(api->ctx, &wrap, &info);
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    push_cosmetic_table(vm, info);
+    return 2;
+}
+
+int Script::weapon_list_wraps(lua_State* vm)
+{
+    return push_cosmetic_list(vm, registered_weapon_api(vm), VISE_WEAPON_COSMETIC_WRAP);
+}
+
+int Script::weapon_register_palette(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    if (!weapon_cosmetics_usable(api))
+        return push_shop_fail(vm, "weapon palettes unavailable");
+    if (lua_type(vm, 1) != LUA_TTABLE)
+        return push_shop_fail(vm, "options must be a table");
+
+    vise_weapon_palette_v1 palette{};
+    palette.size = static_cast<uint32_t>(sizeof(palette));
+    char name[49]{};
+    char label[65]{};
+    char main[49]{};
+    if (!read_dye_text(vm, "name", name, sizeof(name)))
+        return push_shop_fail(vm, "invalid name");
+    if (!read_dye_text(vm, "label", label, sizeof(label)))
+        return push_shop_fail(vm, "invalid label");
+    if (!read_dye_text(vm, "main", main, sizeof(main)))
+        return push_shop_fail(vm, "invalid main");
+    struct Part {
+        const char* key;
+        const char* error;
+        const char* vise_weapon_palette_v1::*field;
+        char dye[49];
+    } parts[] = {{"accent", "invalid accent", &vise_weapon_palette_v1::accent, {}},
+                 {"secondary", "invalid secondary", &vise_weapon_palette_v1::secondary, {}},
+                 {"minor", "invalid minor", &vise_weapon_palette_v1::minor, {}},
+                 {"internal", "invalid internal", &vise_weapon_palette_v1::internal, {}},
+                 {"polymer", "invalid polymer", &vise_weapon_palette_v1::polymer, {}}};
+    for (auto& part : parts) {
+        push_shop_field(vm, 1, part.key, nullptr);
+        const bool given = !lua_isnil(vm, -1);
+        lua_pop(vm, 1);
+        if (!given)
+            continue;
+        if (!read_dye_text(vm, part.key, part.dye, sizeof(part.dye)))
+            return push_shop_fail(vm, part.error);
+        palette.*part.field = part.dye;
+    }
+    push_shop_field(vm, 1, "metallic", nullptr);
+    const bool metallic_ok = lua_isnil(vm, -1) || lua_isboolean(vm, -1);
+    palette.metallic = metallic_ok && lua_toboolean(vm, -1) ? 1u : 0u;
+    lua_pop(vm, 1);
+    if (!metallic_ok)
+        return push_shop_fail(vm, "invalid metallic");
+    palette.name = name;
+    palette.label = label;
+    palette.main = main;
+    char section[65]{};
+    if (!read_menu_section(vm, section, sizeof(section), palette.section))
+        return push_shop_fail(vm, "invalid section");
+    palette.price = vise::core::kPaletteDefaultPrice;
+    if (!read_dye_price(vm, palette.price))
+        return push_shop_fail(vm, "invalid price");
+
+    vise_weapon_cosmetic_info_v1 info{};
+    info.size = static_cast<uint32_t>(sizeof(info));
+    const vise_status_t status = api->register_palette(api->ctx, &palette, &info);
+    if (status == VISE_ERR_NOT_FOUND)
+        return push_shop_fail(vm, "register its dyes first");
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    push_cosmetic_table(vm, info);
+    return 2;
+}
+
+int Script::weapon_list_palettes(lua_State* vm)
+{
+    return push_cosmetic_list(vm, registered_weapon_api(vm), VISE_WEAPON_COSMETIC_PALETTE);
+}
+
+int Script::weapon_list_dyes(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    std::array<vise_weapon_dye_info_v1, vise::core::kDyeMaxCustom> rows{};
+    uint32_t count = 0u;
+    if (weapon_dyes_usable(api)) {
+        for (auto& row : rows)
+            row.size = static_cast<uint32_t>(sizeof(row));
+        if (api->list_dyes(api->ctx, rows.data(), static_cast<uint32_t>(rows.size()), &count) != VISE_OK ||
+            count > rows.size())
+            count = 0u;
+    }
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        push_dye_table(vm, rows[i]);
         lua_rawseti(vm, -2, static_cast<int>(i + 1u));
     }
     return 1;

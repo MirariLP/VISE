@@ -68,6 +68,72 @@ typedef struct vise_weapon_info_v1 {
     const char* icon_name;      /* registry-owned; stable for the life of the registry; may be null */
 } vise_weapon_info_v1;
 
+/* A new colour in the weapon Cosmetics > Colors > Dye menu (weapon_dye.hpp). */
+typedef struct vise_weapon_dye_v1 {
+    uint32_t size;     /* sizeof(vise_weapon_dye_v1) */
+    uint32_t rgb;      /* 0xRRGGBB */
+    uint32_t price;    /* dollars, 0..10000000 */
+    uint32_t flags;    /* reserved, must be 0 */
+    const char* name;  /* id: 1..48 of [a-z0-9_]; saves refer to it, so keep it */
+    const char* label; /* name shown in the shop, 1..64 UTF-8 bytes */
+    const char* section; /* title of an own section of the Dye menus, as label; null: Colorful */
+} vise_weapon_dye_v1;
+
+typedef struct vise_weapon_dye_info_v1 {
+    uint32_t size;
+    uint32_t rgb;
+    uint32_t price;
+    uint32_t ready;     /* 1: colour, shop entry and price are in the game in every zone */
+    uint32_t items[6];  /* item hash per paint zone */
+    char name[52];
+    char label[68];
+} vise_weapon_dye_info_v1;
+
+/* A new wrap in the weapon Cosmetics > Wraps menu (weapon_dye.hpp). */
+typedef struct vise_weapon_wrap_v1 {
+    uint32_t size;     /* sizeof(vise_weapon_wrap_v1) */
+    uint32_t like;     /* item hash of the stock wrap to clone; 0: the default */
+    uint64_t texture;  /* key of the texture, as scripts/stream-texture prints it */
+    uint32_t price;    /* dollars, 0..10000000 */
+    uint32_t flags;    /* reserved, must be 0 */
+    const char* name;  /* as for a dye */
+    const char* label; /* as for a dye */
+    const char* section; /* own section of the Wraps menu, as for a dye; null: that of `like` */
+} vise_weapon_wrap_v1;
+
+/* A new palette in the weapon Cosmetics > Palettes menu: dyes sold as one look. */
+typedef struct vise_weapon_palette_v1 {
+    uint32_t size;      /* sizeof(vise_weapon_palette_v1) */
+    uint32_t metallic;  /* 0: matte finish, 1: metallic finish */
+    uint32_t price;     /* dollars, 0..10000000 */
+    uint32_t flags;     /* reserved, must be 0 */
+    const char* name;   /* as for a dye */
+    const char* label;  /* as for a dye */
+    const char* main;   /* name of a dye registered in this session */
+    const char* accent; /* the same; null: the dark accents of the stock palettes */
+    /* One dye for one entry of the Colors menu; null: that of `main` for the
+       secondary parts, that of `accent` for the others. */
+    const char* secondary; /* Secondary Parts & Attachments */
+    const char* minor;     /* Minor Parts & Fixings */
+    const char* internal;  /* Internal Mechanisms */
+    const char* polymer;   /* Polymer Furniture */
+    const char* section; /* own section of the Palettes menu, as for a dye; null: the stock one */
+} vise_weapon_palette_v1;
+
+#define VISE_WEAPON_COSMETIC_WRAP 1u
+#define VISE_WEAPON_COSMETIC_PALETTE 2u
+
+typedef struct vise_weapon_cosmetic_info_v1 {
+    uint32_t size;
+    uint32_t kind;  /* VISE_WEAPON_COSMETIC_* */
+    uint32_t item;  /* hash of the shop item or bundle */
+    uint32_t price;
+    uint32_t ready; /* 1: in the game, with shop entry, swatch and price */
+    uint32_t reserved;
+    char name[52];
+    char label[68];
+} vise_weapon_cosmetic_info_v1;
+
 typedef struct vise_weapon_api_v1 {
     uint32_t size;
     uint32_t version; /* VISE_WEAPON_API_VERSION */
@@ -91,6 +157,43 @@ typedef struct vise_weapon_api_v1 {
         uint32_t* out_count);
 
     int32_t (VISE_CALL* is_available)(void* ctx);
+
+    /* Added at the end of version 1: check `size` before use. */
+
+    /* Accepts a dye and puts it into the game from the script tick, once the
+       game's tables are loaded. The same name again changes colour, label and
+       price. */
+    vise_status_t (VISE_CALL* register_dye)(
+        void* ctx,
+        const vise_weapon_dye_v1* request,
+        vise_weapon_dye_info_v1* out);
+
+    /* Like list_registered, for the dyes registered in this session. */
+    vise_status_t (VISE_CALL* list_dyes)(
+        void* ctx,
+        vise_weapon_dye_info_v1* out,
+        uint32_t cap,
+        uint32_t* out_count);
+
+    /* Like register_dye. The same name again changes texture, label and price. */
+    vise_status_t (VISE_CALL* register_wrap)(
+        void* ctx,
+        const vise_weapon_wrap_v1* request,
+        vise_weapon_cosmetic_info_v1* out);
+
+    /* VISE_ERR_NOT_FOUND: a dye it names is not registered. */
+    vise_status_t (VISE_CALL* register_palette)(
+        void* ctx,
+        const vise_weapon_palette_v1* request,
+        vise_weapon_cosmetic_info_v1* out);
+
+    /* The wraps or the palettes (kind) registered in this session. */
+    vise_status_t (VISE_CALL* list_cosmetics)(
+        void* ctx,
+        uint32_t kind,
+        vise_weapon_cosmetic_info_v1* out,
+        uint32_t cap,
+        uint32_t* out_count);
 } vise_weapon_api_v1;
 
 #ifdef __cplusplus
@@ -129,7 +232,18 @@ static_assert(offsetof(vise_weapon_api_v1, is_registered) == 24u);
 static_assert(offsetof(vise_weapon_api_v1, registered_count) == 32u);
 static_assert(offsetof(vise_weapon_api_v1, list_registered) == 40u);
 static_assert(offsetof(vise_weapon_api_v1, is_available) == 48u);
-static_assert(sizeof(vise_weapon_api_v1) == 56u);
+static_assert(offsetof(vise_weapon_api_v1, register_dye) == 56u);
+static_assert(offsetof(vise_weapon_api_v1, list_dyes) == 64u);
+static_assert(offsetof(vise_weapon_api_v1, register_wrap) == 72u);
+static_assert(offsetof(vise_weapon_api_v1, register_palette) == 80u);
+static_assert(offsetof(vise_weapon_api_v1, list_cosmetics) == 88u);
+static_assert(sizeof(vise_weapon_api_v1) == 96u);
+static_assert(sizeof(vise_weapon_wrap_v1) == 48u);
+static_assert(sizeof(vise_weapon_palette_v1) == 88u);
+static_assert(sizeof(vise_weapon_cosmetic_info_v1) == 144u);
+static_assert(sizeof(vise_weapon_dye_v1) == 40u);
+static_assert(offsetof(vise_weapon_dye_info_v1, name) == 40u);
+static_assert(sizeof(vise_weapon_dye_info_v1) == 160u);
 
 namespace vise::core {
 
