@@ -144,4 +144,17 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
             --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.mod_test.wardrobe_shop PROPERTIES TIMEOUT 60)
+
+    add_test(
+        NAME vise.offline.mod_test.entity_pools_radar
+        COMMAND "${CMAKE_COMMAND}"
+            "-DRUNNER=$<TARGET_FILE:vise_mod_test>"
+            "-DEXAMPLE=${PROJECT_SOURCE_DIR}/scripts/examples/11_entity_pools_and_radar.luau"
+            "-DTEST_DIR=${PROJECT_SOURCE_DIR}/tests/luau-lib/entity_pools_radar/tests"
+            "-DLIB=${PROJECT_SOURCE_DIR}/scripts/lib"
+            "-DNATIVES=${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/entity_pools_radar"
+            -P "${PROJECT_SOURCE_DIR}/tests/luau-lib/entity_pools_radar/run_test.cmake"
+    )
+    set_tests_properties(vise.offline.mod_test.entity_pools_radar PROPERTIES TIMEOUT 60)
 endif()

@@ -2,7 +2,7 @@
 
 Go from zero to a built, offline-tested GTA VI (`1.0.2.1`) `.asi` plugin with verified native helpers and a live `vise-menu` submenu in five minutes.
 
-For the full ABI specification and `1.0.2.1` native tables, see [docs/abi.md](abi.md), [docs/natives-abi-1.1.md](natives-abi-1.1.md), and [docs/modding-guide.md](modding-guide.md).
+For the full ABI specification, C++20 built-in native wrappers, and `1.0.2.1` native tables, see [docs/abi.md](abi.md), [docs/cpp-builtins-sdk.md](cpp-builtins-sdk.md), [docs/natives-abi-1.1.md](natives-abi-1.1.md), and [docs/modding-guide.md](modding-guide.md).
 
 ---
 
