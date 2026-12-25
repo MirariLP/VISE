@@ -1,12 +1,15 @@
 # ViceHook compatibility ABI
 
 The bridge reports `getHookVersion() == 0x001E00` (`0.30.0-compat`) and exports
-212 names. Five are VISE host bindings. The remaining 207 cover all 196 SDK
-functions through 0.20.0, `vehicleModFits` from 0.21.0, and the nine
-`animScene*` functions and `phoneReminders` from 0.30.0. The version alone
-cannot tell a plugin whether every function it imports is available.
+262 names. Five are VISE host bindings. The remaining 257 cover all 196 SDK
+functions through 0.20.0, 51 bridged functions from 0.21.0 through 0.29.2
+(`vehicleModFits`, overlay layers, input/entity ownership, radio stations,
+phone home/screen/messages, ped bone transforms, pause rows, alerts, Settings
+rows, item info/price cloning, wardrobe listing, and weapon wheel items), and
+the nine `animScene*` functions and `phoneReminders` from 0.30.0. The version
+alone cannot tell a plugin whether every function it imports is available.
 
-[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 212. The
+[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 262. The
 [0.17.0 list](exports0170.inc) contains 152 names and the
 [0.20.0 list](exports0200.inc) adds 44. The later declarations live in
 [`sdk/compat/vicehook/main.h`](../../sdk/compat/vicehook/main.h).
@@ -28,7 +31,7 @@ imports when delegating because the intended function cannot be verified.
 ## Missing SDK functions through 0.30.0
 
 The [upstream ABI manifest](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/abi/exports.txt)
-lists 316 functions, of which **109** are absent from this bridge. The
+lists 316 functions, of which **59** are absent from this bridge. The
 [release DLL](https://github.com/0x000NULL/vicehook/releases/tag/v0.30.0)
 also exports `vise_menu_get_ext_v1`, a VISE menu integration outside the
 ViceHook SDK. Use the [versioned header](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/inc/main.h)
@@ -36,15 +39,14 @@ for signatures, data layouts and thread requirements.
 
 | First release | Missing | Functions |
 | --- | ---: | --- |
-| 0.21.0 | 30 | `textStyleCreate`, `drawTextStyled`, `drawGameText`, `layerBegin`, `layerEnd`, `layerDraw`, `layerFree`, `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `poolCapacity`, `vehiclePlateGet`, `vehiclePlateSet`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList`, `captureScreen`, `captureScreenState`, `inputOwnerPush`, `inputOwnerPop`, `inputOwnerIsTop`, `inputOwnerTop`, `entityOwnerSet`, `entityOwnerGet`, `entitiesOwnedBy`, `getPluginNeeds`, `supportBundle` |
+| 0.21.0 | 19 | `textStyleCreate`, `drawTextStyled`, `drawGameText`, `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `poolCapacity`, `vehiclePlateGet`, `vehiclePlateSet`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList`, `captureScreen`, `captureScreenState`, `getPluginNeeds`, `supportBundle` |
 | 0.22.0 | 7 | `thumbGet`, `thumbGetError`, `vehicleHandlingSet`, `vehicleHandlingGet`, `vehicleHandlingReset`, `scriptSpawnCount`, `scriptSpawnCounts` |
 | 0.23.0 | 1 | `pedsDressed` |
-| 0.24.0 | 10 | `drawGradient`, `clipBegin`, `clipEnd`, `radioStationAdd`, `radioStationRemove`, `radioStationIcon`, `radioStationTune`, `radioStationNow`, `phoneScreenShow`, `phoneScreenOpen` |
+| 0.24.0 | 3 | `drawGradient`, `clipBegin`, `clipEnd` |
 | 0.25.0 | 4 | `textureSwapAdd`, `textureSwapRemove`, `textureReplace`, `textureSwapReads` |
-| 0.26.0 | 2 | `phoneHomeApps`, `phoneFocusedApp` |
-| 0.27.0 | 3 | `paintNearest`, `vehiclePaintNearest`, `phoneHomeStatus` |
-| 0.28.1 | 11 | `pedBoneTransformSet`, `pedBoneTransformClear`, `pauseRowAdd`, `pauseRowRemove`, `pauseRowInfo`, `pedWorn`, `pedWornRemove`, `pedWornRemoveCategories`, `pedBody`, `pedBodySet`, `phoneHomeGeneration` |
-| 0.29.2 | 41 | `vehicleSirenTraffic`, `cameraViewMode`, `cameraViewModeSet`, `weaponStatGet`, `weaponStatSet`, `weaponStatClear`, `pedAmmo`, `pedAmmoSet`, `vehiclePedal`, `itemInfoAdd`, `itemInfoRemove`, `itemInfoHas`, `awardAdd`, `awardRemove`, `awardHas`, `itemPriceAdd`, `itemPriceRemove`, `itemPriceHas`, `vehicleWheels`, `wardrobeItems`, `wheelItemAdd`, `wheelItemRemove`, `wheelItemHas`, `pauseRowPass`, `alertOpen`, `alertUpdate`, `alertPoll`, `alertState`, `alertClose`, `settingsSectionAdd`, `settingsSectionRemove`, `settingsRowAdd`, `settingsRowRemove`, `pedWornKeys`, `pedWornEquip`, `phoneThreads`, `phoneMessages`, `phoneMessageState`, `phoneContacts`, `phoneSims`, `phoneSimThreads` |
+| 0.27.0 | 2 | `paintNearest`, `vehiclePaintNearest` |
+| 0.28.1 | 5 | `pedWorn`, `pedWornRemove`, `pedWornRemoveCategories`, `pedBody`, `pedBodySet` |
+| 0.29.2 | 18 | `vehicleSirenTraffic`, `cameraViewMode`, `cameraViewModeSet`, `weaponStatGet`, `weaponStatSet`, `weaponStatClear`, `pedAmmo`, `pedAmmoSet`, `vehiclePedal`, `awardAdd`, `awardRemove`, `awardHas`, `vehicleWheels`, `pedWornKeys`, `pedWornEquip`, `phoneContacts`, `phoneSims`, `phoneSimThreads` |
 
 ## Bridge behavior
 
@@ -74,15 +76,40 @@ focus or there is nothing to draw. `enable_overlay=false` disables both paths.
 
 Timecycle variable overrides (`timecycleVarGet`/`Set`/`Clear`) bind to VISE's
 `VISE::_GET_TIMECYCLE_VAR`, `VISE::_SET_TIMECYCLE_VAR_OVERRIDE`, and
-`VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE` natives. `pedBoneRotationSet`/`Clear`
-bridge into VISE's pose FK override service (`vise_anim_pose_api_v1`) and
+`VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE` natives. `pedBoneRotationSet`/`Clear` and
+`pedBoneTransformSet`/`Clear` bridge independently into VISE's pose FK override
+service (`vise_anim_pose_api_v1` / `AnimPoseApiExt`) and
 `PED::GET_PED_BONE_INDEX`. `itemCount` resolves ped inventory quantities via
 `INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED`,
 `INVENTORY::_INVENTORY_GET_ITEM_QUANTITY_WITH_ITEMID`, and wardrobe queries.
-`moneyAdd` supports wallet, stash, and BuckMe checking (`VISE::_BANK_CREDIT`),
-and `moneyGet` reads wallet, stash, and bank balances when available.
-`inputClaim`/`inputRelease`/`inputConflicts`/`inputClaimsText` maintain a
-thread-safe key-combo conflict registry with automatic per-plugin cleanup.
+`itemInfoAdd`/`Remove`/`Has`, `itemPriceAdd`/`Remove`/`Has`, and
+`wardrobeItems` bridge into VISE's 1.0.2.1 item info, acquire-cost, and
+wardrobe backends with per-plugin cleanup on unload. `wheelItemAdd`/`Remove`/`Has`
+manage player weapon-wheel entries, emit `wheel_item_chosen` events, and keep
+preexisting weapons intact. `moneyAdd` supports wallet, stash, and BuckMe
+checking (`VISE::_BANK_CREDIT`), and `moneyGet` reads wallet, stash, and bank
+balances when available.
+
+Pause rows (`pauseRowAdd`/`Remove`/`Info`/`Pass`), Settings tabs/rows
+(`settingsSectionAdd`/`Remove`, `settingsRowAdd`/`Remove`), and alert pages
+(`alertOpen`/`Update`/`Poll`/`State`/`Close`) bridge into VISE's top-level
+pause menu and Game UI surfaces (with `pauseRowPass` passing through to the
+cloned Settings action and `ViceHookOnLoad` deferred registration). Radio
+stations (`radioStationAdd`/`Remove`/`Icon`/`Tune`/`Now`) bridge into VISE's
+Game UI radio registry, `AUDIO` tuning natives, and XAudio2 folder playlist
+playback. Phone home queries (`phoneHomeApps`/`Status`/`Generation`,
+`phoneFocusedApp`), message store queries (`phoneThreads`/`Messages`/
+`MessageState`), and overlay-layer phone screens (`layerBegin`/`End`/`Draw`/
+`Free`, `phoneScreenOpen`/`Show`) bridge into VISE's Game UI phone surface.
+`phoneContacts`, `phoneSims`, `phoneSimThreads`, and `vehiclePartValue` remain
+unbridged because VISE does not yet expose verified readers for stock SIM
+contact tables or `vicerpf`'s wheel-step part value fields.
+
+`inputClaim`/`Release`/`Conflicts`/`ClaimsText` and `inputOwnerPush`/`Pop`/
+`IsTop`/`Top` provide thread-safe input conflict and focus-stack coordination
+with per-plugin unload cleanup. `entityOwnerSet`/`Get` and `entitiesOwnedBy`
+maintain shared entity ownership tags that survive plugin unload and sweep
+removed entities every second.
 
 Audio uses Media Foundation and XAudio2, with camera-distance attenuation updated
 on the game thread. Mapped PE images are checked before the optional core handoff.

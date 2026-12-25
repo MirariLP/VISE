@@ -141,6 +141,8 @@ public:
     void add_line(float x1, float y1, float x2, float y2, float width, uint32_t rgba) noexcept;
     void begin_mask(const uint8_t* alpha, int w, int h) noexcept;
     void end_mask() noexcept;
+    void append_transformed(const std::vector<DrawCommand>& commands,
+                            float ox, float oy, float sx, float sy) noexcept;
 
     // Registers a texture path (if the file exists and is a regular file).
     // Returns 0 on failure, or a 1-based texture id on success.

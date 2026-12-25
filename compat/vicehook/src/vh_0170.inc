@@ -4,6 +4,8 @@ void registry_tick() noexcept;
 void registry_cleanup(HMODULE owner) noexcept;
 void extended020_cleanup(HMODULE owner) noexcept;
 int extended020_feature(const char* name) noexcept;
+void extended030_tick() noexcept;
+void extended030_cleanup(HMODULE owner) noexcept;
 
 struct LabelOverride {
     std::string text;
@@ -97,6 +99,7 @@ void flush_labels() noexcept
 }
 void extended_tick() noexcept
 {
+    extended030_tick();
     registry_tick();
     std::vector<uint32_t> prompts;
     { auto& state = extended_state(); std::scoped_lock lock(state.mutex); prompts.swap(state.pending_prompt_deletes); }
@@ -117,6 +120,7 @@ void extended_cleanup(HMODULE owner) noexcept
 {
     registry_cleanup(owner);
     extended020_cleanup(owner);
+    extended030_cleanup(owner);
     vise::compat::audio_cleanup(owner);
     try {
         auto& state = extended_state();
@@ -427,3 +431,5 @@ VH_API BOOL mapMarkerScale(int id, float scale)
 #include "vh_platform.inc"
 
 #include "vh_0200.inc"
+
+#include "vh_0300.inc"

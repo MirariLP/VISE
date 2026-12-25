@@ -13,8 +13,13 @@ struct BoneOverrideRec {
     uint64_t ped_b = 0u;
     int bone_tag = 0;
     uint32_t bone_index = 0u;
+    bool has_rotation = false;
+    bool has_transform = false;
     float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
-    HMODULE owner = nullptr;
+    float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+    float sx = 1.0f, sy = 1.0f, sz = 1.0f;
+    HMODULE rot_owner = nullptr;
+    HMODULE xform_owner = nullptr;
 };
 
 struct InputClaimRec {
@@ -97,17 +102,58 @@ void euler_xyz_deg_to_quat(float dx, float dy, float dz,
 
 bool apply_bone_record(const vise_anim_pose_api_v1& api, const BoneOverrideRec& rec) noexcept
 {
+    if (!rec.has_rotation && !rec.has_transform)
+        return true;
     vise_anim_pose_override_v1 ov{};
     ov.size = sizeof(ov);
     ov.bone = rec.bone_index;
-    ov.flags = VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_ADDITIVE;
+    ov.flags = VISE_ANIM_POSE_ADDITIVE;
     ov.weight = 1.0f;
-    ov.rot_x = rec.qx;
-    ov.rot_y = rec.qy;
-    ov.rot_z = rec.qz;
-    ov.rot_w = rec.qw;
+    if (rec.has_rotation) {
+        ov.flags |= VISE_ANIM_POSE_WRITE_ROTATION;
+        ov.rot_x = rec.qx;
+        ov.rot_y = rec.qy;
+        ov.rot_z = rec.qz;
+        ov.rot_w = rec.qw;
+    }
+    if (rec.has_transform) {
+        ov.flags |= VISE_ANIM_POSE_WRITE_TRANSLATION | VISE_ANIM_POSE_WRITE_SCALE;
+        ov.pos_x = rec.tx;
+        ov.pos_y = rec.ty;
+        ov.pos_z = rec.tz;
+        // VISE's additive scale adds (scale_x, scale_y, scale_z) * weight to the bone scale.
+        ov.scale_x = rec.sx - 1.0f;
+        ov.scale_y = rec.sy - 1.0f;
+        ov.scale_z = rec.sz - 1.0f;
+    }
     ov.ttl_ms = 0;
-    return api.set_override(api.ctx, rec.ped_a, bone_owner_tag(rec.owner), &ov) == VISE_OK;
+    const HMODULE owner = rec.has_rotation ? rec.rot_owner : rec.xform_owner;
+    constexpr uint32_t kExtMinSize =
+        static_cast<uint32_t>(offsetof(vise::AnimPoseApiExt, clear_ped_handle) +
+                              sizeof(decltype(vise::AnimPoseApiExt::clear_ped_handle)));
+    if (api.size >= kExtMinSize) {
+        const auto* ext = reinterpret_cast<const vise::AnimPoseApiExt*>(&api);
+        if (ext->set_override_handle) {
+            return ext->set_override_handle(api.ctx, rec.ped_a, rec.ped_b,
+                                            bone_owner_tag(owner), &ov) == VISE_OK;
+        }
+    }
+    return api.set_override(api.ctx, rec.ped_a, bone_owner_tag(owner), &ov) == VISE_OK;
+}
+
+void clear_bone_ped(const vise_anim_pose_api_v1& api, uint64_t ped_a, uint64_t ped_b) noexcept
+{
+    constexpr uint32_t kExtMinSize =
+        static_cast<uint32_t>(offsetof(vise::AnimPoseApiExt, clear_ped_handle) +
+                              sizeof(decltype(vise::AnimPoseApiExt::clear_ped_handle)));
+    if (api.size >= kExtMinSize) {
+        const auto* ext = reinterpret_cast<const vise::AnimPoseApiExt*>(&api);
+        if (ext->clear_ped_handle) {
+            (void)ext->clear_ped_handle(api.ctx, ped_a, ped_b);
+            return;
+        }
+    }
+    (void)api.clear_ped(api.ctx, ped_a);
 }
 
 int normalize_claim_vk(int vk) noexcept
@@ -228,7 +274,7 @@ void extended020_cleanup(HMODULE owner) noexcept
 {
     try {
         std::vector<uint32_t> clear_tc;
-        std::vector<uint64_t> clear_peds;
+        std::vector<std::pair<uint64_t, uint64_t>> clear_peds;
         std::vector<BoneOverrideRec> reapply_bones;
         std::vector<uint64_t> release_dicts;
         std::vector<uint64_t> unbind_pics;
@@ -243,10 +289,30 @@ void extended020_cleanup(HMODULE owner) noexcept
                     ++it;
                 }
             }
+            const auto add_clear_ped = [&](uint64_t pa, uint64_t pb) {
+                const std::pair<uint64_t, uint64_t> key{pa, pb};
+                if (std::ranges::find(clear_peds, key) == clear_peds.end())
+                    clear_peds.push_back(key);
+            };
             for (auto it = st.bone_overrides.begin(); it != st.bone_overrides.end();) {
-                if (!owner || it->owner == owner) {
-                    if (std::ranges::find(clear_peds, it->ped_a) == clear_peds.end())
-                        clear_peds.push_back(it->ped_a);
+                bool touched = false;
+                if (it->has_rotation && (!owner || it->rot_owner == owner)) {
+                    it->has_rotation = false;
+                    it->qx = it->qy = it->qz = 0.0f;
+                    it->qw = 1.0f;
+                    it->rot_owner = nullptr;
+                    touched = true;
+                }
+                if (it->has_transform && (!owner || it->xform_owner == owner)) {
+                    it->has_transform = false;
+                    it->tx = it->ty = it->tz = 0.0f;
+                    it->sx = it->sy = it->sz = 1.0f;
+                    it->xform_owner = nullptr;
+                    touched = true;
+                }
+                if (touched)
+                    add_clear_ped(it->ped_a, it->ped_b);
+                if (!it->has_rotation && !it->has_transform) {
                     it = st.bone_overrides.erase(it);
                 } else {
                     ++it;
@@ -254,8 +320,10 @@ void extended020_cleanup(HMODULE owner) noexcept
             }
             if (owner && !clear_peds.empty()) {
                 for (const auto& rec : st.bone_overrides) {
-                    if (std::ranges::find(clear_peds, rec.ped_a) != clear_peds.end())
+                    if (std::ranges::find(clear_peds, std::pair<uint64_t, uint64_t>{rec.ped_a, rec.ped_b}) !=
+                        clear_peds.end()) {
                         reapply_bones.push_back(rec);
+                    }
                 }
             }
             for (auto it = st.held_dictionaries.begin(); it != st.held_dictionaries.end();) {
@@ -284,12 +352,14 @@ void extended020_cleanup(HMODULE owner) noexcept
         }
         if (const auto* pose = anim_pose_api()) {
             if (!owner) {
-                for (uint64_t ped : clear_peds)
-                    (void)pose->clear_ped(pose->ctx, ped);
+                for (const auto& ped : clear_peds)
+                    clear_bone_ped(*pose, ped.first, ped.second);
             } else if (!clear_peds.empty()) {
                 (void)pose->clear_owner(pose->ctx, bone_owner_tag(owner));
-                for (const auto& rec : reapply_bones)
+                for (const auto& rec : reapply_bones) {
+                    clear_bone_ped(*pose, rec.ped_a, rec.ped_b);
                     (void)apply_bone_record(*pose, rec);
+                }
             }
         }
         vise_gameui_api_v1 ui{};
@@ -358,6 +428,8 @@ VH_API void drawImagePart(int texture, float sx, float sy, float sw, float sh,
     const float clamped = std::clamp(opacity, 0.0f, 1.0f);
     const uint32_t alpha = static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
     const uint32_t rgba = 0xFFFFFF00u | alpha;
+    if (layer_record_image_part(static_cast<uint32_t>(texture), sx, sy, sw, sh, x, y, w, h, rgba, false, 0.0f))
+        return;
     (void)runtime().overlay.add_image_part(static_cast<uint32_t>(texture), sx, sy, sw, sh, x, y, w, h, rgba);
 }
 
@@ -365,6 +437,8 @@ VH_API void drawImagePartSdf(int texture, float sx, float sy, float sw, float sh
                              float x, float y, float w, float h, uint32_t rgba, float spread)
 {
     if (texture <= 0)
+        return;
+    if (layer_record_image_part(static_cast<uint32_t>(texture), sx, sy, sw, sh, x, y, w, h, rgba, true, spread))
         return;
     (void)runtime().overlay.add_image_part_sdf(static_cast<uint32_t>(texture), sx, sy, sw, sh,
                                                x, y, w, h, rgba, spread);
@@ -482,7 +556,7 @@ VH_API BOOL gameAtlasSdfGlyph(const char* atlasFont, const char* font,
     return FALSE;
 }
 
-// ---- Ped bone rotations (0.20.0) ------------------------------------------
+// ---- Ped bone rotations & transforms (0.20.0 / 0.28.1) --------------------
 
 VH_API BOOL pedBoneRotationSet(Ped ped, int boneTag, float x, float y, float z)
 {
@@ -505,15 +579,29 @@ VH_API BOOL pedBoneRotationSet(Ped ped, int boneTag, float x, float y, float z)
     float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
     euler_xyz_deg_to_quat(x, y, z, qx, qy, qz, qw);
     const HMODULE owner = caller_owner(_ReturnAddress());
-    BoneOverrideRec rec{ped.a, ped.b, boneTag, static_cast<uint32_t>(bone_idx), qx, qy, qz, qw, owner};
+    BoneOverrideRec rec{};
     {
         auto& st = ext020_state();
         std::scoped_lock lock(st.mutex);
         const auto existing = std::ranges::find_if(st.bone_overrides, [&](const BoneOverrideRec& e) {
             return e.ped_a == ped.a && e.ped_b == ped.b && e.bone_tag == boneTag;
         });
-        if (existing == st.bone_overrides.end() && st.bone_overrides.size() >= kMaxBoneOverrides)
-            return FALSE;
+        if (existing != st.bone_overrides.end()) {
+            rec = *existing;
+        } else {
+            if (st.bone_overrides.size() >= kMaxBoneOverrides)
+                return FALSE;
+            rec.ped_a = ped.a;
+            rec.ped_b = ped.b;
+            rec.bone_tag = boneTag;
+        }
+        rec.bone_index = static_cast<uint32_t>(bone_idx);
+        rec.has_rotation = true;
+        rec.qx = qx;
+        rec.qy = qy;
+        rec.qz = qz;
+        rec.qw = qw;
+        rec.rot_owner = owner;
     }
     if (!apply_bone_record(*pose, rec))
         return FALSE;
@@ -540,16 +628,28 @@ VH_API void pedBoneRotationClear(Ped ped, int boneTag)
         return;
     const auto* pose = anim_pose_api();
     std::vector<BoneOverrideRec> remaining;
-    bool removed = false;
+    bool changed = false;
     {
         auto& st = ext020_state();
         std::scoped_lock lock(st.mutex);
-        const size_t before = st.bone_overrides.size();
-        std::erase_if(st.bone_overrides, [&](const BoneOverrideRec& e) {
-            return e.ped_a == ped.a && e.ped_b == ped.b && (boneTag == 0 || e.bone_tag == boneTag);
-        });
-        removed = st.bone_overrides.size() != before;
-        if (boneTag != 0) {
+        for (auto it = st.bone_overrides.begin(); it != st.bone_overrides.end();) {
+            if (it->ped_a == ped.a && it->ped_b == ped.b &&
+                (boneTag == 0 || it->bone_tag == boneTag)) {
+                if (it->has_rotation) {
+                    it->has_rotation = false;
+                    it->qx = it->qy = it->qz = 0.0f;
+                    it->qw = 1.0f;
+                    it->rot_owner = nullptr;
+                    changed = true;
+                }
+                if (!it->has_transform) {
+                    it = st.bone_overrides.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        if (changed) {
             for (const auto& e : st.bone_overrides) {
                 if (e.ped_a == ped.a && e.ped_b == ped.b)
                     remaining.push_back(e);
@@ -558,8 +658,120 @@ VH_API void pedBoneRotationClear(Ped ped, int boneTag)
     }
     if (!pose)
         return;
-    if (boneTag == 0 || removed) {
-        (void)pose->clear_ped(pose->ctx, ped.a);
+    if (changed || (boneTag == 0 && remaining.empty())) {
+        clear_bone_ped(*pose, ped.a, ped.b);
+        for (const auto& rec : remaining)
+            (void)apply_bone_record(*pose, rec);
+    }
+}
+
+VH_API BOOL pedBoneTransformSet(Ped ped, int boneTag,
+                                float tx, float ty, float tz,
+                                float sx, float sy, float sz)
+{
+    if (!script_context() || !ped.valid() || boneTag <= 0 ||
+        !std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
+        !std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
+        std::fabs(tx) > 1.0f || std::fabs(ty) > 1.0f || std::fabs(tz) > 1.0f ||
+        sx < 0.1f || sx > 4.0f || sy < 0.1f || sy > 4.0f || sz < 0.1f || sz > 4.0f) {
+        return FALSE;
+    }
+    const auto* pose = anim_pose_api();
+    if (!pose)
+        return FALSE;
+    vise_native_ctx_v1 call{};
+    if (!invoke_game_ctx(vise::natives::PED::GET_PED_BONE_INDEX,
+                         {ped.a, ped.b, static_cast<uint32_t>(boneTag)}, call) ||
+        call.return_count == 0u) {
+        return FALSE;
+    }
+    const int32_t bone_idx = static_cast<int32_t>(call.returns[0]);
+    if (bone_idx < 0)
+        return FALSE;
+    const HMODULE owner = caller_owner(_ReturnAddress());
+    BoneOverrideRec rec{};
+    {
+        auto& st = ext020_state();
+        std::scoped_lock lock(st.mutex);
+        const auto existing = std::ranges::find_if(st.bone_overrides, [&](const BoneOverrideRec& e) {
+            return e.ped_a == ped.a && e.ped_b == ped.b && e.bone_tag == boneTag;
+        });
+        if (existing != st.bone_overrides.end()) {
+            rec = *existing;
+        } else {
+            if (st.bone_overrides.size() >= kMaxBoneOverrides)
+                return FALSE;
+            rec.ped_a = ped.a;
+            rec.ped_b = ped.b;
+            rec.bone_tag = boneTag;
+        }
+        rec.bone_index = static_cast<uint32_t>(bone_idx);
+        rec.has_transform = true;
+        rec.tx = tx;
+        rec.ty = ty;
+        rec.tz = tz;
+        rec.sx = sx;
+        rec.sy = sy;
+        rec.sz = sz;
+        rec.xform_owner = owner;
+    }
+    if (!apply_bone_record(*pose, rec))
+        return FALSE;
+    try {
+        auto& st = ext020_state();
+        std::scoped_lock lock(st.mutex);
+        const auto existing = std::ranges::find_if(st.bone_overrides, [&](const BoneOverrideRec& e) {
+            return e.ped_a == ped.a && e.ped_b == ped.b && e.bone_tag == boneTag;
+        });
+        if (existing != st.bone_overrides.end()) {
+            *existing = rec;
+        } else if (st.bone_overrides.size() < kMaxBoneOverrides) {
+            st.bone_overrides.push_back(rec);
+        }
+        return TRUE;
+    } catch (...) {
+        return FALSE;
+    }
+}
+
+VH_API void pedBoneTransformClear(Ped ped, int boneTag)
+{
+    if (!script_context() || !ped.valid() || boneTag < 0)
+        return;
+    const auto* pose = anim_pose_api();
+    std::vector<BoneOverrideRec> remaining;
+    bool changed = false;
+    {
+        auto& st = ext020_state();
+        std::scoped_lock lock(st.mutex);
+        for (auto it = st.bone_overrides.begin(); it != st.bone_overrides.end();) {
+            if (it->ped_a == ped.a && it->ped_b == ped.b &&
+                (boneTag == 0 || it->bone_tag == boneTag)) {
+                if (it->has_transform) {
+                    it->has_transform = false;
+                    it->tx = it->ty = it->tz = 0.0f;
+                    it->sx = it->sy = it->sz = 1.0f;
+                    it->xform_owner = nullptr;
+                    changed = true;
+                }
+                if (!it->has_rotation) {
+                    it = st.bone_overrides.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        if (changed) {
+            for (const auto& e : st.bone_overrides) {
+                if (e.ped_a == ped.a && e.ped_b == ped.b)
+                    remaining.push_back(e);
+            }
+        }
+    }
+    if (!pose)
+        return;
+    if (changed || (boneTag == 0 && remaining.empty())) {
+        clear_bone_ped(*pose, ped.a, ped.b);
         for (const auto& rec : remaining)
             (void)apply_bone_record(*pose, rec);
     }

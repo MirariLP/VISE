@@ -9,6 +9,7 @@
 #include "vh_audio.hpp"
 #include "vh_catalog.hpp"
 #include "vh_vehicle_parts.hpp"
+#include <vise/anim_pose.hpp>
 #include <vise/cash.hpp>
 #include <vise/game_ui.hpp>
 #include <vise/object_spawn.hpp>
@@ -41,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -61,6 +63,23 @@ void extended_cleanup(HMODULE owner) noexcept;
 void forget_marker_colour(int id) noexcept;
 int extended_feature(const char* name) noexcept;
 int game_picture_texture(const char* name);
+int extended030_feature(const char* name) noexcept;
+bool input_owner_blocks_module(HMODULE mod) noexcept;
+uint32_t input_owner_top_block() noexcept;
+bool layer_recording_active() noexcept;
+void layer_auto_end() noexcept;
+bool layer_record_rect(float x, float y, float w, float h, uint32_t rgba) noexcept;
+bool layer_record_text(std::string_view utf8, float x, float y, float size_fraction,
+                       uint32_t rgba, int32_t align, int32_t font) noexcept;
+bool layer_record_image(uint32_t texture_id, float x, float y, float w, float h,
+                        uint32_t rgba, int frame, bool additive) noexcept;
+bool layer_record_image_part(uint32_t texture_id, float sx, float sy, float sw, float sh,
+                             float x, float y, float w, float h, uint32_t rgba,
+                             bool sdf, float spread) noexcept;
+bool layer_record_polygon(const float* xy, int count, uint32_t rgba) noexcept;
+bool layer_record_line(float x1, float y1, float x2, float y2, float width, uint32_t rgba) noexcept;
+bool layer_record_mask(const uint8_t* alpha, int w, int h, bool end) noexcept;
+void phone_screen_render_tick() noexcept;
 
 struct NativeStage {
     uint64_t hash = 0u;
@@ -559,6 +578,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     rt.script_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
     const auto started = std::chrono::steady_clock::now();
     extended_tick();
+    phone_screen_render_tick();
     const auto extended_done = std::chrono::steady_clock::now();
     rt.overlay.commit_frame();
     submit_raster_frame(rt);
@@ -567,6 +587,8 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
         vise::compat::block_vicehook_pad_navigation(false);
     for (auto& key : rt.blocked_keys)
         key.store(false, std::memory_order_relaxed);
+    if (const uint32_t owner_block = input_owner_top_block(); owner_block != 0u)
+        blockGameInput(owner_block);
 
     const vise_host_api_v1* host = nullptr;
     vise_vh_compat_services_v1 services{};
@@ -824,6 +846,11 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
     const BOOL is_up_now = (down == 0) ? TRUE : FALSE;
 
     for (auto handler : handlers) {
+        if (down != 0) {
+            const HMODULE owner = module_from_address(reinterpret_cast<const void*>(handler));
+            if (owner && input_owner_blocks_module(owner))
+                continue;
+        }
         bool ok = false;
         try {
             ok = invoke_keyboard_handler(handler, key, repeats, scan_code, is_extended, is_with_alt,
@@ -1296,6 +1323,8 @@ int probe_hook_feature(const char* name) noexcept
         return name[0] == 'p' ? rt.services.phone_reminders != nullptr
                               : rt.services.scene_pin && rt.services.scene_target && rt.services.scene_release;
     }
+    if (const int ext030 = extended030_feature(name); ext030 != -2)
+        return runtime().canonical_name ? ext030 : 0;
     static constexpr const char* exports[] = {
 #define VH_EXPORT(symbol, since) #symbol,
 #include "../exports0200.inc"
@@ -1610,6 +1639,22 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
         rt.services.scene_target = nullptr;
         rt.services.scene_release = nullptr;
     }
+    if (services->size < offsetof(vise_vh_compat_services_v1, pause_row_state) + sizeof(rt.services.pause_row_state))
+        rt.services.pause_row_state = nullptr;
+    if (services->size < offsetof(vise_vh_compat_services_v1, radio_station_key) + sizeof(rt.services.radio_station_key))
+        rt.services.radio_station_key = nullptr;
+    if (services->size < offsetof(vise_vh_compat_services_v1, item_info_has) + sizeof(rt.services.item_info_has)) {
+        rt.services.item_info_add = nullptr;
+        rt.services.item_info_remove = nullptr;
+        rt.services.item_info_has = nullptr;
+    }
+    if (services->size < offsetof(vise_vh_compat_services_v1, item_price_has) + sizeof(rt.services.item_price_has)) {
+        rt.services.item_price_add = nullptr;
+        rt.services.item_price_remove = nullptr;
+        rt.services.item_price_has = nullptr;
+    }
+    if (services->size < offsetof(vise_vh_compat_services_v1, wardrobe_items) + sizeof(rt.services.wardrobe_items))
+        rt.services.wardrobe_items = nullptr;
     rt.services.layer = {};
     rt.services.log_path = {};
     rt.services.patterns = {};
@@ -1729,6 +1774,7 @@ VH_API void scriptWait(DWORD ms)
     }
     if (!host || !host->script_wait)
         return;
+    layer_auto_end();
     if (ms == 0u) {
         (void)host->script_wait(host->ctx, 0.0);
         return;
@@ -1856,6 +1902,7 @@ VH_API BOOL getPadState(VhPad* out)
 {
     if (!out)
         return FALSE;
+    HMODULE caller = nullptr;
     {
         auto& rt = runtime();
         std::scoped_lock lock(rt.mutex);
@@ -1863,6 +1910,11 @@ VH_API BOOL getPadState(VhPad* out)
             *out = {};
             return FALSE;
         }
+        caller = current_script_module(rt, _ReturnAddress());
+    }
+    if (caller && input_owner_blocks_module(caller)) {
+        *out = {};
+        return FALSE;
     }
     return vise::compat::read_vicehook_pad(*out) ? TRUE : FALSE;
 }
@@ -1884,11 +1936,18 @@ VH_API BOOL getMouseState(VhMouse* out)
 {
     if (!out || out->size < sizeof(VhMouse))
         return FALSE;
+    HMODULE caller = nullptr;
+    {
+        auto& rt = runtime();
+        std::scoped_lock lock(rt.mutex);
+        caller = current_script_module(rt, _ReturnAddress());
+    }
+    const bool suppressed = caller && input_owner_blocks_module(caller);
     uint32_t buttons = g_mouse_buttons.load(std::memory_order_relaxed);
     if (!g_mouse_hook_live.load(std::memory_order_acquire))
         buttons = vise::compat::vh_mouse_buttons_from_async();
-    out->buttons = buttons;
-    out->wheel = g_mouse_wheel.load(std::memory_order_relaxed);
+    out->buttons = suppressed ? 0u : buttons;
+    out->wheel = suppressed ? 0 : g_mouse_wheel.load(std::memory_order_relaxed);
     out->x = 0.0f;
     out->y = 0.0f;
     out->inside = FALSE;
@@ -1915,12 +1974,16 @@ VH_API int getHookFeature(const char* name)
 
 VH_API void drawRect(float x, float y, float w, float h, uint32_t rgba)
 {
+    if (layer_record_rect(x, y, w, h, rgba))
+        return;
     runtime().overlay.add_rect(x, y, w, h, rgba);
 }
 
 VH_API void drawText(const char* utf8, float x, float y, float size, uint32_t rgba, int align)
 {
     if (!utf8)
+        return;
+    if (layer_record_text(utf8, x, y, size, rgba, static_cast<int32_t>(align), 0))
         return;
     runtime().overlay.add_text(utf8, x, y, size, rgba, static_cast<int32_t>(align));
 }
@@ -1929,26 +1992,36 @@ VH_API void drawTextFont(const char* utf8, float x, float y, float size, uint32_
 {
     if (!utf8)
         return;
+    if (layer_record_text(utf8, x, y, size, rgba, static_cast<int32_t>(align), static_cast<int32_t>(font)))
+        return;
     runtime().overlay.add_text(utf8, x, y, size, rgba, static_cast<int32_t>(align), static_cast<int32_t>(font));
 }
 
 VH_API void drawPoly(const float* xy, int n, uint32_t rgba)
 {
+    if (layer_record_polygon(xy, n, rgba))
+        return;
     runtime().overlay.add_polygon(xy, n, rgba);
 }
 
 VH_API void drawLine(float x1, float y1, float x2, float y2, float width, uint32_t rgba)
 {
+    if (layer_record_line(x1, y1, x2, y2, width, rgba))
+        return;
     runtime().overlay.add_line(x1, y1, x2, y2, width, rgba);
 }
 
 VH_API void beginMask(const uint8_t* alpha, int w, int h)
 {
+    if (layer_record_mask(alpha, w, h, false))
+        return;
     runtime().overlay.begin_mask(alpha, w, h);
 }
 
 VH_API void endMask()
 {
+    if (layer_record_mask(nullptr, 0, 0, true))
+        return;
     runtime().overlay.end_mask();
 }
 
@@ -2008,6 +2081,8 @@ VH_API void drawImage(int texture, float x, float y, float w, float h, float opa
     const float clamped = std::clamp(opacity, 0.0f, 1.0f);
     const uint32_t alpha = static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
     const uint32_t rgba = 0xFFFFFF00u | alpha;
+    if (layer_record_image(static_cast<uint32_t>(texture), x, y, w, h, rgba, -1, false))
+        return;
     (void)runtime().overlay.add_image(static_cast<uint32_t>(texture), x, y, w, h, rgba, -1);
 }
 
@@ -2018,12 +2093,16 @@ VH_API void drawImageFrame(int texture, int frame, float x, float y, float w, fl
     const float clamped = std::clamp(opacity, 0.0f, 1.0f);
     const uint32_t alpha = static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
     const uint32_t rgba = 0xFFFFFF00u | alpha;
+    if (layer_record_image(static_cast<uint32_t>(texture), x, y, w, h, rgba, frame, false))
+        return;
     (void)runtime().overlay.add_image(static_cast<uint32_t>(texture), x, y, w, h, rgba, frame);
 }
 
 VH_API void drawImageAdd(int texture, float x, float y, float w, float h, uint32_t tint)
 {
     if (texture <= 0)
+        return;
+    if (layer_record_image(static_cast<uint32_t>(texture), x, y, w, h, tint, -1, true))
         return;
     (void)runtime().overlay.add_image_additive(static_cast<uint32_t>(texture), x, y, w, h, tint, -1);
 }

@@ -334,6 +334,72 @@ void CompatOverlayState::end_mask() noexcept
     (void)push(std::move(cmd));
 }
 
+void CompatOverlayState::append_transformed(const std::vector<DrawCommand>& commands,
+                                            float ox, float oy, float sx, float sy) noexcept
+{
+    if (commands.empty() || !std::isfinite(ox) || !std::isfinite(oy) ||
+        !std::isfinite(sx) || !std::isfinite(sy) || sx <= 0.0f || sy <= 0.0f) {
+        return;
+    }
+    std::scoped_lock lock(mutex_);
+    for (const auto& src : commands) {
+        if (pending_.size() >= max_draw_commands)
+            break;
+        try {
+            DrawCommand cmd = src;
+            switch (cmd.kind) {
+            case CommandKind::rect:
+                cmd.x = ox + cmd.x * sx;
+                cmd.y = oy + cmd.y * sy;
+                cmd.w *= sx;
+                cmd.h *= sy;
+                break;
+            case CommandKind::text:
+                cmd.x = ox + cmd.x * sx;
+                cmd.y = oy + cmd.y * sy;
+                cmd.size_or_opacity *= sy;
+                break;
+            case CommandKind::image:
+            case CommandKind::image_additive:
+            case CommandKind::image_part:
+            case CommandKind::image_part_sdf: {
+                const auto it = std::find_if(textures_.begin(), textures_.end(),
+                                             [id = cmd.texture_id](const TextureRecord& rec) {
+                                                 return rec.id == id;
+                                             });
+                if (it == textures_.end())
+                    continue;
+                touch_memory_locked(it);
+                cmd.x = ox + cmd.x * sx;
+                cmd.y = oy + cmd.y * sy;
+                cmd.w *= sx;
+                cmd.h *= sy;
+                break;
+            }
+            case CommandKind::polygon:
+                for (std::size_t i = 0; i + 1u < cmd.points.size(); i += 2u) {
+                    cmd.points[i] = ox + cmd.points[i] * sx;
+                    cmd.points[i + 1u] = oy + cmd.points[i + 1u] * sy;
+                }
+                break;
+            case CommandKind::line:
+                for (std::size_t i = 0; i + 1u < cmd.points.size(); i += 2u) {
+                    cmd.points[i] = ox + cmd.points[i] * sx;
+                    cmd.points[i + 1u] = oy + cmd.points[i + 1u] * sy;
+                }
+                cmd.w *= sy;
+                break;
+            case CommandKind::mask_begin:
+            case CommandKind::mask_end:
+                // Per ViceHook spec: a mask's grid doesn't move with layerDraw offset.
+                break;
+            }
+            pending_.push_back(std::move(cmd));
+        } catch (...) {
+        }
+    }
+}
+
 uint32_t CompatOverlayState::register_texture(void* owner_module,
                                               const std::filesystem::path& base_dir,
                                               std::string_view utf8_path) noexcept

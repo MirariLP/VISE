@@ -25,8 +25,10 @@ typedef short SHORT;
 #endif
 
 #ifdef __cplusplus
+#  include <cstddef>
 #  include <cstdint>
 #else
+#  include <stddef.h>
 #  include <stdint.h>
 #  include <stdbool.h>
 #endif
@@ -122,6 +124,12 @@ VH_API void preloadTextures(const int* ids, int n);
 /* Frees a texture's decoded pixels; it is decoded again if drawn later. */
 VH_API void releaseTexture(int texture);
 
+/* Cached overlay layers (0.21.0) */
+VH_API int layerBegin(int layer);
+VH_API void layerEnd(void);
+VH_API void layerDraw(int layer, float dx, float dy);
+VH_API void layerFree(int layer);
+
 /* World spawning and weapon helpers */
 VH_API BOOL spawnObject(uint64_t modelKey, Vector3 pos, Object* out);
 VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle* out);
@@ -181,6 +189,81 @@ typedef struct VhPhoneReminder {
     int kind;
 } VhPhoneReminder;
 VH_API int phoneReminders(VhPhoneReminder* out, int cap);
+
+/* Phone home, screen overlay and text message store (0.24.0 - 0.29.2) */
+#define VH_PHONE_TILE_BADGE 1
+VH_API int phoneHomeApps(uint32_t* out, int cap);
+VH_API int phoneHomeStatus(uint32_t* ids, uint32_t* flags, int cap);
+VH_API int phoneHomeGeneration(void);
+VH_API uint32_t phoneFocusedApp(void);
+VH_API BOOL phoneScreenShow(int layer);
+VH_API BOOL phoneScreenOpen(void);
+
+typedef struct VhPhoneThread {
+    uint32_t thread;
+    int messages;
+    uint32_t newest;
+    int unread;
+} VhPhoneThread;
+VH_API int phoneThreads(VhPhoneThread* out, int cap);
+VH_API int phoneMessages(uint32_t thread, uint32_t* out, int cap);
+VH_API int phoneMessageState(uint32_t message);
+
+/* Radio stations (0.24.0) */
+VH_API uint32_t radioStationAdd(const char* id, const char* name, const wchar_t* folder);
+VH_API BOOL radioStationRemove(uint32_t station);
+VH_API BOOL radioStationIcon(uint32_t station, uint64_t icon);
+VH_API BOOL radioStationTune(uint32_t station);
+VH_API uint32_t radioStationNow(void);
+
+/* Ped bone translation and scale overrides (0.28.1) */
+VH_API BOOL pedBoneTransformSet(Ped ped, int boneTag,
+                                float tx, float ty, float tz,
+                                float sx, float sy, float sz);
+VH_API void pedBoneTransformClear(Ped ped, int boneTag);
+
+/* Pause menu rows, alerts and Settings rows (0.28.1 - 0.29.2) */
+typedef void (*VhPauseRowFn)(int id, void* ctx);
+typedef struct VhPauseRowInfo {
+    int ready, inList, focused, opened, pageOpen;
+} VhPauseRowInfo;
+VH_API int pauseRowAdd(const char* label, const char* text, VhPauseRowFn fn, void* ctx);
+VH_API BOOL pauseRowRemove(int id);
+VH_API BOOL pauseRowInfo(int id, VhPauseRowInfo* out);
+VH_API BOOL pauseRowPass(int id, BOOL pass);
+
+VH_API int alertOpen(const char* heading, const char* body, const char* buttons);
+VH_API BOOL alertUpdate(int id, const char* heading, const char* body, const char* buttons);
+VH_API int alertPoll(int id);
+VH_API int alertState(int id);
+VH_API BOOL alertClose(int id);
+
+VH_API int settingsSectionAdd(const char* label);
+VH_API BOOL settingsSectionRemove(int id);
+typedef void (*VhSettingsRowFn)(int id, void* ctx);
+VH_API int settingsRowAdd(int section, const char* label, VhSettingsRowFn fn, void* ctx);
+VH_API BOOL settingsRowRemove(int id);
+
+/* Item info, prices, wardrobe and weapon wheel items (0.29.2) */
+VH_API BOOL itemInfoAdd(uint32_t newKey, uint32_t cloneKey);
+VH_API BOOL itemInfoRemove(uint32_t key);
+VH_API BOOL itemInfoHas(uint32_t key);
+VH_API BOOL itemPriceAdd(uint32_t item, uint32_t like);
+VH_API BOOL itemPriceRemove(uint32_t item);
+VH_API BOOL itemPriceHas(uint32_t item);
+VH_API int wardrobeItems(Ped ped, uint32_t* out, int cap);
+VH_API BOOL wheelItemAdd(uint32_t key);
+VH_API BOOL wheelItemRemove(uint32_t key);
+VH_API BOOL wheelItemHas(uint32_t key);
+
+/* Input ownership stack and shared entity ownership tags (0.21.0) */
+VH_API int inputOwnerPush(HMODULE module, const char* name, uint32_t block);
+VH_API BOOL inputOwnerPop(int id);
+VH_API BOOL inputOwnerIsTop(int id);
+VH_API int inputOwnerTop(char* name, int cap);
+VH_API BOOL entityOwnerSet(Entity entity, const char* owner);
+VH_API int entityOwnerGet(Entity entity, char* out, int cap);
+VH_API int entitiesOwnedBy(const char* owner, Entity* out, int cap);
 
 /* Plugin inventory and deferred reload */
 VH_API void pluginsReload(void);
