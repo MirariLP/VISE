@@ -218,6 +218,23 @@ def test_bridge_mod_upload_install_and_toggle(tmp_path: Path, make_runner) -> No
     assert toggled_asset["enabled"] is False
     assert (runner_dir / "mods" / "stream" / ".disabled" / "adder.zdr").is_file()
 
+    # Upload a Larp/mods/ ZIP containing bundled ViceHook.dll + README.md -> reports skipped_files
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Larp/mods/LeonidaFPV.asi", b"MZ-FPV")
+        zf.writestr("Larp/mods/LeonidaFPV.ini", "[fpv]\nfov=90\n")
+        zf.writestr("Larp/mods/ViceHook.dll", b"MZ-VH")
+        zf.writestr("README.md", "# Leonida FPV\n")
+    zip_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    up_zip = bridge.install_mod_upload("leonida-fpv.zip", zip_b64)
+    assert up_zip["ok"] is True
+    assert set(up_zip["installed"]) == {"plugins/LeonidaFPV.asi", "plugins/LeonidaFPV.ini"}
+    assert up_zip["skipped_count"] == 2
+    assert set(up_zip["skipped_files"]) == {"Larp/mods/ViceHook.dll", "README.md"}
+
 
 def test_launch_runner_prefers_play_cmd_seeds_bogdy_game_dir_and_catches_crash(
     tmp_path: Path, monkeypatch

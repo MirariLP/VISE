@@ -13,15 +13,25 @@ Layout rules follow ``docs/launcher-integration.md`` and ``scripts/vise-manage.p
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 import re
 import shutil
+import stat
+import zipfile
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from .models import AssetItem, MOD_PACKAGE_SCHEMA, ModToggleError, PluginItem, ScriptItem
+from .models import (
+    AssetItem,
+    MOD_PACKAGE_SCHEMA,
+    ModToggleError,
+    PluginItem,
+    ScriptItem,
+    ViseManagerError,
+)
 
 __all__ = [
     "list_plugins",
@@ -76,8 +86,108 @@ _CORE_PLUGIN_NAMES: frozenset[str] = frozenset(
     }
 )
 _PROTECTED_CORE_NAMES: frozenset[str] = frozenset(
-    {"xinput1_4.dll", "xinput1_4.dll.off", "vise_core.dll", "vicehook.dll", "vise.ini", "vise-bundle.json"}
+    {
+        "xinput1_4.dll",
+        "xinput1_4.dll.off",
+        "vise_core.dll",
+        "vicehook.dll",
+        "vise.ini",
+        "vise-bundle.json",
+        "sha256sums.txt",
+        "dinput8.dll",
+        "version.dll",
+        "winmm.dll",
+    }
 )
+_BLOCKED_EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".vbs",
+        ".vbe",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".msi",
+        ".msp",
+        ".scr",
+        ".com",
+        ".jar",
+        ".hta",
+        ".pif",
+    }
+)
+_SKIP_JUNK_DIRS: frozenset[str] = frozenset(
+    {"__macosx", ".git", ".github", ".vscode", ".vs", "__pycache__"}
+)
+_SKIP_EXACT_NAMES: frozenset[str] = frozenset(
+    {
+        ".ds_store",
+        "thumbs.db",
+        "desktop.ini",
+        "cmakelists.txt",
+        "makefile",
+        ".gitignore",
+        ".gitattributes",
+        ".editorconfig",
+        ".clang-format",
+        ".clang-tidy",
+        "manifest.json",
+    }
+)
+_SKIP_DOC_STEMS: frozenset[str] = frozenset(
+    {"readme", "license", "licence", "changelog", "notice", "authors", "copying", "credits"}
+)
+_SKIP_DOC_EXTS: frozenset[str] = frozenset({"", ".txt", ".md", ".markdown", ".rst", ".rtf"})
+_SKIP_DEV_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".md",
+        ".markdown",
+        ".rst",
+        ".py",
+        ".pyc",
+        ".pyo",
+        ".sh",
+        ".pdb",
+        ".map",
+        ".exp",
+        ".lib",
+        ".obj",
+        ".o",
+        ".a",
+        ".cpp",
+        ".cc",
+        ".cxx",
+        ".c",
+        ".h",
+        ".hpp",
+        ".hxx",
+        ".inl",
+        ".cs",
+        ".csproj",
+        ".sln",
+        ".vcxproj",
+        ".filters",
+        ".user",
+        ".cmake",
+        ".ilk",
+        ".iobj",
+        ".ipdb",
+        ".log",
+    }
+)
+_COMPANION_CONFIG_EXTENSIONS: frozenset[str] = frozenset(
+    {".ini", ".cfg", ".json", ".toml", ".xml", ".yaml", ".yml"}
+)
+_KNOWN_ROOTS: frozenset[str] = frozenset({"plugins", "scripts", "mods", "packages"})
+_LAUNCHER_WRAPPER_DIRS: frozenset[str] = frozenset(
+    {"larp", "vodka", "vicehook", "bin", "game", "root", "release", "dist"}
+)
+MAX_MOD_ARCHIVE_ENTRIES = 4096
+MAX_MOD_ARCHIVE_BYTES = 256 * 1024 * 1024  # 256 MiB ceiling for local archives
 DISABLED_DIR_NAME = ".disabled"
 PROXY_NAME = "xinput1_4.dll"
 PROXY_DISABLED_NAME = "xinput1_4.dll.off"
@@ -1339,29 +1449,109 @@ def set_proxy_enabled(runner_dir: Path, enabled: bool) -> bool:
     return is_proxy_enabled(runner_dir)
 
 
-def _validate_zip_rel(name: str) -> tuple[str, ...]:
+def _is_protected_runtime_name(filename: str) -> bool:
+    """True for VISE core runtime files and foreign ASI loaders."""
+    low = filename.lower()
+    if low in _PROTECTED_CORE_NAMES:
+        return True
+    if low.startswith("scripthook") and low.endswith(".dll"):
+        return True
+    return False
+
+
+def _is_blocked_executable_name(filename: str) -> bool:
+    """True for dangerous executable / script extensions refused everywhere."""
+    return Path(filename.lower()).suffix in _BLOCKED_EXECUTABLE_EXTENSIONS
+
+
+def _is_doc_filename(filename: str) -> bool:
+    """True for README/LICENSE/CHANGELOG/NOTICE/AUTHORS documentation files."""
+    low = filename.lower()
+    p = Path(low)
+    ext = p.suffix
+    if ext not in _SKIP_DOC_EXTS:
+        return False
+    stem = p.stem if ext else low
+    for prefix in _SKIP_DOC_STEMS:
+        if stem == prefix or stem.startswith((f"{prefix}-", f"{prefix}_", f"{prefix}.")):
+            return True
+    return False
+
+
+def _is_always_skipped_entry(parts: tuple[str, ...]) -> bool:
+    """True for OS junk, VCS files, docs, source files, and build artifacts at any depth."""
+    for seg in parts[:-1]:
+        if seg.lower() in _SKIP_JUNK_DIRS:
+            return True
+    leaf = parts[-1]
+    low = leaf.lower()
+    if low.startswith("._") or low in _SKIP_EXACT_NAMES:
+        return True
+    if _is_doc_filename(leaf):
+        return True
+    if Path(low).suffix in _SKIP_DEV_EXTENSIONS:
+        return True
+    return False
+
+
+def _validate_zip_rel(
+    name: str,
+    *,
+    error_cls: type[ViseManagerError] = ModToggleError,
+) -> tuple[str, ...]:
     if not name or "\x00" in name or "\\" in name or name.startswith("/"):
-        raise ModToggleError(f"Unsafe archive entry: {name!r}")
+        raise error_cls(f"Unsafe archive entry: {name!r}")
     if len(name) >= 2 and name[1] == ":" and name[0].isalpha():
-        raise ModToggleError(f"Unsafe archive entry (drive letter): {name!r}")
+        raise error_cls(f"Unsafe archive entry (drive letter): {name!r}")
     parts: list[str] = []
     for part in name.split("/"):
         if part in ("", "."):
             continue
         if part == ".." or ":" in part:
-            raise ModToggleError(f"Unsafe archive entry (traversal): {name!r}")
+            raise error_cls(f"Unsafe archive entry (traversal): {name!r}")
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
-            raise ModToggleError(f"Unsafe archive entry (control char): {name!r}")
+            raise error_cls(f"Unsafe archive entry (control char): {name!r}")
         parts.append(part)
     if not parts:
-        raise ModToggleError(f"Unsafe archive entry: {name!r}")
+        raise error_cls(f"Unsafe archive entry: {name!r}")
     return tuple(parts)
 
 
-def _route_single_mod_name(filename: str) -> Path | None:
+def _validate_archive_parts(
+    name: str,
+    *,
+    error_cls: type[ViseManagerError] = ModToggleError,
+) -> tuple[str, ...]:
+    """Validate an archive or ledger path segment-by-segment for Windows/POSIX safety."""
+    parts = _validate_zip_rel(name, error_cls=error_cls)
+    for part in parts:
+        stem = part.split(".", 1)[0].lower()
+        reserved = (
+            os.path.isreserved(part)
+            if hasattr(os.path, "isreserved")
+            else PureWindowsPath(part).is_reserved()
+        )
+        if (
+            part.endswith((" ", "."))
+            or reserved
+            or part.lower() in _WINDOWS_RESERVED_NAMES
+            or stem in _WINDOWS_RESERVED_NAMES
+            or re.search(r'[<>?"*|~]', part)
+        ):
+            raise error_cls(f"Unsafe package path: {name}")
+    return parts
+
+
+def _route_single_mod_name(
+    filename: str,
+    *,
+    error_cls: type[ViseManagerError] = ModToggleError,
+) -> Path | None:
     low = filename.lower()
-    if low in _PROTECTED_CORE_NAMES:
-        raise ModToggleError(f"Refusing to overwrite protected VISE runtime file: {filename}")
+    if _is_protected_runtime_name(filename):
+        raise error_cls(f"Refusing to overwrite protected VISE runtime file: {filename}")
+    if _is_blocked_executable_name(filename):
+        raise error_cls(f"Blocked executable file is not allowed: {filename}")
     if low.endswith(".asi"):
         return Path("plugins") / filename
     if low.endswith(".luau"):
@@ -1376,23 +1566,610 @@ def _route_single_mod_name(filename: str) -> Path | None:
     return None
 
 
+def _validate_routed_dest(
+    dest: str,
+    *,
+    allow_disabled: bool = False,
+    error_cls: type[ViseManagerError] = ModToggleError,
+) -> Path:
+    """Validate a canonical runner-relative destination path."""
+    parts = _validate_archive_parts(dest, error_cls=error_cls)
+    leaf = parts[-1]
+    if _is_protected_runtime_name(leaf):
+        raise error_cls(f"Protected runtime file is not allowed: {dest}")
+    if _is_blocked_executable_name(leaf):
+        raise error_cls(f"Blocked executable file is not allowed: {dest}")
+    if not allow_disabled and any(p.lower() == DISABLED_DIR_NAME for p in parts):
+        raise error_cls(f"Packages cannot manage disabled files directly: {dest}")
+    if len(parts) < 2:
+        raise error_cls(f"Unsupported mod destination: {dest}")
+    top = parts[0]
+    if top in ("plugins", "scripts", "mods"):
+        return Path(*parts)
+    if top == "packages" and len(parts) >= 3:
+        if parts[1] == DISABLED_DIR_NAME:
+            if allow_disabled and len(parts) >= 4 and _is_valid_package_id(parts[2]):
+                return Path(*parts)
+            raise error_cls(f"Unsupported mod destination: {dest}")
+        if _is_valid_package_id(parts[1]):
+            return Path(*parts)
+    raise error_cls(f"Unsupported mod destination: {dest}")
+
+
+@dataclass(frozen=True)
+class PlannedModEntry:
+    """One destination file produced by ``plan_mod_archive``."""
+
+    dest: str
+    info: zipfile.ZipInfo | None = None
+    content: bytes | None = None
+    is_metadata_only: bool = False
+
+
+@dataclass
+class ModArchivePlan:
+    """Validated destination plan and skipped non-runtime files for a mod ZIP."""
+
+    entries: list[PlannedModEntry]
+    skipped_files: list[str]
+    skipped_protected: list[str]
+
+
+def _strip_leading_dir(parts: tuple[str, ...], dirname: str) -> tuple[str, ...]:
+    if len(parts) >= 2 and parts[0].lower() == dirname:
+        return parts[1:]
+    return parts
+
+
+def _stream_subpath(parts: tuple[str, ...]) -> Path:
+    """Preserve an immediate ``addon/`` parent directory for streamed assets."""
+    clean = _strip_leading_dir(parts, "stream")
+    if len(clean) >= 2 and clean[-2].lower() == "addon":
+        return Path("addon") / clean[-1]
+    return Path(*clean)
+
+
+def _is_direct_mod_file(filename: str) -> bool:
+    low = filename.lower()
+    if low.endswith((".asi", ".luau", ".dgtex", ".vpatch.json")):
+        return True
+    return Path(low).suffix in STREAM_EXTENSIONS
+
+
+def plan_mod_archive(
+    archive: zipfile.ZipFile,
+    archive_name: str,
+    *,
+    max_entries: int = MAX_MOD_ARCHIVE_ENTRIES,
+    max_bytes: int = MAX_MOD_ARCHIVE_BYTES,
+    error_cls: type[ViseManagerError] = ModToggleError,
+) -> ModArchivePlan:
+    """Inspect a mod ZIP archive and build a validated runner-relative install plan.
+
+    Shared between local installs (``install_mod_file``) and Hub installs
+    (``hub.install``) so both handle all real-world mod layouts identically:
+    1. Unified VISE package (``vise.mod.json`` / ``vise-package.json`` or ``packages/<id>/``)
+    2. Standard VISE structured archive (``plugins/``, ``scripts/``, ``mods/``, ``packages/``)
+       with smart ViceHook ``mods/*.asi`` (+ same-stem config) -> ``plugins/`` migration
+    3. Launcher wrapper folders (``Larp/mods/...``, ``VODKA/mods/...``, ``ViceHook/mods/...``,
+       or any single outer directory)
+    4. XML preset packs (``preset.json`` -> ``mods/patches/<slug>/``)
+    5. Flat / loose-file archives (``.asi`` + companion configs/subfolders -> ``plugins/``,
+       ``.luau`` + ``lib/``/assets, multi-file stream/texture/patch grouping)
+    """
+    raw_infos = archive.infolist()
+    if len(raw_infos) > max_entries or sum(e.file_size for e in raw_infos) > max_bytes:
+        raise error_cls("Archive exceeds installation limits.")
+
+    skipped_files: list[str] = []
+    skipped_protected: list[str] = []
+    kept: list[tuple[zipfile.ZipInfo, str, tuple[str, ...]]] = []
+
+    # Step 1: Hard security scan + universal skip rules (docs, dev files, OS junk, protected core).
+    for info in raw_infos:
+        orig = info.orig_filename
+        parts = _validate_archive_parts(orig, error_cls=error_cls)
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if stat.S_ISLNK(mode):
+            raise error_cls(f"Archive links are unsupported: {orig!r}")
+        if any(p.lower() == DISABLED_DIR_NAME for p in parts):
+            raise error_cls("Packages cannot manage disabled files directly.")
+        if info.is_dir() or orig.endswith("/"):
+            continue
+        leaf = parts[-1]
+        if _is_blocked_executable_name(leaf):
+            raise error_cls(f"Blocked executable file is not allowed in mod archive: {orig}")
+        orig_posix = "/".join(parts)
+        if _is_protected_runtime_name(leaf):
+            skipped_files.append(orig_posix)
+            skipped_protected.append(orig_posix)
+            continue
+        if _is_always_skipped_entry(parts):
+            skipped_files.append(orig_posix)
+            continue
+        kept.append((info, orig_posix, parts))
+
+    # Step 2: Strip wrapper directories (single outer dir, Larp/, VODKA/, ViceHook/, etc.)
+    # while skipping stray root-level .txt documentation files at each unwrapped level.
+    preserved_outer = _KNOWN_ROOTS | _PACKAGE_ASSET_DIRS | {"addon"}
+    logical = list(kept)
+    wrapper_name: str | None = None
+
+    while logical:
+        # Root-level .txt files are never runtime files at the runner/package root.
+        next_logical: list[tuple[zipfile.ZipInfo, str, tuple[str, ...]]] = []
+        dropped_txt = False
+        for item in logical:
+            _info, orig_posix, parts = item
+            if len(parts) == 1 and parts[0].lower().endswith(".txt"):
+                skipped_files.append(orig_posix)
+                dropped_txt = True
+            else:
+                next_logical.append(item)
+        logical = next_logical
+        if not logical:
+            break
+
+        tops = {parts[0] for _info, _orig, parts in logical}
+        if len(tops) == 1 and all(len(parts) > 1 for _info, _orig, parts in logical):
+            top = next(iter(tops))
+            if top.lower() not in preserved_outer:
+                if wrapper_name is None and top.lower() not in _LAUNCHER_WRAPPER_DIRS:
+                    wrapper_name = top
+                logical = [(info, orig_posix, parts[1:]) for info, orig_posix, parts in logical]
+                continue
+
+        # Handle launcher wrapper folder (e.g. Larp/mods/Foo.asi) alongside stray root non-mod files.
+        top_files_now = {parts[0].lower() for _info, _orig, parts in logical if len(parts) == 1}
+        top_dirs_now = {parts[0].lower() for _info, _orig, parts in logical if len(parts) > 1}
+        if (
+            not (top_dirs_now & _KNOWN_ROOTS)
+            and "vise.mod.json" not in top_files_now
+            and "vise-package.json" not in top_files_now
+            and "preset.json" not in top_files_now
+        ):
+            launcher_candidates = [
+                d
+                for d in top_dirs_now
+                if d in _LAUNCHER_WRAPPER_DIRS
+                and any(
+                    len(parts) >= 2
+                    and parts[0].lower() == d
+                    and (
+                        (len(parts) > 2 and parts[1].lower() in _KNOWN_ROOTS)
+                        or (len(parts) == 2 and parts[1].lower() in ("vise.mod.json", "vise-package.json"))
+                    )
+                    for _info, _orig, parts in logical
+                )
+            ]
+            if len(launcher_candidates) == 1:
+                wrap_dir = launcher_candidates[0]
+                outside = [item for item in logical if item[2][0].lower() != wrap_dir]
+                if not any(_is_direct_mod_file(parts[-1]) for _info, _orig, parts in outside):
+                    for _info, orig_posix, _parts in outside:
+                        skipped_files.append(orig_posix)
+                    logical = [
+                        (info, orig_posix, parts[1:])
+                        for info, orig_posix, parts in logical
+                        if parts[0].lower() == wrap_dir
+                    ]
+                    continue
+
+        if not dropped_txt:
+            break
+
+    top_files = {parts[0].lower() for _info, _orig, parts in logical if len(parts) == 1}
+    top_dirs = {parts[0].lower() for _info, _orig, parts in logical if len(parts) > 1}
+    archive_stem = Path(archive_name).stem
+    slug = _sanitize_package_id(archive_stem, replace_sep="-", fallback="mod")
+
+    planned: list[PlannedModEntry] = []
+
+    def add_entry(
+        dest_path: Path | str,
+        info: zipfile.ZipInfo | None = None,
+        *,
+        content: bytes | None = None,
+        is_metadata_only: bool = False,
+    ) -> None:
+        dest_str = dest_path.as_posix() if isinstance(dest_path, Path) else str(dest_path)
+        _validate_routed_dest(dest_str, allow_disabled=False, error_cls=error_cls)
+        planned.append(
+            PlannedModEntry(
+                dest=dest_str,
+                info=info,
+                content=content,
+                is_metadata_only=is_metadata_only,
+            )
+        )
+
+    # Step 3: Layout detection and routing.
+    if "vise.mod.json" in top_files or "vise-package.json" in top_files:
+        # Layout 1: Unified VISE Package with manifest at logical root.
+        fallback_id = _sanitize_package_id(
+            wrapper_name or archive_stem,
+            replace_sep="-",
+            fallback="mod",
+        )
+        pkg_id = fallback_id
+        for info, _orig, parts in logical:
+            if len(parts) == 1 and parts[0].lower() in ("vise.mod.json", "vise-package.json"):
+                try:
+                    meta = json.loads(archive.read(info).decode("utf-8-sig"))
+                    raw_id = meta.get("id") if isinstance(meta, dict) else None
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        pkg_id = _sanitize_package_id(raw_id, fallback=fallback_id)
+                except (OSError, ValueError, UnicodeDecodeError):
+                    pass
+                break
+        for info, _orig, parts in logical:
+            is_meta = len(parts) == 1 and parts[0].lower() in ("vise.mod.json", "vise-package.json")
+            add_entry(Path("packages") / pkg_id / Path(*parts), info, is_metadata_only=is_meta)
+
+    elif "preset.json" in top_files:
+        # Layout 4: XML Preset Pack -> mods/patches/<slug>/**
+        for info, _orig, parts in logical:
+            is_meta = len(parts) == 1 and parts[0].lower() == "preset.json"
+            add_entry(Path("mods") / "patches" / slug / Path(*parts), info, is_metadata_only=is_meta)
+
+    elif top_dirs & _KNOWN_ROOTS:
+        # Layout 2: Standard VISE structured archive (plugins/, scripts/, mods/, packages/)
+        # with automatic ViceHook mods/*.asi (+ same-stem config) -> plugins/ migration.
+        mods_asi_stems = {
+            Path(parts[1]).stem.lower()
+            for _info, _orig, parts in logical
+            if len(parts) == 2
+            and parts[0].lower() == "mods"
+            and parts[1].lower().endswith(".asi")
+        }
+        root_asi_present = any(
+            len(parts) == 1 and parts[0].lower().endswith(".asi")
+            for _info, _orig, parts in logical
+        )
+        for info, orig_posix, parts in logical:
+            first = parts[0].lower()
+            if len(parts) >= 2 and first in ("plugins", "scripts"):
+                add_entry(Path(first, *parts[1:]), info)
+            elif len(parts) >= 2 and first == "mods":
+                if len(parts) == 2 and parts[1].lower().endswith(".asi"):
+                    add_entry(Path("plugins") / parts[1], info)
+                elif (
+                    len(parts) == 2
+                    and Path(parts[1]).stem.lower() in mods_asi_stems
+                    and Path(parts[1].lower()).suffix in _COMPANION_CONFIG_EXTENSIONS
+                ):
+                    add_entry(Path("plugins") / parts[1], info)
+                else:
+                    sub = parts[1].lower() if parts[1].lower() in ("stream", "textures", "patches") else parts[1]
+                    add_entry(Path("mods", sub, *parts[2:]), info)
+            elif len(parts) >= 3 and first == "packages":
+                is_meta = len(parts) == 3 and parts[2].lower() in ("vise.mod.json", "vise-package.json")
+                add_entry(Path("packages", *parts[1:]), info, is_metadata_only=is_meta)
+            elif len(parts) == 1:
+                routed = _route_single_mod_name(parts[0], error_cls=error_cls)
+                if routed is not None:
+                    add_entry(routed, info)
+                elif root_asi_present and Path(parts[0].lower()).suffix in _COMPANION_CONFIG_EXTENSIONS:
+                    add_entry(Path("plugins") / parts[0], info)
+                else:
+                    skipped_files.append(orig_posix)
+            elif len(parts) >= 2 and first in ("stream", "textures", "patches"):
+                add_entry(Path("mods", first, *parts[1:]), info)
+            elif len(parts) >= 3 and first == "overrides":
+                add_entry(Path("mods", *parts[1:]), info)
+            else:
+                skipped_files.append(orig_posix)
+
+    else:
+        # Layout 5 (and auto-wrapped asset/script packages): Flat / Loose-file archives.
+        asi_entries = [
+            item for item in logical if item[2][-1].lower().endswith(".asi")
+        ]
+        luau_entries = [
+            item for item in logical if item[2][-1].lower().endswith(".luau")
+        ]
+        stream_entries = [
+            item for item in logical if Path(item[2][-1].lower()).suffix in STREAM_EXTENSIONS
+        ]
+        tex_entries = [
+            item for item in logical if item[2][-1].lower().endswith(TEXTURE_EXTENSIONS)
+        ]
+        patch_entries = [
+            item for item in logical if item[2][-1].lower().endswith(".vpatch.json")
+        ]
+        has_asi = bool(asi_entries)
+        has_luau = bool(luau_entries)
+        asset_type_count = sum(bool(b) for b in (stream_entries, tex_entries, patch_entries))
+
+        if (not has_asi and (top_dirs & _PACKAGE_ASSET_DIRS)) or (
+            not has_asi and not has_luau and asset_type_count >= 2
+        ):
+            # Auto-wrapped asset package -> packages/<slug>/ with generated vise.mod.json
+            pkg_slug = slug
+            title = _humanize_title(archive_stem, pkg_slug)
+            manifest: dict[str, Any] = {
+                "schema": MOD_PACKAGE_SCHEMA,
+                "id": pkg_slug,
+                "name": title,
+                "version": "1.0.0",
+            }
+            root_luaus = [parts[0] for _i, _o, parts in luau_entries if len(parts) == 1]
+            if root_luaus:
+                preferred = next(
+                    (n for n in root_luaus if n.lower() in ("main.luau", "init.luau")),
+                    root_luaus[0],
+                )
+                manifest["entry"] = f"scripts/{preferred}"
+            manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8") + b"\n"
+            pkg_base = Path("packages") / pkg_slug
+            add_entry(pkg_base / "vise.mod.json", content=manifest_bytes, is_metadata_only=True)
+
+            if top_dirs & _PACKAGE_ASSET_DIRS:
+                for info, _orig, parts in logical:
+                    if len(parts) > 1 and parts[0].lower() in (_PACKAGE_ASSET_DIRS | {"assets"}):
+                        first = parts[0].lower()
+                        add_entry(pkg_base / first / Path(*parts[1:]), info)
+                    else:
+                        low = parts[-1].lower()
+                        ext = Path(low).suffix
+                        if low.endswith(TEXTURE_EXTENSIONS):
+                            add_entry(pkg_base / "textures" / parts[-1], info)
+                        elif low.endswith(".vpatch.json"):
+                            add_entry(pkg_base / "patches" / Path(*parts), info)
+                        elif ext in STREAM_EXTENSIONS:
+                            add_entry(pkg_base / "stream" / _stream_subpath(parts), info)
+                        elif low.endswith(".luau"):
+                            add_entry(pkg_base / "scripts" / Path(*parts), info)
+                        else:
+                            add_entry(pkg_base / Path(*parts), info)
+            else:
+                handled_ids: set[int] = set()
+                for info, _orig, parts in stream_entries:
+                    add_entry(pkg_base / "stream" / _stream_subpath(parts), info)
+                    handled_ids.add(id(info))
+                for info, _orig, parts in tex_entries:
+                    add_entry(pkg_base / "textures" / Path(*parts), info)
+                    handled_ids.add(id(info))
+                for info, _orig, parts in patch_entries:
+                    add_entry(pkg_base / "patches" / Path(*parts), info)
+                    handled_ids.add(id(info))
+                for info, orig_posix, _parts in logical:
+                    if id(info) not in handled_ids:
+                        skipped_files.append(orig_posix)
+
+        elif has_asi:
+            # Flat .asi plugin archive (with optional .ini/.cfg/.json configs, companion folders,
+            # and any accompanying scripts/stream/texture/patch files).
+            handled_ids = set()
+            if len(stream_entries) >= 2:
+                for info, _orig, parts in stream_entries:
+                    add_entry(Path("mods") / "stream" / slug / _stream_subpath(parts), info)
+                    handled_ids.add(id(info))
+            elif len(stream_entries) == 1:
+                info, _orig, parts = stream_entries[0]
+                add_entry(Path("mods") / "stream" / _stream_subpath(parts), info)
+                handled_ids.add(id(info))
+
+            if len(tex_entries) >= 2:
+                for info, _orig, parts in tex_entries:
+                    add_entry(
+                        Path("mods") / "textures" / slug / Path(*_strip_leading_dir(parts, "textures")),
+                        info,
+                    )
+                    handled_ids.add(id(info))
+            elif len(tex_entries) == 1:
+                info, _orig, parts = tex_entries[0]
+                add_entry(Path("mods") / "textures" / parts[-1], info)
+                handled_ids.add(id(info))
+
+            if len(patch_entries) >= 2:
+                for info, _orig, parts in patch_entries:
+                    add_entry(
+                        Path("mods") / "patches" / slug / Path(*_strip_leading_dir(parts, "patches")),
+                        info,
+                    )
+                    handled_ids.add(id(info))
+            elif len(patch_entries) == 1:
+                info, _orig, parts = patch_entries[0]
+                add_entry(Path("mods") / "patches" / parts[-1], info)
+                handled_ids.add(id(info))
+
+            for info, _orig, parts in logical:
+                if id(info) in handled_ids:
+                    continue
+                low = parts[-1].lower()
+                if low.endswith(".luau"):
+                    add_entry(Path("scripts") / Path(*parts), info)
+                elif low.endswith(".asi"):
+                    add_entry(Path("plugins") / parts[-1], info)
+                else:
+                    # Companion .ini, .cfg, .json, .png, .ttf, locales/**, themes/**, etc.
+                    add_entry(Path("plugins") / Path(*parts), info)
+
+        elif has_luau:
+            # Flat .luau script archive (optionally with lib/ or companion configs/assets).
+            root_luaus = [parts[0] for _i, _o, parts in luau_entries if len(parts) == 1]
+            non_luau_companions = [
+                item
+                for item in logical
+                if not item[2][-1].lower().endswith(".luau")
+                and Path(item[2][-1].lower()).suffix not in STREAM_EXTENSIONS
+                and not item[2][-1].lower().endswith(TEXTURE_EXTENSIONS)
+                and not item[2][-1].lower().endswith(".vpatch.json")
+            ]
+            single_entry = (
+                next((n for n in root_luaus if n.lower() in ("main.luau", "init.luau")), None)
+                or (root_luaus[0] if len(root_luaus) == 1 else None)
+            )
+            if non_luau_companions and single_entry is not None:
+                # Wrap into a self-contained VISE package so assets/configs stay cleanly scoped.
+                pkg_slug = slug
+                title = _humanize_title(archive_stem, pkg_slug)
+                manifest_bytes = (
+                    json.dumps(
+                        {
+                            "schema": MOD_PACKAGE_SCHEMA,
+                            "id": pkg_slug,
+                            "name": title,
+                            "version": "1.0.0",
+                            "entry": f"scripts/{single_entry}",
+                        },
+                        indent=2,
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                pkg_base = Path("packages") / pkg_slug
+                add_entry(pkg_base / "vise.mod.json", content=manifest_bytes, is_metadata_only=True)
+                for info, _orig, parts in logical:
+                    low = parts[-1].lower()
+                    ext = Path(low).suffix
+                    if low.endswith(".luau"):
+                        add_entry(pkg_base / "scripts" / Path(*parts), info)
+                    elif ext in STREAM_EXTENSIONS:
+                        add_entry(pkg_base / "stream" / _stream_subpath(parts), info)
+                    elif low.endswith(TEXTURE_EXTENSIONS):
+                        add_entry(pkg_base / "textures" / parts[-1], info)
+                    elif low.endswith(".vpatch.json"):
+                        add_entry(pkg_base / "patches" / Path(*parts), info)
+                    else:
+                        add_entry(pkg_base / Path(*parts), info)
+            else:
+                handled_ids = set()
+                if len(stream_entries) >= 2:
+                    for info, _orig, parts in stream_entries:
+                        add_entry(Path("mods") / "stream" / slug / _stream_subpath(parts), info)
+                        handled_ids.add(id(info))
+                elif len(stream_entries) == 1:
+                    info, _orig, parts = stream_entries[0]
+                    add_entry(Path("mods") / "stream" / _stream_subpath(parts), info)
+                    handled_ids.add(id(info))
+
+                if len(tex_entries) >= 2:
+                    for info, _orig, parts in tex_entries:
+                        add_entry(
+                            Path("mods") / "textures" / slug / Path(*_strip_leading_dir(parts, "textures")),
+                            info,
+                        )
+                        handled_ids.add(id(info))
+                elif len(tex_entries) == 1:
+                    info, _orig, parts = tex_entries[0]
+                    add_entry(Path("mods") / "textures" / parts[-1], info)
+                    handled_ids.add(id(info))
+
+                if len(patch_entries) >= 2:
+                    for info, _orig, parts in patch_entries:
+                        add_entry(
+                            Path("mods") / "patches" / slug / Path(*_strip_leading_dir(parts, "patches")),
+                            info,
+                        )
+                        handled_ids.add(id(info))
+                elif len(patch_entries) == 1:
+                    info, _orig, parts = patch_entries[0]
+                    add_entry(Path("mods") / "patches" / parts[-1], info)
+                    handled_ids.add(id(info))
+
+                for info, _orig, parts in logical:
+                    if id(info) in handled_ids:
+                        continue
+                    add_entry(Path("scripts") / Path(*parts), info)
+
+        else:
+            # Pure stream / texture / patch loose-file archive.
+            handled_ids = set()
+            if len(stream_entries) >= 2:
+                for info, _orig, parts in stream_entries:
+                    add_entry(Path("mods") / "stream" / slug / _stream_subpath(parts), info)
+                    handled_ids.add(id(info))
+            elif len(stream_entries) == 1:
+                info, _orig, parts = stream_entries[0]
+                if len(parts) == 1:
+                    add_entry(Path("mods") / "stream" / parts[0], info)
+                    handled_ids.add(id(info))
+                elif len(parts) >= 2 and parts[-2].lower() == "addon":
+                    add_entry(Path("mods") / "stream" / "addon" / parts[-1], info)
+                    handled_ids.add(id(info))
+                else:
+                    add_entry(Path("mods") / "stream" / parts[-1], info)
+                    handled_ids.add(id(info))
+
+            if len(tex_entries) >= 2:
+                for info, _orig, parts in tex_entries:
+                    add_entry(
+                        Path("mods") / "textures" / slug / Path(*_strip_leading_dir(parts, "textures")),
+                        info,
+                    )
+                    handled_ids.add(id(info))
+            elif len(tex_entries) == 1:
+                info, _orig, parts = tex_entries[0]
+                add_entry(Path("mods") / "textures" / parts[-1], info)
+                handled_ids.add(id(info))
+
+            if len(patch_entries) >= 2:
+                for info, _orig, parts in patch_entries:
+                    add_entry(
+                        Path("mods") / "patches" / slug / Path(*_strip_leading_dir(parts, "patches")),
+                        info,
+                    )
+                    handled_ids.add(id(info))
+            elif len(patch_entries) == 1:
+                info, _orig, parts = patch_entries[0]
+                add_entry(Path("mods") / "patches" / parts[-1], info)
+                handled_ids.add(id(info))
+
+            for info, orig_posix, _parts in logical:
+                if id(info) not in handled_ids:
+                    skipped_files.append(orig_posix)
+
+    # Step 4: Verify at least one real mod payload remains and destinations are unique.
+    has_real_mod_file = any(not entry.is_metadata_only for entry in planned)
+    if not planned or not has_real_mod_file:
+        if skipped_protected:
+            listed = ", ".join(skipped_protected[:5])
+            raise error_cls(
+                f"Refusing to install archive containing only protected runtime file(s): {listed}"
+            )
+        if skipped_files:
+            preview = ", ".join(skipped_files[:5])
+            raise error_cls(
+                f"No installable mod files found in '{archive_name}' "
+                f"(skipped {len(skipped_files)} non-runtime file(s): {preview})."
+            )
+        raise error_cls(
+            f"No supported mod files found in '{archive_name}' "
+            "(expected .asi, .luau, .dgtex, .vpatch.json, preset.json, vise.mod.json, or plugins/scripts/mods/packages)."
+        )
+
+    seen_dests: set[str] = set()
+    for entry in planned:
+        key = entry.dest.casefold()
+        if key in seen_dests:
+            raise error_cls(f"Duplicate destination in archive '{archive_name}': {entry.dest}")
+        seen_dests.add(key)
+
+    return ModArchivePlan(
+        entries=planned,
+        skipped_files=skipped_files,
+        skipped_protected=skipped_protected,
+    )
+
+
 def install_mod_file(
     runner_dir: Path,
     source: str | Path,
     *,
     overwrite: bool = False,
+    skipped_out: list[str] | None = None,
 ) -> list[str]:
     """Install a single mod file or ``.zip`` archive into ``runner_dir``.
 
     Routes ``.asi`` -> ``plugins/``, ``.luau`` -> ``scripts/``, ``.dgtex`` ->
     ``mods/textures/``, ``.vpatch.json`` -> ``mods/patches/``, RAGE streaming
-    assets -> ``mods/stream/``, and ``.zip`` archives by inspecting their layout
-    (VISE mod package, XML preset pack, structured ``plugins/``/``scripts/``/``mods/``,
-    or flat mod files). Refuses path traversal, symlinks, and core runtime overwrites.
+    assets -> ``mods/stream/``, and ``.zip`` archives via the shared
+    ``plan_mod_archive`` layout engine (VISE packages, structured folders,
+    ViceHook ``mods/*.asi`` migration, launcher wrappers, XML preset packs,
+    and flat plugin/script/asset archives). Refuses path traversal, symlinks,
+    blocked executables, and core runtime overwrites.
     """
-    import stat
-    import zipfile
-
     root = Path(runner_dir)
     if not root.is_dir():
         raise ModToggleError(f"Runner directory does not exist: {root}")
@@ -1407,200 +2184,39 @@ def install_mod_file(
         except (zipfile.BadZipFile, OSError, ValueError) as exc:
             raise ModToggleError(f"Invalid mod archive '{src.name}': {exc}") from exc
 
-        planned: list[tuple[Path, bytes]] = []
         with archive:
-            entries: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
-            for info in archive.infolist():
-                parts = _validate_zip_rel(info.filename)
-                mode = (info.external_attr >> 16) & 0xFFFF
-                if stat.S_ISLNK(mode):
-                    raise ModToggleError(f"Unsafe symlink in mod archive: {info.filename!r}")
-                if info.is_dir() or info.filename.endswith("/"):
-                    continue
-                entries.append((info, parts))
-
-            if not entries:
-                raise ModToggleError(f"Mod archive '{src.name}' contains no files.")
-
-            tops = {parts[0] for _info, parts in entries}
-            known_roots = {"plugins", "scripts", "mods", "packages"}
-            preserved_roots = known_roots | _PACKAGE_ASSET_DIRS | {"addon"}
-            strip = (
-                1
-                if len(tops) == 1
-                and next(iter(tops)).lower() not in preserved_roots
-                and all(len(parts) > 1 for _info, parts in entries)
-                else 0
-            )
-            logical_entries = [(info, parts[strip:]) for info, parts in entries]
-            for _info, parts in logical_entries:
-                if parts[-1].lower() in _PROTECTED_CORE_NAMES:
-                    raise ModToggleError(f"Refusing to overwrite protected file: {parts[-1]}")
-            top_files = {parts[0].lower() for _info, parts in logical_entries if len(parts) == 1}
-            top_dirs = {parts[0].lower() for _info, parts in logical_entries if len(parts) > 1}
-            slug = _sanitize_package_id(src.stem, replace_sep="-", fallback="mod")
-
-            if "vise-package.json" in top_files or "vise.mod.json" in top_files:
-                pkg_slug = slug
-                for info, parts in logical_entries:
-                    if len(parts) == 1 and parts[0].lower() in ("vise.mod.json", "vise-package.json"):
-                        try:
-                            meta = json.loads(archive.read(info).decode("utf-8-sig"))
-                            raw_id = meta.get("id") if isinstance(meta, dict) else None
-                            if isinstance(raw_id, str) and raw_id.strip():
-                                pkg_slug = _sanitize_package_id(raw_id, fallback=slug)
-                        except (OSError, ValueError, UnicodeDecodeError):
-                            pass
-                        break
-                for info, parts in logical_entries:
-                    payload = archive.read(info)
-                    planned.append((Path("packages") / pkg_slug / Path(*parts), payload))
-            elif "preset.json" in top_files:
-                for info, parts in logical_entries:
-                    planned.append((Path("mods") / "patches" / slug / Path(*parts), archive.read(info)))
-            elif top_dirs & known_roots:
-                for info, parts in logical_entries:
-                    first = parts[0].lower()
-                    if first not in known_roots:
-                        continue
-                    planned.append((Path(*parts), archive.read(info)))
-            else:
-                has_asi = any(parts[-1].lower().endswith(".asi") for _info, parts in logical_entries)
-                stream_entries = [
-                    (info, parts)
-                    for info, parts in logical_entries
-                    if Path(parts[-1].lower()).suffix in STREAM_EXTENSIONS
-                ]
-                tex_entries = [
-                    (info, parts)
-                    for info, parts in logical_entries
-                    if parts[-1].lower().endswith(TEXTURE_EXTENSIONS)
-                ]
-                patch_entries = [
-                    (info, parts)
-                    for info, parts in logical_entries
-                    if parts[-1].lower().endswith(".vpatch.json")
-                ]
-                asset_type_count = sum(
-                    bool(bucket) for bucket in (stream_entries, tex_entries, patch_entries)
-                )
-
-                if (top_dirs & _PACKAGE_ASSET_DIRS) or (not has_asi and asset_type_count >= 2):
-                    pkg_slug = slug
-                    title = _humanize_title(src.stem, pkg_slug)
-                    manifest_bytes = (
-                        json.dumps(
-                            {
-                                "schema": MOD_PACKAGE_SCHEMA,
-                                "id": pkg_slug,
-                                "name": title,
-                                "version": "1.0.0",
-                            },
-                            indent=2,
-                        ).encode("utf-8")
-                        + b"\n"
+            plan = plan_mod_archive(archive, src.name, error_cls=ModToggleError)
+            for entry in plan.entries:
+                rel_parts = tuple(entry.dest.split("/"))
+                _check_no_reparse_chain(root, rel_parts, "mod")
+                dest = root.joinpath(*rel_parts)
+                if dest.exists() and not overwrite:
+                    raise ModToggleError(
+                        f"Destination already exists: {entry.dest} (enable overwrite to replace)."
                     )
-                    planned.append((Path("packages") / pkg_slug / "vise.mod.json", manifest_bytes))
-                    pkg_base = Path("packages") / pkg_slug
-                    if top_dirs & _PACKAGE_ASSET_DIRS:
-                        for info, parts in logical_entries:
-                            if len(parts) > 1 and parts[0].lower() in (_PACKAGE_ASSET_DIRS | {"assets"}):
-                                planned.append((pkg_base / Path(*parts), archive.read(info)))
-                            else:
-                                low = parts[-1].lower()
-                                ext = Path(low).suffix
-                                if low.endswith(TEXTURE_EXTENSIONS):
-                                    planned.append((pkg_base / "textures" / parts[-1], archive.read(info)))
-                                elif low.endswith(".vpatch.json"):
-                                    planned.append((pkg_base / "patches" / Path(*parts), archive.read(info)))
-                                elif ext in STREAM_EXTENSIONS:
-                                    sub = (
-                                        Path("addon") / parts[-1]
-                                        if len(parts) >= 2 and parts[-2].lower() == "addon"
-                                        else Path(*parts)
-                                    )
-                                    planned.append((pkg_base / "stream" / sub, archive.read(info)))
-                                else:
-                                    planned.append((pkg_base / Path(*parts), archive.read(info)))
-                    else:
-                        for info, parts in stream_entries:
-                            sub = (
-                                Path("addon") / parts[-1]
-                                if len(parts) >= 2 and parts[-2].lower() == "addon"
-                                else Path(*parts)
-                            )
-                            planned.append((pkg_base / "stream" / sub, archive.read(info)))
-                        for info, parts in tex_entries:
-                            planned.append((pkg_base / "textures" / Path(*parts), archive.read(info)))
-                        for info, parts in patch_entries:
-                            planned.append((pkg_base / "patches" / Path(*parts), archive.read(info)))
+
+            written: list[str] = []
+            for entry in plan.entries:
+                dest = root.joinpath(*entry.dest.split("/"))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if entry.info is not None:
+                    with archive.open(entry.info) as stream_in, dest.open("wb") as stream_out:
+                        shutil.copyfileobj(stream_in, stream_out)
                 else:
-                    handled_infos: set[int] = set()
-                    if len(stream_entries) >= 2:
-                        for info, parts in stream_entries:
-                            sub = (
-                                Path("addon") / parts[-1]
-                                if len(parts) >= 2 and parts[-2].lower() == "addon"
-                                else Path(*parts)
-                            )
-                            planned.append((Path("mods") / "stream" / slug / sub, archive.read(info)))
-                            handled_infos.add(id(info))
-                    if len(tex_entries) >= 2:
-                        for info, parts in tex_entries:
-                            planned.append((Path("mods") / "textures" / slug / Path(*parts), archive.read(info)))
-                            handled_infos.add(id(info))
-                    if len(patch_entries) >= 2:
-                        for info, parts in patch_entries:
-                            planned.append((Path("mods") / "patches" / slug / Path(*parts), archive.read(info)))
-                            handled_infos.add(id(info))
+                    dest.write_bytes(entry.content or b"")
+                written.append(entry.dest)
 
-                    for info, parts in logical_entries:
-                        if id(info) in handled_infos:
-                            continue
-                        if len(parts) == 1:
-                            rel_dest = _route_single_mod_name(parts[0])
-                            if rel_dest is not None:
-                                planned.append((rel_dest, archive.read(info)))
-                        elif (
-                            len(parts) == 2
-                            and parts[0].lower() == "addon"
-                            and Path(parts[-1].lower()).suffix in STREAM_EXTENSIONS
-                        ):
-                            planned.append((Path("mods") / "stream" / "addon" / parts[-1], archive.read(info)))
-
-        if not planned:
-            raise ModToggleError(
-                f"No supported mod files found in '{src.name}' "
-                "(expected .asi, .luau, .dgtex, .vpatch.json, preset.json, or plugins/scripts/mods/packages)."
-            )
-
-        seen_dests: set[str] = set()
-        for rel_dest, _data in planned:
-            key = rel_dest.as_posix().casefold()
-            if key in seen_dests:
-                raise ModToggleError(f"Duplicate destination in archive '{src.name}': {rel_dest.as_posix()}")
-            seen_dests.add(key)
-
-        written: list[str] = []
-        for rel_dest, data in planned:
-            dest = root / rel_dest
-            if dest.exists() and not overwrite:
-                raise ModToggleError(
-                    f"Destination already exists: {rel_dest.as_posix()} (enable overwrite to replace)."
-                )
-        for rel_dest, data in planned:
-            dest = root / rel_dest
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-            written.append(rel_dest.as_posix())
+        if skipped_out is not None:
+            skipped_out.extend(plan.skipped_files)
         return written
 
-    rel_dest = _route_single_mod_name(src.name)
+    rel_dest = _route_single_mod_name(src.name, error_cls=ModToggleError)
     if rel_dest is None:
         raise ModToggleError(
             f"Unsupported mod file '{src.name}' "
             "(supported: .asi, .luau, .dgtex, .vpatch.json, streaming assets, or .zip)."
         )
+    _check_no_reparse_chain(root, rel_dest.parts, "mod")
     dest = root / rel_dest
     if dest.exists() and not overwrite:
         raise ModToggleError(f"Destination already exists: {rel_dest.as_posix()}")

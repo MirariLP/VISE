@@ -1457,18 +1457,31 @@ class ManagerBridge:
         install = self._get_install(runner_id)
         if install is None:
             return {"ok": False, "error": "No runner selected."}
+        skipped: list[str] = []
         try:
             installed = mods_mod.install_mod_file(
                 install.runner_dir,
                 Path(source_path),
                 overwrite=overwrite,
+                skipped_out=skipped,
             )
         except ViseManagerError as exc:
             return {"ok": False, "error": _friendly_error(exc)}
-        self._log(f"Installed {len(installed)} mod file(s) from {Path(source_path).name}.", "success")
+        skip_note = f" ({len(skipped)} non-runtime skipped)" if skipped else ""
+        self._log(
+            f"Installed {len(installed)} mod file(s) from {Path(source_path).name}{skip_note}.",
+            "success",
+        )
         state = self.get_state()
         self._emit("state", state)
-        return {"ok": True, "installed": installed, "mods": self.get_mods(install.id), "state": state}
+        return {
+            "ok": True,
+            "installed": installed,
+            "skipped_files": skipped,
+            "skipped_count": len(skipped),
+            "mods": self.get_mods(install.id),
+            "state": state,
+        }
 
     def install_mod_upload(
         self,
@@ -1519,11 +1532,13 @@ class ManagerBridge:
 
         paths = list(selected) if isinstance(selected, (list, tuple)) else [str(selected)]
         all_installed: list[str] = []
+        all_skipped: list[str] = []
         errors: list[str] = []
         for path in paths:
             res = self.install_mod_path(path, overwrite=True, runner_id=runner_id)
             if res.get("ok"):
                 all_installed.extend(res.get("installed", []))
+                all_skipped.extend(res.get("skipped_files", []))
             else:
                 errors.append(f"{Path(path).name}: {res.get('error')}")
 
@@ -1532,6 +1547,8 @@ class ManagerBridge:
         return {
             "ok": not errors,
             "installed": all_installed,
+            "skipped_files": all_skipped,
+            "skipped_count": len(all_skipped),
             "errors": errors,
             "mods": self.get_mods(runner_id),
             "state": state,
@@ -1675,12 +1692,30 @@ class ManagerBridge:
                         dest_path=staged,
                     )
                     record = hub_mod.install(install.runner_dir, item, staged)
-                result.update(ok=True, installed=record, slug=slug)
-                self._emit("toast", {"tone": "success", "message": f"Installed {item['title']}."})
+                installed_files = record.get("files") or []
+                skipped_files = record.get("skipped_files") or []
+                file_count = len(installed_files)
+                skipped_count = len(skipped_files)
+                result.update(
+                    ok=True,
+                    installed=record,
+                    slug=slug,
+                    file_count=file_count,
+                    skipped_files=skipped_files,
+                    skipped_count=skipped_count,
+                )
+                unit = "file" if file_count == 1 else "files"
+                detail = f"{file_count} {unit}"
+                if skipped_count:
+                    detail += f", {skipped_count} skipped"
+                msg = f"Installed {item['title']} ({detail})"
+                self._log(msg, "success")
+                self._emit("toast", {"tone": "success", "message": msg})
                 self._emit("hub_installed", record)
             except Exception as exc:
                 err = _friendly_error(exc)
                 result["error"] = err
+                self._log(f"Failed to install {slug}: {err}", "error")
                 self._emit("toast", {"tone": "error", "message": err})
                 self._emit("hub_install_failed", {"slug": slug, "error": err})
 

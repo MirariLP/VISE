@@ -702,3 +702,101 @@ def test_install_mod_file_auto_wrap_grouping_and_protection(tmp_path) -> None:
     with zipfile.ZipFile(single_zip, "w") as zf:
         zf.writestr("single_car.zdr", b"ONE")
     assert install_mod_file(runner, single_zip) == ["mods/stream/single_car.zdr"]
+
+
+def test_install_mod_file_real_world_layouts_and_security_parity(tmp_path) -> None:
+    import json
+    import zipfile
+    from vise_manager.mods import install_mod_file
+
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    staging = tmp_path / "zips"
+    staging.mkdir()
+
+    # 1. Flat .asi + .ini + locales/ + skipped dev/doc/macOS junk files
+    asi_zip = staging / "exhaust.zip"
+    with zipfile.ZipFile(asi_zip, "w") as zf:
+        zf.writestr("BetterExhaust.asi", b"MZ-EXH")
+        zf.writestr("BetterExhaust.ini", "[cfg]\nval=1\n")
+        zf.writestr("locales/en.json", "{}")
+        zf.writestr("README.md", "# Readme")
+        zf.writestr("helper.py", "print(1)")
+        zf.writestr("BetterExhaust.pdb", b"PDB")
+        zf.writestr("__MACOSX/._BetterExhaust.asi", b"MAC")
+    skipped: list[str] = []
+    installed = install_mod_file(runner, asi_zip, skipped_out=skipped)
+    assert set(installed) == {
+        "plugins/BetterExhaust.asi",
+        "plugins/BetterExhaust.ini",
+        "plugins/locales/en.json",
+    }
+    assert set(skipped) == {"README.md", "helper.py", "BetterExhaust.pdb", "__MACOSX/._BetterExhaust.asi"}
+
+    # 2. ViceHook mods/*.asi + mods/*.ini + bundled ViceHook.dll skipped + mods/<ModData>/ kept
+    vh_zip = staging / "cool_vicehook.zip"
+    with zipfile.ZipFile(vh_zip, "w") as zf:
+        zf.writestr("mods/CoolMod.asi", b"MZ-VH")
+        zf.writestr("mods/CoolMod.ini", "[cool]\n")
+        zf.writestr("mods/ViceHook.dll", b"MZ-LOADER")
+        zf.writestr("mods/CoolModData/weapons.txt", "gun=1\n")
+    skipped_vh: list[str] = []
+    installed_vh = install_mod_file(runner, vh_zip, skipped_out=skipped_vh)
+    assert set(installed_vh) == {
+        "plugins/CoolMod.asi",
+        "plugins/CoolMod.ini",
+        "mods/CoolModData/weapons.txt",
+    }
+    assert skipped_vh == ["mods/ViceHook.dll"]
+    assert not (runner / "mods" / "ViceHook.dll").exists()
+
+    # 3. Larp/mods/ wrapper layout
+    larp_zip = staging / "leonida_fpv.zip"
+    with zipfile.ZipFile(larp_zip, "w") as zf:
+        zf.writestr("Larp/mods/LeonidaFPV.asi", b"MZ-FPV")
+        zf.writestr("Larp/mods/LeonidaFPV.ini", "[fpv]\n")
+        zf.writestr("Larp/dinput8.dll", b"MZ-DINP")
+    skipped_larp: list[str] = []
+    installed_larp = install_mod_file(runner, larp_zip, skipped_out=skipped_larp)
+    assert set(installed_larp) == {"plugins/LeonidaFPV.asi", "plugins/LeonidaFPV.ini"}
+    assert skipped_larp == ["Larp/dinput8.dll"]
+
+    # 4. Flat .luau with lib/ + assets wraps cleanly into packages/<slug>/
+    luau_pkg_zip = staging / "mini_hud.zip"
+    with zipfile.ZipFile(luau_pkg_zip, "w") as zf:
+        zf.writestr("main.luau", "return true\n")
+        zf.writestr("lib/math.luau", "return {}\n")
+        zf.writestr("assets/icon.png", b"\x89PNG")
+    installed_luau_pkg = install_mod_file(runner, luau_pkg_zip)
+    assert set(installed_luau_pkg) == {
+        "packages/mini_hud/vise.mod.json",
+        "packages/mini_hud/scripts/main.luau",
+        "packages/mini_hud/scripts/lib/math.luau",
+        "packages/mini_hud/assets/icon.png",
+    }
+    meta = json.loads((runner / "packages" / "mini_hud" / "vise.mod.json").read_text(encoding="utf-8"))
+    assert meta["entry"] == "scripts/main.luau"
+
+    # 5. Archive containing ONLY dev/doc files or blocked executables is refused
+    dev_only = staging / "dev_only.zip"
+    with zipfile.ZipFile(dev_only, "w") as zf:
+        zf.writestr("README.md", "hi")
+        zf.writestr("tool.py", "pass")
+        zf.writestr("notes.txt", "notes")
+    with pytest.raises(ModToggleError, match="No installable mod files"):
+        install_mod_file(runner, dev_only)
+
+    bad_exe = staging / "has_exe.zip"
+    with zipfile.ZipFile(bad_exe, "w") as zf:
+        zf.writestr("Good.asi", b"MZ")
+        zf.writestr("setup.exe", b"MZ-EXE")
+    with pytest.raises(ModToggleError, match="Blocked executable"):
+        install_mod_file(runner, bad_exe)
+    assert not (runner / "plugins" / "Good.asi").exists()
+
+    # 6. Bare protected foreign loaders / executables refused
+    for bare in ("dinput8.dll", "ScriptHookV.dll", "ViceHook.dll", "SHA256SUMS.txt", "evil.bat"):
+        f = staging / bare
+        f.write_bytes(b"BAD")
+        with pytest.raises(ModToggleError):
+            install_mod_file(runner, f)

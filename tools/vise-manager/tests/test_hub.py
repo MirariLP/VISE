@@ -581,4 +581,241 @@ def test_hub_zip_rejects_protected_core_inside_package(live):
 
     res = bridge.install_hub_mod("drift", synchronous=True)
     assert res["ok"] is False
+    assert "protected" in res["error"].lower()
     assert not (root / "packages" / "evil_pkg").exists()
+
+
+def _set_zip_entries(server, entries: dict[str, bytes | str], file_name: str = "drift.zip") -> None:
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    server.package = stream.getvalue()
+    server.header = hashlib.sha256(server.package).hexdigest()
+    server.item.update(file_name=file_name, sha256=server.header)
+
+
+def test_hub_flat_asi_with_ini_locales_and_dev_files_skipped_cleanly(live):
+    bridge, server, root, _ = live
+    events: list[str] = []
+
+    class FakeWin:
+        def evaluate_js(self, code):
+            events.append(code)
+
+    bridge.attach_window(FakeWin())
+    _set_zip_entries(
+        server,
+        {
+            "BetterExhaust.asi": b"MZ-EXHAUST",
+            "BetterExhaust.ini": "[flames]\nscale=2.0\n",
+            "locales/en.json": '{"title":"Flames"}',
+            "README.md": "# Better Exhaust Flames\n",
+            "helper.py": "print('dev build script')\n",
+            "BetterExhaust.pdb": b"PDB",
+            "LICENSE": "MIT",
+        },
+        file_name="better-exhaust.zip",
+    )
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is True, res
+    assert res["file_count"] == 3
+    assert res["skipped_count"] == 4
+    assert set(res["skipped_files"]) == {"README.md", "helper.py", "BetterExhaust.pdb", "LICENSE"}
+    assert (root / "plugins" / "BetterExhaust.asi").read_bytes() == b"MZ-EXHAUST"
+    assert (root / "plugins" / "BetterExhaust.ini").read_text(encoding="utf-8") == "[flames]\nscale=2.0\n"
+    assert (root / "plugins" / "locales" / "en.json").read_text(encoding="utf-8") == '{"title":"Flames"}'
+    assert not (root / "plugins" / "helper.py").exists()
+    assert not (root / "README.md").exists()
+    assert any("Installed Drift (3 files, 4 skipped)" in ev for ev in events)
+
+    # Clean uninstall removes files and prunes empty plugins/locales directory
+    assert bridge.uninstall_hub_mod("drift")["ok"] is True
+    assert not (root / "plugins" / "BetterExhaust.asi").exists()
+    assert not (root / "plugins" / "BetterExhaust.ini").exists()
+    assert not (root / "plugins" / "locales").exists()
+    assert (root / "plugins").is_dir()
+
+
+def test_hub_vicehook_mods_asi_migration_and_vicehook_dll_skipped(live):
+    bridge, server, root, _ = live
+    _set_zip_entries(
+        server,
+        {
+            "mods/CoolMod.asi": b"MZ-COOL",
+            "mods/CoolMod.ini": "[cool]\nenabled=1\n",
+            "mods/ViceHook.dll": b"MZ-VICEHOOK",
+            "mods/CoolModData/weapons.txt": "pistol=1\n",
+            "mods/CoolModData/README.md": "docs",
+        },
+        file_name="cool-mod.zip",
+    )
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is True, res
+    assert set(res["installed"]["files"]) == {
+        "plugins/CoolMod.asi",
+        "plugins/CoolMod.ini",
+        "mods/CoolModData/weapons.txt",
+    }
+    assert set(res["skipped_files"]) == {"mods/ViceHook.dll", "mods/CoolModData/README.md"}
+    assert (root / "plugins" / "CoolMod.asi").read_bytes() == b"MZ-COOL"
+    assert (root / "plugins" / "CoolMod.ini").read_text(encoding="utf-8") == "[cool]\nenabled=1\n"
+    assert (root / "mods" / "CoolModData" / "weapons.txt").read_text(encoding="utf-8") == "pistol=1\n"
+    assert not (root / "mods" / "ViceHook.dll").exists()
+    assert not (root / "plugins" / "ViceHook.dll").exists()
+
+    assert bridge.uninstall_hub_mod("drift")["ok"] is True
+    assert not (root / "plugins" / "CoolMod.asi").exists()
+    assert not (root / "plugins" / "CoolMod.ini").exists()
+    assert not (root / "mods" / "CoolModData").exists()
+
+
+def test_hub_larp_wrapper_folder_routes_cleanly_and_uninstalls(live):
+    bridge, server, root, _ = live
+    _set_zip_entries(
+        server,
+        {
+            "Larp/mods/LeonidaFPV.asi": b"MZ-FPV",
+            "Larp/mods/LeonidaFPV.ini": "[fpv]\nfov=90\n",
+            "Larp/dinput8.dll": b"MZ-LOADER",
+            "SHA256SUMS.txt": "deadbeef  LeonidaFPV.asi\n",
+        },
+        file_name="leonida-fpv.zip",
+    )
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is True, res
+    assert set(res["installed"]["files"]) == {
+        "plugins/LeonidaFPV.asi",
+        "plugins/LeonidaFPV.ini",
+    }
+    assert set(res["skipped_files"]) == {"Larp/dinput8.dll", "SHA256SUMS.txt"}
+    assert (root / "plugins" / "LeonidaFPV.asi").read_bytes() == b"MZ-FPV"
+    assert (root / "plugins" / "LeonidaFPV.ini").read_text(encoding="utf-8") == "[fpv]\nfov=90\n"
+    assert not (root / "Larp").exists()
+
+    assert bridge.uninstall_hub_mod("drift")["ok"] is True
+    assert not (root / "plugins" / "LeonidaFPV.asi").exists()
+    assert not (root / "plugins" / "LeonidaFPV.ini").exists()
+
+
+def test_hub_unified_package_all_subsystems_and_clean_uninstall(live):
+    bridge, server, root, _ = live
+    manifest = json.dumps(
+        {
+            "schema": "vise.mod.v1",
+            "id": "com.vice.full_suite",
+            "name": "Full Suite",
+            "version": "2.0.0",
+            "entry": "scripts/main.luau",
+            "plugins": ["plugins/Mod.asi"],
+        }
+    )
+    _set_zip_entries(
+        server,
+        {
+            "full_suite/vise.mod.json": manifest,
+            "full_suite/plugins/Mod.asi": b"MZ-MOD",
+            "full_suite/plugins/Mod.ini": "[mod]\nok=1\n",
+            "full_suite/scripts/main.luau": "return true\n",
+            "full_suite/stream/addon/part.zdr": b"RSC8PART",
+            "full_suite/textures/tex.dgtex": b"DGTX",
+            "full_suite/patches/tune.vpatch.json": "{}",
+            "full_suite/assets/icon.png": b"\x89PNG",
+            "full_suite/assets/weapons.txt": "rifle=1\n",
+            "full_suite/README.md": "# Full Suite\n",
+            "full_suite/tools/build.py": "print('build')\n",
+        },
+        file_name="full-suite.zip",
+    )
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is True, res
+    pkg = root / "packages" / "com.vice.full_suite"
+    for rel in (
+        "vise.mod.json",
+        "plugins/Mod.asi",
+        "plugins/Mod.ini",
+        "scripts/main.luau",
+        "stream/addon/part.zdr",
+        "textures/tex.dgtex",
+        "patches/tune.vpatch.json",
+        "assets/icon.png",
+        "assets/weapons.txt",
+    ):
+        assert (pkg / rel).is_file(), f"Missing installed package file: {rel}"
+    assert set(res["skipped_files"]) == {"full_suite/README.md", "full_suite/tools/build.py"}
+    assert not (pkg / "README.md").exists()
+    assert not (pkg / "tools").exists()
+
+    assert bridge.uninstall_hub_mod("drift")["ok"] is True
+    assert not pkg.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_entries,expected_substr",
+    [
+        ({"README.md": "hi", "helper.py": "x=1", "notes.txt": "note"}, "no installable mod files"),
+        ({"CoolMod.asi": b"MZ", "installer.exe": b"MZ-EXE"}, "blocked executable"),
+        ({"CoolMod.asi": b"MZ", "scripts/run.bat": "@echo off"}, "blocked executable"),
+        ({"CoolMod.asi": b"MZ", "setup.ps1": "Write-Host hi"}, "blocked executable"),
+        ({"CoolMod.asi": b"MZ", "drop.vbs": "MsgBox 1"}, "blocked executable"),
+        ({"CoolMod.asi": b"MZ", "payload.msi": b"MSI"}, "blocked executable"),
+        ({"CoolMod.asi": b"MZ", "bad.cmd": "@echo off"}, "blocked executable"),
+    ],
+)
+def test_hub_rejects_dev_only_and_blocked_executable_archives(live, bad_entries, expected_substr):
+    bridge, server, root, _ = live
+    _set_zip_entries(server, bad_entries)
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is False
+    assert expected_substr in res["error"].lower()
+    assert not (root / "plugins" / "CoolMod.asi").exists()
+    assert not (root / hub_mod.LEDGER).exists()
+
+
+@pytest.mark.parametrize(
+    "bare_name",
+    [
+        "vise_core.dll",
+        "xinput1_4.dll",
+        "ViceHook.dll",
+        "vise.ini",
+        "dinput8.dll",
+        "ScriptHookV.dll",
+        "SHA256SUMS.txt",
+        "setup.exe",
+        "run.bat",
+    ],
+)
+def test_hub_rejects_bare_protected_or_executable_files(live, bare_name):
+    bridge, server, root, _ = live
+    target = root / bare_name
+    before = target.read_bytes() if target.exists() else None
+    server.item["file_name"] = bare_name
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is False
+    assert ("protected" in res["error"].lower()) or ("blocked" in res["error"].lower())
+    if before is None:
+        assert not target.exists()
+    else:
+        assert target.read_bytes() == before
+    assert not (root / "plugins" / bare_name).exists()
+    assert not (root / hub_mod.LEDGER).exists()
+
+
+def test_hub_rejects_symlink_inside_zip(live):
+    bridge, server, root, _ = live
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("plugins/good.asi", b"MZ")
+        link_info = zipfile.ZipInfo("plugins/evil_link.asi")
+        link_info.create_system = 3  # Unix
+        link_info.external_attr = (0o120777 << 16)
+        archive.writestr(link_info, "/etc/passwd")
+    server.package = stream.getvalue()
+    server.header = hashlib.sha256(server.package).hexdigest()
+    server.item.update(file_name="symlink.zip", sha256=server.header)
+
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"] is False
+    assert "link" in res["error"].lower()
+    assert not (root / "plugins" / "good.asi").exists()

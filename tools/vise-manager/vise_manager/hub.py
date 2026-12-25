@@ -5,10 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import shutil
-import stat
 import tempfile
 import threading
 import zipfile
@@ -16,16 +14,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 from .mods import (
-    _PROTECTED_CORE_NAMES,
-    _is_valid_package_id,
+    _is_blocked_executable_name,
+    _is_protected_runtime_name,
     _prune_empty_parents,
     _route_single_mod_name,
-    _sanitize_package_id,
-    _validate_zip_rel,
+    _validate_archive_parts,
+    _validate_routed_dest,
+    plan_mod_archive,
 )
 from .models import APP_VERSION, ViseManagerError
 from .settings import DEFAULT_HUB_URL
@@ -263,40 +262,26 @@ def load_ledger(root: Path) -> dict:
     return data
 
 
-def _parts(name):
-    parts = _validate_zip_rel(name)
-    for part in parts:
-        reserved = os.path.isreserved(part) if hasattr(os.path, "isreserved") else PureWindowsPath(part).is_reserved()
-        if part.endswith((" ", ".")) or reserved or re.search(r'[<>?"*|~]', part):
-            raise HubError(f"Unsafe package path: {name}")
-    return parts
+def _parts(name: str) -> tuple[str, ...]:
+    return _validate_archive_parts(name, error_cls=HubError)
 
 
-def _route(name):
+def _route(name: str) -> Path:
     parts = _parts(name)
-    if parts[-1].lower() in _PROTECTED_CORE_NAMES:
+    leaf = parts[-1]
+    if _is_protected_runtime_name(leaf):
         raise HubError(f"Protected runtime file is not allowed: {name}")
+    if _is_blocked_executable_name(leaf):
+        raise HubError(f"Blocked executable file is not allowed: {name}")
     if len(parts) == 1:
-        target = _route_single_mod_name(name)
+        target = _route_single_mod_name(name, error_cls=HubError)
         if target:
             return target
-    if parts[0] in ("scripts", "plugins") and len(parts) >= 2:
-        _route_single_mod_name(parts[-1])
-        return Path(*parts)
-    if len(parts) >= 3 and parts[:2] in (("mods", "stream"), ("mods", "patches"), ("mods", "textures")):
-        return Path(*parts)
-    if len(parts) >= 3 and parts[0] == "packages":
-        pkg_id = parts[1]
-        if pkg_id == ".disabled":
-            if len(parts) >= 4 and _is_valid_package_id(parts[2]):
-                return Path(*parts)
-            raise HubError(f"Unsupported Hub file: {name}")
-        if _is_valid_package_id(pkg_id):
-            return Path(*parts)
-    raise HubError(f"Unsupported Hub file: {name}")
+        raise HubError(f"Unsupported Hub file: {name}")
+    return _validate_routed_dest(name, allow_disabled=True, error_cls=HubError)
 
 
-def _target(root, name):
+def _target(root: Path, name: str) -> Path:
     rel = _route(name)
     if rel.as_posix() != name:
         raise HubError("Invalid ledger path.")
@@ -310,95 +295,55 @@ def _target(root, name):
     return path
 
 
-_SAFE_ZIP_SKIP_EXTS = (".txt", ".md")
-_SAFE_ZIP_SKIP_NAMES = {"license", "readme", "changelog", "manifest.json"}
-
-
-def _is_skippable_zip_doc(parts) -> bool:
-    if len(parts) != 1:
-        return False
-    low = parts[0].lower()
-    return low in _SAFE_ZIP_SKIP_NAMES or low.endswith(_SAFE_ZIP_SKIP_EXTS)
-
-
-def _stage(package, filename, stage):
+def _stage(package: Path, filename: str, stage: Path) -> tuple[dict[str, Path], list[str]]:
     if len(_parts(filename)) != 1:
         raise HubError("Invalid Hub filename.")
     if not filename.lower().endswith(".zip"):
         target = _route(filename).as_posix()
-        return {target: package}
-    planned = {}
-    staged_count = 0
-    with zipfile.ZipFile(package) as archive:
-        entries = archive.infolist()
-        if len(entries) > 4096 or sum(e.file_size for e in entries) > MAX_HUB_MOD_BYTES:
-            raise HubError("Archive exceeds installation limits.")
-        files = []
-        for entry in entries:
-            parts = _parts(entry.orig_filename)
-            if any(part.lower() == ".disabled" for part in parts):
-                raise HubError("Packages cannot manage disabled files directly.")
-            if stat.S_ISLNK(entry.external_attr >> 16):
-                raise HubError("Archive links are unsupported.")
-            if not entry.is_dir():
-                files.append((entry, parts))
-        roots = {parts[0] for _, parts in files}
-        wrapped = (
-            len(roots) == 1
-            and roots.isdisjoint({"scripts", "plugins", "mods", "packages"})
-            and all(len(parts) > 1 for _, parts in files)
+        return {target: package}, []
+    planned: dict[str, Path] = {}
+    try:
+        archive = zipfile.ZipFile(package)
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        raise HubError(f"Invalid mod archive '{filename}': {exc}") from exc
+    with archive:
+        plan = plan_mod_archive(
+            archive,
+            filename,
+            max_bytes=MAX_HUB_MOD_BYTES,
+            error_cls=HubError,
         )
-        logical = [
-            (entry, parts[1:] if wrapped else parts)
-            for entry, parts in files
-        ]
-        manifest_entry = next(
-            (entry for entry, parts in logical if len(parts) == 1 and parts[0].lower() == "vise.mod.json"),
-            None,
-        )
-        if manifest_entry is not None:
-            fallback_id = _sanitize_package_id(
-                next(iter(roots)) if wrapped else Path(filename).stem,
-                replace_sep="-",
-                fallback="mod",
-            )
-            pkg_id = fallback_id
-            try:
-                meta = json.loads(archive.read(manifest_entry).decode("utf-8-sig"))
-                raw_id = meta.get("id") if isinstance(meta, dict) else None
-                if isinstance(raw_id, str) and raw_id.strip():
-                    pkg_id = _sanitize_package_id(raw_id, fallback=fallback_id)
-            except (OSError, ValueError, UnicodeDecodeError):
-                pass
-            for entry, parts in logical:
-                name = _route("/".join(("packages", pkg_id, *parts))).as_posix()
-                dest = stage / str(len(planned))
-                with archive.open(entry) as source, dest.open("xb") as output:
+        for entry in plan.entries:
+            name = _route(entry.dest).as_posix()
+            dest = stage / str(len(planned))
+            if entry.info is not None:
+                with archive.open(entry.info) as source, dest.open("xb") as output:
                     shutil.copyfileobj(source, output)
-                planned[name] = dest
-                staged_count += 1
-        else:
-            for entry, parts in logical:
-                if _is_skippable_zip_doc(parts):
-                    continue
-                name = _route("/".join(parts)).as_posix()
-                dest = stage / str(len(planned))
-                with archive.open(entry) as source, dest.open("xb") as output:
-                    shutil.copyfileobj(source, output)
-                planned[name] = dest
-                staged_count += 1
-    if not planned or len({key.casefold() for key in planned}) != staged_count:
+            else:
+                with dest.open("xb") as output:
+                    output.write(entry.content or b"")
+            planned[name] = dest
+    if not planned or len({key.casefold() for key in planned}) != len(planned):
         raise HubError("Empty or duplicate archive paths.")
-    return planned
+    return planned, list(plan.skipped_files)
 
 
-def _disabled_counterpart(root: Path, name: str) -> Path | None:
+def _disabled_counterparts(root: Path, name: str) -> list[Path]:
     parts = _parts(name)
+    candidates: list[str] = []
     if len(parts) == 2 and parts[0] in ("scripts", "plugins"):
-        return _target(root, f"{parts[0]}/.disabled/{parts[1]}")
-    if len(parts) >= 3 and parts[0] == "packages" and parts[1] != ".disabled":
-        return _target(root, "/".join(("packages", ".disabled", *parts[1:])))
-    return None
+        candidates.append(f"{parts[0]}/.disabled/{parts[1]}")
+    elif len(parts) >= 3 and parts[0] == "packages" and parts[1] != ".disabled":
+        candidates.append("/".join(("packages", ".disabled", *parts[1:])))
+        if len(parts) >= 4 and parts[2] in ("stream", "textures", "patches", "overrides") and parts[3] != ".disabled":
+            candidates.append("/".join(("packages", parts[1], parts[2], ".disabled", *parts[3:])))
+            candidates.append("/".join(("packages", ".disabled", parts[1], parts[2], ".disabled", *parts[3:])))
+    elif len(parts) >= 3 and parts[0] == "mods":
+        if parts[1] in ("stream", "textures", "patches") and parts[2] != ".disabled":
+            candidates.append("/".join(("mods", parts[1], ".disabled", *parts[2:])))
+        elif parts[1] != ".disabled":
+            candidates.append("/".join(("mods", ".disabled", *parts[1:])))
+    return [_target(root, cand) for cand in candidates]
 
 
 def _commit(root, ledger, slug, record, planned, stage):
@@ -407,9 +352,10 @@ def _commit(root, ledger, slug, record, planned, stage):
     for name in previous.get("files", []):
         path = _target(root, name)
         if not path.exists():
-            alt = _disabled_counterpart(root, name)
-            if alt is not None and alt.exists():
-                path = alt
+            for alt in _disabled_counterparts(root, name):
+                if alt.exists():
+                    path = alt
+                    break
         if path.exists():
             if not path.is_file() or _digest(path) != previous["hashes"][name]:
                 raise HubError(f"Locally modified file: {name}")
@@ -418,9 +364,10 @@ def _commit(root, ledger, slug, record, planned, stage):
     targets = {}
     for name, source in planned.items():
         path = _target(root, name)
-        alt = _disabled_counterpart(root, name)
-        if alt is not None and alt.exists():
-            path = alt
+        for alt in _disabled_counterparts(root, name):
+            if alt.exists():
+                path = alt
+                break
         if path.exists() and path not in old.values():
             raise HubError(f"File already exists: {name}")
         targets[path] = source
@@ -448,26 +395,43 @@ def _commit(root, ledger, slug, record, planned, stage):
         for path, backup in backups.items():
             backup.replace(path)
         raise
-    # Prune empty package subdirectories left behind after an uninstall/update.
-    pkg_stop = root / "packages"
+    # Prune empty subdirectories left behind after an uninstall/update.
+    prune_stops = (
+        root / "packages",
+        root / "plugins",
+        root / "scripts",
+        root / "mods" / "stream",
+        root / "mods" / "textures",
+        root / "mods" / "patches",
+        root / "mods",
+    )
     for removed in old.values():
         if removed not in targets:
-            try:
-                removed.relative_to(pkg_stop)
-            except ValueError:
-                continue
-            _prune_empty_parents(removed.parent, pkg_stop)
+            for stop in prune_stops:
+                try:
+                    removed.relative_to(stop)
+                except ValueError:
+                    continue
+                _prune_empty_parents(removed.parent, stop)
+                break
 
 
 def install(root, item, package):
     slug = validate_slug(item["slug"])
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)
-        planned = _stage(package, item["file_name"], stage)
-        record = {"slug": slug, "title": item["title"], "version": item["latest_version"],
-                  "sha256": _digest(package), "files": list(planned),
-                  "hashes": {name: _digest(path) for name, path in planned.items()},
-                  "installed_at": datetime.now(timezone.utc).isoformat(), "source_url": item["download_url"]}
+        planned, skipped_files = _stage(package, item["file_name"], stage)
+        record = {
+            "slug": slug,
+            "title": item["title"],
+            "version": item["latest_version"],
+            "sha256": _digest(package),
+            "files": list(planned),
+            "skipped_files": list(skipped_files),
+            "hashes": {name: _digest(path) for name, path in planned.items()},
+            "installed_at": datetime.now(timezone.utc).isoformat(),
+            "source_url": item["download_url"],
+        }
         with _lock:
             _commit(root, load_ledger(root), slug, record, planned, stage)
         return record

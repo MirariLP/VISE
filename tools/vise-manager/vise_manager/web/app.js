@@ -125,11 +125,12 @@
     el.className = `toast ${tone}`;
     el.textContent = message;
     stack.appendChild(el);
+    const duration = tone === "error" ? 5500 : 3200;
     setTimeout(() => {
       el.style.opacity = "0";
       el.style.transition = "opacity 180ms ease";
       setTimeout(() => el.remove(), 200);
-    }, 3200);
+    }, duration);
   }
 
   function activeRunner() {
@@ -1384,13 +1385,13 @@
     if (state.hub.installingSlug) return showToast("Another mod is installing.", "info");
     closeModal();
     state.hub.installingSlug = slug;
-    showToast("Downloading and verifying " + slug + "...", "info");
+    showToast("Downloading and verifying " + (release?.title || slug) + "...", "info");
     renderHubCatalog();
     const res = await callApi("install_hub_mod", slug, release?.download_url || "",
       release?.sha256 || "", release?.file_name || "", activeRunner().id);
     if (!res.ok) {
       state.hub.installingSlug = "";
-      showToast(res.error, "error");
+      showToast(res.error || "Mod installation failed.", "error");
       renderHubCatalog();
     }
   }
@@ -2210,6 +2211,9 @@
     const files = Array.from(fileList || []);
     if (!files.length) return;
     let total = 0;
+    let skipped = 0;
+    let lastSuccessName = "";
+    let successSources = 0;
     for (const file of files) {
       const b64 = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -2223,6 +2227,9 @@
       const res = await callApi("install_mod_upload", file.name, b64, true);
       if (res.ok) {
         total += (res.installed || []).length;
+        skipped += Number(res.skipped_count || 0);
+        successSources += 1;
+        lastSuccessName = file.name.replace(/\.zip$/i, "");
         state.mods = {
           plugins: res.mods.plugins || [],
           scripts: res.mods.scripts || [],
@@ -2236,7 +2243,10 @@
     if (total > 0) {
       renderGlobal();
       renderMods();
-      showToast(`Installed ${total} file${total === 1 ? "" : "s"}`, "success");
+      const unit = total === 1 ? "file" : "files";
+      const detail = skipped ? `${total} ${unit}, ${skipped} skipped` : `${total} ${unit}`;
+      const label = successSources === 1 && lastSuccessName ? `Installed ${lastSuccessName} (${detail})` : `Installed ${detail}`;
+      showToast(label, "success");
     }
   }
 
@@ -2380,7 +2390,13 @@
       if (res.state) state.data = res.state;
       renderGlobal();
       renderMods();
-      if (res.installed && res.installed.length) showToast(`Installed ${res.installed.length} file(s)`, "success");
+      if (res.installed && res.installed.length) {
+        const count = res.installed.length;
+        const unit = count === 1 ? "file" : "files";
+        const skip = Number(res.skipped_count || 0);
+        const detail = skip ? `${count} ${unit}, ${skip} skipped` : `${count} ${unit}`;
+        showToast(`Installed ${detail}`, "success");
+      }
       if (res.errors && res.errors.length) showToast(res.errors[0], "error");
     };
     $("#mods-filter").onclick = (e) => {
