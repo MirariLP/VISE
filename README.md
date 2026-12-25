@@ -61,6 +61,7 @@ Automatic detection includes VODKA Launcher, AmericasLauncher, Ignition, XSEmu, 
 | **LARPSLOP** | `LARPSLOP\` *(same folder as `larp.exe`)* |
 | **ReVIctory / VIctory** | Folder containing `revictory.exe` or `victory.exe` |
 | **Vesper** | `vesper\` *(same folder as `vesper.exe`)* |
+| **Coroq (`v1.5.1+`) / Kelvaroq** | Script-hook mode *(ignores `xinput1_4.dll`)*: extract `VISE-Kelvaroq-*-windows-x64.zip` into its own folder and add `vise_kelvaroq_hook.dll` via Coroq **Mods → Add a mod...** (`coroq_on_title_mapped`) or Kelvaroq **Mods → Add a script hook.** ([docs/kelvaroq.md](docs/kelvaroq.md)) |
 | **Linux (`PengVIn` / `xmem` / Linux Vesper)** | Run `./Install-VISE.sh` *(PengVIn Proton `run.sh` or native `LD_PRELOAD` — see below)* |
 
    Your runner folder should now have `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, `profiles/`, `plugins/`, and `scripts/` sitting next to the runner `.exe`.
@@ -72,7 +73,7 @@ On [VODKA 0.7.0](https://github.com/skuza-oss/vodka/blob/v0.7.0/README.md#mods),
 
 **Loader conflicts.** Keep VISE's `xinput1_4.dll` next to the runner executable. Another mod loader's `xinput1_4.dll` would replace it. Put plain `.asi` mods in the runner's `plugins/` directory and `.luau` scripts in `scripts/`.
 
-**Release assets.** Use `VISE-Runner-Bundle-<version>-windows-x64.zip` to play on Windows or with Wine/Proton. Use `VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz` for native Linux runners. The `VISE-Offline-Luau-<version>-windows-x64.zip` archive contains the SDK and offline hosts for mod development and testing.
+**Release assets.** Use `VISE-Runner-Bundle-<version>-windows-x64.zip` to play on Windows or with Wine/Proton. Use `VISE-Kelvaroq-<version>-windows-x64.zip` for **Kelvaroq & Coroq** script-hook installs (exports both `kelvaroq_on_title_mapped` and `coroq_on_title_mapped`). Use `VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz` for native Linux runners. The `VISE-Offline-Luau-<version>-windows-x64.zip` archive contains the SDK and offline hosts for mod development and testing.
 
 > **Verify it worked:** After launching once, a `vise.log` file appears next to your runner `.exe`. You should see `matched target image: build='1.0.2.1'` and, if you installed the trainer, `loaded plugin 'vise-menu.asi'`.
 
@@ -523,7 +524,7 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 | [`sdk/`](sdk/) | Public C11 ABI `1.7` (`vise.h`), C++20 wrapper (`vise.hpp`), 6,829-native catalog (`vise_natives.hpp`), high-level C++20 SDK (`vise_game.hpp`, `vise_story.hpp`), ViceHook/SHVI migration headers (`sdk/compat/`), Luau LSP types (`sdk/luau/vise.d.luau`), VS Code Modder Kit (`sdk/vscode/`), CMake package config |
 | [`core/`](core/) | Static `vise::offline_core` (scanners, inline hook, 128B AVX2 return buffer, `vise.ini`, native registry, Live Native Call Tracer, Win32 fibers, cross-platform Windows SEH & Linux POSIX fault guard with crash telemetry), DX12 `Present1`/`ResizeBuffers1` ImGui overlay, and `vise_core.dll` |
 | [`compat/`](compat/) | Clean-room MIT ViceHook (`ViceHook.dll`, external loader coexistence) and ScriptHook-VI (`ABI 1.0–1.14`) runtime compatibility layer and stress tests |
-| [`adapters/`](adapters/) | Windows `xinput1_4.dll` proxy adapter (`adapters/xinput1_4/`) and native Linux `LD_PRELOAD` runtime `libvise_core.so` (`adapters/linux_preload/`) |
+| [`adapters/`](adapters/) | Windows `xinput1_4.dll` proxy adapter (`adapters/xinput1_4/`), Kelvaroq / Coroq script-hook adapter `vise_kelvaroq_hook.dll` (`adapters/kelvaroq/`), and native Linux `LD_PRELOAD` runtime `libvise_core.so` (`adapters/linux_preload/`) |
 | [`plugins/vise-menu/`](plugins/vise-menu/) | Clean-room first-party MIT trainer (`vise-menu.asi`, `KERNEL32.dll`-only): 402 vehicles (incl. 73 Police, Service & Military presets) + My Garage, 117 weapons, Training & Fitness, 17 Sandbox Toys, Saved Prop Sets, Story Flow (`220` named / `266` nodes + `105` Stage Catalog), Save Protection, Animation Player, Handling/Drift/Stance, Free-Cam/Photo Mode, Plugin Perf Profiler, 10 languages + `plugins/locales/`, Native DualSense SDL3 prompts, Wardrobe Randomizer, Wallet/Bank/Stash cash, Live Telemetry HUD, Luau Script Manager |
 | [`plugins/vise-console/`](plugins/vise-console/) | In-Game Native Console (`vise-console.asi`, `~`): Tab-autocomplete across all 6,829 natives, dynamic `me`/`veh`/`pos`/`$last` variables, typed arg marshaling, `find`, `hash`, fault-guarded memory `peek` |
 | [`plugins/luau/`](plugins/luau/) | First-party bounded Luau `0.748` plugin (`vise-luau.asi` `KERNEL32.dll`-only on Windows, `libvise-luau.so` on Linux: `vise.hot`, `vise.exports`, `vise.time`, `vise.spawn`, `vise.audio.play_at`, `vise.gameui`, `vise.events`, `vise.storage`, `vise.input`, `vise.native`, `vise.ui`, debounced hot reload) |

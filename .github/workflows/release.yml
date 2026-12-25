@@ -150,6 +150,66 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $kelvaroqPackages = @(Get-ChildItem -LiteralPath 'build/dist' -Filter 'VISE-Kelvaroq-*-windows-x64.zip' -File)
           if ($kelvaroqPackages.Count -ne 1) { throw 'Expected one Windows x64 Kelvaroq bundle ZIP' }
+          $kelvaroqZip = [System.IO.Compression.ZipFile]::OpenRead($kelvaroqPackages[0].FullName)
+          try {
+            $kPrefix = "VISE-Kelvaroq-$version-windows-x64/"
+            $hookEntry = $kelvaroqZip.GetEntry($kPrefix + 'vise_kelvaroq_hook.dll')
+            if ($null -eq $hookEntry) {
+              throw "Missing required Kelvaroq/Coroq hook entry '${kPrefix}vise_kelvaroq_hook.dll'"
+            }
+            $ms = [System.IO.MemoryStream]::new()
+            try {
+              $s = $hookEntry.Open()
+              try { $s.CopyTo($ms) } finally { $s.Dispose() }
+              $hookBytes = $ms.ToArray()
+            } finally {
+              $ms.Dispose()
+            }
+            $peOff = [System.BitConverter]::ToInt32($hookBytes, 60)
+            $numSec = [System.BitConverter]::ToUInt16($hookBytes, $peOff + 6)
+            $optSize = [System.BitConverter]::ToUInt16($hookBytes, $peOff + 20)
+            $optStart = $peOff + 24
+            if ([System.BitConverter]::ToUInt16($hookBytes, $optStart) -ne 0x020B) {
+              throw 'vise_kelvaroq_hook.dll is not a PE32+ x64 image'
+            }
+            $expRva = [System.BitConverter]::ToUInt32($hookBytes, $optStart + 112)
+            if ($expRva -eq 0) { throw 'vise_kelvaroq_hook.dll has no export directory' }
+            $secStart = $optStart + $optSize
+            $rvaToOff = {
+              param([uint32]$rva)
+              for ($i = 0; $i -lt $numSec; $i++) {
+                $hdr = $secStart + ($i * 40)
+                $vSize = [System.BitConverter]::ToUInt32($hookBytes, $hdr + 8)
+                $vAddr = [System.BitConverter]::ToUInt32($hookBytes, $hdr + 12)
+                $rSize = [System.BitConverter]::ToUInt32($hookBytes, $hdr + 16)
+                $rPtr = [System.BitConverter]::ToUInt32($hookBytes, $hdr + 20)
+                $span = [Math]::Max($vSize, $rSize)
+                if ($rva -ge $vAddr -and $rva -lt ($vAddr + $span)) {
+                  return [int]($rPtr + ($rva - $vAddr))
+                }
+              }
+              throw "Failed to map PE RVA 0x$($rva.ToString('X')) in vise_kelvaroq_hook.dll"
+            }
+            $expOff = & $rvaToOff $expRva
+            $numNames = [System.BitConverter]::ToUInt32($hookBytes, $expOff + 24)
+            $namesRva = [System.BitConverter]::ToUInt32($hookBytes, $expOff + 32)
+            $namesOff = & $rvaToOff $namesRva
+            $exports = [System.Collections.Generic.List[string]]::new()
+            for ($i = 0; $i -lt $numNames; $i++) {
+              $nameRva = [System.BitConverter]::ToUInt32($hookBytes, $namesOff + ($i * 4))
+              $nameOff = & $rvaToOff $nameRva
+              $end = $nameOff
+              while ($end -lt $hookBytes.Length -and $hookBytes[$end] -ne 0) { $end++ }
+              $exports.Add([System.Text.Encoding]::ASCII.GetString($hookBytes, $nameOff, $end - $nameOff))
+            }
+            foreach ($reqExport in @('kelvaroq_on_title_mapped', 'coroq_on_title_mapped')) {
+              if ($exports -cnotcontains $reqExport) {
+                throw "vise_kelvaroq_hook.dll missing required export '$reqExport' (found: $($exports -join ', '))"
+              }
+            }
+          } finally {
+            $kelvaroqZip.Dispose()
+          }
           Copy-Item -LiteralPath $kelvaroqPackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Kelvaroq-$version-windows-x64.zip") -Force
           Copy-Item -LiteralPath $runnerPackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Runner-Bundle-$version-windows-x64.zip") -Force
           Copy-Item -LiteralPath $offlinePackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Developer-SDK-$version-windows-x64.zip") -Force
@@ -364,7 +424,7 @@ jobs:
           assets=(
             "${manager_bundle}#VISE Manager ${TAG} App & Auto-Updater (Windows)"
             "${win_bundle}#VISE ${TAG} for Windows"
-            "${kelvaroq_bundle}#VISE ${TAG} for Kelvaroq"
+            "${kelvaroq_bundle}#VISE ${TAG} for Kelvaroq & Coroq"
             "${linux_bundle}#VISE ${TAG} for Linux / SteamOS"
             "${dev_sdk}#VISE ${TAG} Developer SDK"
             "dist/SHA256SUMS.txt"

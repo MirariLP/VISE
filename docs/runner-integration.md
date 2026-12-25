@@ -51,6 +51,15 @@ Because `xinput1_4.dll` is imported directly by `victory.exe` and is not a Windo
 
 The proxy lazily loads `%SystemRoot%\System32\xinput1_4.dll` via `InitOnceExecuteOnce` and transparently forwards all seven standard exports (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputEnable`, `XInputGetBatteryInformation`, `XInputGetKeystroke`, `XInputGetAudioDeviceIds`).
 
+### Script-Hook Hosts (Kelvaroq & Coroq 1.5.1+)
+
+**Coroq** (a Kelvaroq fork installing to `C:\Program Files\Coroq` or a portable folder with `Coroq.exe` / `coroq-cli.exe` / `coroq-desktop.exe` / `coroq_simd.dll`, and storing user data under `%LOCALAPPDATA%\Coroq\mods` and `%APPDATA%\Coroq\settings`) and **Kelvaroq** ignore `xinput1_4.dll` proxy DLLs. Instead, they load x64 script-hook DLLs after mapping the title image and invoke `coroq_on_title_mapped` (Coroq) or `kelvaroq_on_title_mapped` (Kelvaroq) with an identical 32-byte title-info struct (`struct_size`, `version = 1`, `image_base`, `image_size`, `exe_path`).
+
+VISE's `adapters/kelvaroq/` adapter (`vise_kelvaroq_hook.dll`, packaged in `VISE-Kelvaroq-<version>-windows-x64.zip`) exports both `kelvaroq_on_title_mapped` and `coroq_on_title_mapped` backed by a shared one-shot bootstrapper that forwards `(image_base, image_size)` to `vise_core_set_game_image` and starts `vise_core.dll` from its own folder.
+
+- **Coroq install:** extract `VISE-Kelvaroq-<version>-windows-x64.zip` into its own dedicated folder (keep `vise_kelvaroq_hook.dll`, `vise_core.dll`, `ViceHook.dll`, `profiles/`, `plugins/`, `scripts/`, and `vise.ini` together; do **not** drop `xinput1_4.dll` into `C:\Program Files\Coroq` or `%LOCALAPPDATA%\Coroq`). Open Coroq's **Mods** tab, click **Add a mod...**, and select `vise_kelvaroq_hook.dll`.
+- **Verification:** after launch, `vise-kelvaroq.log` in the hook folder records the invoking entry point (`entry=coroq_on_title_mapped` or `entry=kelvaroq_on_title_mapped`), mapped image base/size, and bootstrap status alongside `vise.log`. See [VISE for Kelvaroq](kelvaroq.md) for full script-hook notes.
+
 ---
 
 ## 3. Mapped-Image Boot Lifecycle
@@ -238,6 +247,7 @@ ViceHook and Kerosene overlays require `enable_overlay = true` under `[vise]` in
 | PengVIn launcher says `Built for an old PengVIn` after importing `libvise-luau.so` | PengVIn's plugin UI is a different ABI from VISE's `LD_PRELOAD` runtime. `libvise_core.so` and `plugins/libvise-luau.so` are not launcher plugins. | Remove the `.so` from the launcher plugin list and from `mods/`. Install the Linux bundle with `./Install-VISE.sh --install` (or `--game-dir` / `--pengvin`) and launch with `./run-with-vise.sh`. See [Linux runner guide](linux-runner-guide.md). |
 | VISE Menu is invisible, or the frame rate collapses, with ReShade | ReShade wraps DXGI and takes a separate D3D11 device, swap chain, or window. | VISE Menu detects ReShade (a loaded module, ReShade exports on `dxgi.dll` / `d3d12.dll` / `d3d11.dll`, or a runner-dir proxy plus `ReShade.ini` / `ReShade.log`) and switches to the in-process DX12 overlay (`OverlayDx12`). Force that path with `VISE_MENU_OVERLAY=dx12`. `VISE_MENU_OVERLAY=d3d11` is the manual override when ReShade is absent. Keep `enable_overlay = true` so Kerosene can still draw. |
 | The process dies inside Present with NVIDIA Streamline loaded | Streamline proxies `Present` and `Present1`. A hook that composites on every entry recurses until the stack overflows. | VISE counts Present depth on the calling thread. A nested Present, including Present calling Present1, skips a second overlay pass. A proxy cycle at depth 8 returns `S_OK`. `Present1` and `ResizeBuffers1` stay unhooked when they share a vtable slot with `Present` or `ResizeBuffers`, or when that slot already points at the detour. |
+| VISE never loads under Coroq after dropping `xinput1_4.dll` into `C:\Program Files\Coroq` or `%LOCALAPPDATA%\Coroq` | Coroq (`v1.5.1+`) ignores `xinput1_4.dll` proxy DLLs and loads script hooks through its **Mods** tab (`coroq_on_title_mapped`). | Remove any stray `xinput1_4.dll` from the Coroq install folder. Extract `VISE-Kelvaroq-<version>-windows-x64.zip` into its own folder and add `vise_kelvaroq_hook.dll` in Coroq via **Mods → Add a mod...**. Check `vise-kelvaroq.log` (`entry=coroq_on_title_mapped`) and `vise.log` in that folder after launch. |
 
 ---
 

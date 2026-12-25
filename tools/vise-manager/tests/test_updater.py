@@ -1387,3 +1387,93 @@ def test_perform_update_patches_existing_vicehook_ini_missing_reload_key(tmp_pat
     )
     assert res2.ok is True, res2.error
     assert (runner / "ViceHook.ini").read_bytes() == custom
+
+
+def test_coroq_and_kelvaroq_refuse_xinput_proxy_updates(tmp_path: Path) -> None:
+    from vise_manager.updater import uninstall_vise
+
+    coroq_dir = tmp_path / "Program Files" / "Coroq"
+    coroq_dir.mkdir(parents=True)
+    (coroq_dir / "Coroq.exe").write_bytes(b"MZ coroq")
+    (coroq_dir / "coroq-cli.exe").write_bytes(b"MZ coroq-cli")
+    (coroq_dir / "coroq_simd.dll").write_bytes(b"MZ simd")
+    coroq_before = snapshot_tree(coroq_dir)
+
+    coroq_install = RunnerInstall(
+        id="coroq-test",
+        launcher="Coroq",
+        label="Coroq",
+        runner_dir=coroq_dir,
+        detected_by="custom",
+        source_path=coroq_dir,
+        is_custom=True,
+    )
+    release = make_release("1.0.0")
+    plan = plan_update(coroq_install, inspect_install(coroq_dir), release)
+    assert plan.needs_update is False
+    assert "Coroq" in plan.reason
+    assert "coroq_on_title_mapped" in plan.reason
+    assert "xinput1_4.dll" in plan.reason
+
+    fetched = {"called": False}
+
+    def should_not_fetch(_rel: ReleaseInfo) -> bytes:
+        fetched["called"] = True
+        return build_bundle_zip("1.0.0")
+
+    res = perform_update(
+        plan,
+        work_dir=tmp_path / "work-coroq",
+        fetch_bytes=should_not_fetch,
+        running_processes_fn=lambda _dir: [],
+    )
+    assert res.ok is False
+    assert res.updated is False
+    assert fetched["called"] is False
+    assert res.error is not None
+    assert "Coroq" in res.error
+    assert "coroq_on_title_mapped" in res.error
+    assert "vise_kelvaroq_hook.dll" in res.error
+    assert not (coroq_dir / "xinput1_4.dll").exists()
+    assert snapshot_tree(coroq_dir) == coroq_before
+
+    # %LOCALAPPDATA%\Coroq user-data directory is also refused.
+    local_coroq = tmp_path / "Local" / "Coroq"
+    (local_coroq / "mods").mkdir(parents=True)
+    local_before = snapshot_tree(local_coroq)
+    local_plan = plan_update(make_install(local_coroq), None, release)
+    assert local_plan.needs_update is False
+    assert "Coroq" in local_plan.reason
+    local_res = perform_update(
+        local_plan,
+        work_dir=tmp_path / "work-local",
+        fetch_bytes=should_not_fetch,
+        running_processes_fn=lambda _dir: [],
+    )
+    assert local_res.ok is False
+    assert fetched["called"] is False
+    assert snapshot_tree(local_coroq) == local_before
+
+    # Extracted vise_kelvaroq_hook.dll bundle directory is also protected on update & uninstall.
+    hook_dir = tmp_path / "vise-kelvaroq"
+    hook_dir.mkdir()
+    (hook_dir / "vise_kelvaroq_hook.dll").write_bytes(b"MZ hook")
+    (hook_dir / "vise_core.dll").write_bytes(b"MZ core")
+    hook_before = snapshot_tree(hook_dir)
+    hook_plan = plan_update(make_install(hook_dir), None, release)
+    assert hook_plan.needs_update is False
+    assert "vise_kelvaroq_hook.dll" in hook_plan.reason
+    hook_res = perform_update(
+        hook_plan,
+        work_dir=tmp_path / "work-hook",
+        fetch_bytes=should_not_fetch,
+        running_processes_fn=lambda _dir: [],
+    )
+    assert hook_res.ok is False
+    assert fetched["called"] is False
+    assert snapshot_tree(hook_dir) == hook_before
+
+    un = uninstall_vise(hook_dir, running_processes_fn=lambda _dir: [])
+    assert un.ok is False
+    assert un.error is not None and "vise_kelvaroq_hook.dll" in un.error
+    assert snapshot_tree(hook_dir) == hook_before

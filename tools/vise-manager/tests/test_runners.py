@@ -10,8 +10,10 @@ from vise_manager.models import RunnerError
 from vise_manager.runners import (
     add_custom_runner,
     detect_runners,
+    detect_script_hook_host,
     find_runner_exe,
     inspect_install,
+    script_hook_guidance,
 )
 
 
@@ -498,7 +500,6 @@ def test_inspect_install_accepts_legacy_runner_bundle_schema(tmp_path: Path) -> 
         ("LarpSandwich", "LarpSandwich.exe", "LarpSandwich"),
         ("LMB", "LMB-64.exe", "LMB"),
         ("LarpMoreBetter", "LarpMoreBetter.exe", "LMB"),
-        ("Coroq", "Coroq.exe", "Coroq"),
         ("CNF-KittyGasm", "CNF-KittyGasm.exe", "KittyGasm"),
         ("CNF", "CNF - Inevitable Build.exe", "CNF"),
         ("Inevitable", "Inevitable.exe", "Inevitable"),
@@ -567,19 +568,100 @@ def test_proxy_detection_skips_kelvaroq_and_linux_elf(tmp_path: Path) -> None:
     kelvaroq = tmp_path / "Kelvaroq"
     kelvaroq.mkdir()
     (kelvaroq / "Kelvaroq.exe").touch()
-    with pytest.raises(RunnerError):
+    assert detect_script_hook_host(kelvaroq) == "Kelvaroq"
+    with pytest.raises(RunnerError) as exc_kelvaroq:
         add_custom_runner(kelvaroq)
+    assert "Kelvaroq" in str(exc_kelvaroq.value)
+    assert "kelvaroq_on_title_mapped" in str(exc_kelvaroq.value)
+    assert "xinput1_4.dll" in str(exc_kelvaroq.value)
+
     hook = tmp_path / "LarpHooks"
     hook.mkdir()
     (hook / "vise_kelvaroq_hook.dll").touch()
     (hook / "vise_core.dll").touch()
     (hook / "utility.exe").touch()
-    with pytest.raises(RunnerError):
+    assert detect_script_hook_host(hook) == "Kelvaroq / Coroq"
+    assert find_runner_exe(hook) is None
+    with pytest.raises(RunnerError) as exc_hook:
         add_custom_runner(hook)
+    assert "vise_kelvaroq_hook.dll" in str(exc_hook.value)
+    assert "Coroq" in str(exc_hook.value)
+
     linux = tmp_path / "PengVIn-Linux"
     linux.mkdir()
     (linux / "nativ64").write_bytes(b"\x7fELF")
     assert detect_runners({"LOCALAPPDATA": str(tmp_path)}) == []
+
+
+def test_coroq_recognized_as_script_hook_host_and_skipped_for_xinput(tmp_path: Path) -> None:
+    local = tmp_path / "Local"
+    roaming = tmp_path / "Roaming"
+
+    # Standard Program Files / portable Coroq install layout (Coroq 1.5.1).
+    coroq_prog = tmp_path / "Program Files" / "Coroq"
+    coroq_prog.mkdir(parents=True)
+    for name in ("Coroq.exe", "coroq-cli.exe", "coroq-desktop.exe", "coroq_simd.dll", "utility.exe"):
+        (coroq_prog / name).write_bytes(b"MZ")
+
+    # Coroq portable / CLI-only folder and wrapper bin/ layout under LOCALAPPDATA.
+    coroq_cli_dir = local / "Programs" / "Coroq"
+    coroq_cli_dir.mkdir(parents=True)
+    (coroq_cli_dir / "coroq-cli.exe").write_bytes(b"MZ")
+    (coroq_cli_dir / "utility.exe").write_bytes(b"MZ")
+
+    coroq_release = local / "Coroq-release" / "bin"
+    coroq_release.mkdir(parents=True)
+    (coroq_release / "Coroq.exe").write_bytes(b"MZ")
+    (coroq_release / "utility.exe").write_bytes(b"MZ")
+
+    # Coroq user-data directories (%LOCALAPPDATA%\Coroq\mods and %APPDATA%\Coroq\settings).
+    coroq_local_data = local / "Coroq"
+    (coroq_local_data / "mods").mkdir(parents=True)
+    coroq_roaming_data = roaming / "Coroq"
+    (coroq_roaming_data / "settings").mkdir(parents=True)
+
+    # Even a Coroq folder nested inside a known launcher root must be skipped.
+    nested_coroq = local / "AmericasLauncher" / "sources" / "Coroq" / "bin"
+    nested_coroq.mkdir(parents=True)
+    (nested_coroq / "Coroq.exe").write_bytes(b"MZ")
+    (nested_coroq / "coroq_simd.dll").write_bytes(b"MZ")
+
+    # Standard proxy runner next door is still detected normally.
+    hustler_bin = local / "Hustler-release" / "bin"
+    hustler_bin.mkdir(parents=True)
+    (hustler_bin / "Hustler.exe").write_bytes(b"MZ")
+
+    for target in (
+        coroq_prog,
+        coroq_prog / "Coroq.exe",
+        coroq_prog / "coroq-cli.exe",
+        coroq_prog / "coroq_simd.dll",
+        coroq_cli_dir,
+        coroq_release.parent,
+        coroq_local_data,
+        coroq_local_data / "mods",
+        coroq_roaming_data,
+        coroq_roaming_data / "settings",
+    ):
+        assert detect_script_hook_host(target) == "Coroq", f"expected Coroq for {target}"
+        with pytest.raises(RunnerError) as exc_info:
+            add_custom_runner(target)
+        message = str(exc_info.value)
+        assert "Coroq" in message
+        assert "xinput1_4.dll" in message
+        assert "coroq_on_title_mapped" in message
+        assert "vise_kelvaroq_hook.dll" in message
+        assert "Mods" in message
+
+    assert detect_script_hook_host(hustler_bin) is None
+    assert find_runner_exe(coroq_prog) is None
+    assert find_runner_exe(coroq_cli_dir) is None
+    assert find_runner_exe(coroq_release) is None
+    assert "Add a mod" in script_hook_guidance("Coroq")
+
+    detected = detect_runners({"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+    assert [entry.runner_dir for entry in detected] == [hustler_bin.resolve()]
+    assert [entry.launcher for entry in detected] == ["Hustler"]
 
 
 def test_local_vodka_config_redirect(tmp_path: Path) -> None:

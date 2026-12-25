@@ -1,8 +1,10 @@
-// Kelvaroq script hook that bootstraps VISE Core.
+// Kelvaroq / Coroq script hook that bootstraps VISE Core.
 //
-// Kelvaroq loads this DLL as a script hook and calls kelvaroq_on_title_mapped
-// after mapping the game executable (before its first code). VISE Core, its
-// profiles and plugins live beside this DLL; see docs/mods.md in Kelvaroq.
+// Kelvaroq and Coroq (v1.5.1+) load this DLL as a script hook and call
+// kelvaroq_on_title_mapped or coroq_on_title_mapped after mapping the game
+// executable (before its first code). VISE Core, its profiles and plugins
+// live beside this DLL; see docs/mods.md in Kelvaroq and
+// launcher/docs/script-hooks.md in Coroq.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -13,9 +15,10 @@
 
 #include <windows.h>
 
-#include <mutex>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 namespace {
@@ -28,8 +31,16 @@ struct KelvaroqTitleInfo {
     const wchar_t* exe_path;
 };
 
-// ABI contract from Kelvaroq docs/mods.md section 3.
+using CoroqTitleInfo = KelvaroqTitleInfo;
+
+// ABI contract from Kelvaroq docs/mods.md section 3 and Coroq launcher/docs/script-hooks.md.
 static_assert(sizeof(KelvaroqTitleInfo) == 32, "KelvaroqTitleInfo layout changed");
+static_assert(sizeof(CoroqTitleInfo) == 32, "CoroqTitleInfo layout changed");
+static_assert(offsetof(KelvaroqTitleInfo, struct_size) == 0, "KelvaroqTitleInfo::struct_size offset changed");
+static_assert(offsetof(KelvaroqTitleInfo, version) == 4, "KelvaroqTitleInfo::version offset changed");
+static_assert(offsetof(KelvaroqTitleInfo, image_base) == 8, "KelvaroqTitleInfo::image_base offset changed");
+static_assert(offsetof(KelvaroqTitleInfo, image_size) == 16, "KelvaroqTitleInfo::image_size offset changed");
+static_assert(offsetof(KelvaroqTitleInfo, exe_path) == 24, "KelvaroqTitleInfo::exe_path offset changed");
 
 using ViseCoreBootstrapFn = int(__cdecl*)(const wchar_t* root_dir);
 using ViseCoreSetGameImageFn = void(__cdecl*)(const void*, std::uint64_t);
@@ -93,11 +104,13 @@ void append_log(const std::wstring& dir, const std::string& line)
     CloseHandle(file);
 }
 
-int start_core(const KelvaroqTitleInfo& info)
+std::int32_t start_core(const KelvaroqTitleInfo& info, const char* host_entry)
 {
     const std::wstring root_dir = module_directory(g_self_module);
     if (root_dir.empty())
         return 1;
+
+    const std::string entry = (host_entry && host_entry[0] != '\0') ? host_entry : "unknown";
 
     std::wstring core_path = root_dir;
     if (core_path.back() != L'\\' && core_path.back() != L'/')
@@ -107,7 +120,7 @@ int start_core(const KelvaroqTitleInfo& info)
     const HMODULE core = LoadLibraryExW(core_path.c_str(), nullptr,
                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (core == nullptr) {
-        append_log(root_dir, "refused: LoadLibraryExW(vise_core.dll) failed, error=" +
+        append_log(root_dir, "refused (entry=" + entry + "): LoadLibraryExW(vise_core.dll) failed, error=" +
                                  std::to_string(GetLastError()) + " core_path=" +
                                  utf16_to_utf8(core_path));
         return 3;
@@ -118,7 +131,7 @@ int start_core(const KelvaroqTitleInfo& info)
             GetProcAddress(core, "vise_core_bootstrap")));
     if (bootstrap_fn == nullptr) {
         FreeLibrary(core);
-        append_log(root_dir, "refused: vise_core.dll has no vise_core_bootstrap export");
+        append_log(root_dir, "refused (entry=" + entry + "): vise_core.dll has no vise_core_bootstrap export");
         return 4;
     }
 
@@ -126,7 +139,7 @@ int start_core(const KelvaroqTitleInfo& info)
     std::snprintf(base_hex, sizeof(base_hex), "0x%llX",
                   static_cast<unsigned long long>(
                       reinterpret_cast<std::uintptr_t>(info.image_base)));
-    append_log(root_dir, std::string("title mapped: base=") + base_hex +
+    append_log(root_dir, "title mapped: entry=" + entry + " base=" + base_hex +
                              " size=" + std::to_string(info.image_size) +
                              " root=" + utf16_to_utf8(root_dir));
 
@@ -137,12 +150,29 @@ int start_core(const KelvaroqTitleInfo& info)
     const int bootstrap_result = bootstrap_fn(root_dir.c_str());
     if (bootstrap_result != 1) {
         FreeLibrary(core);
-        append_log(root_dir, "refused: vise_core_bootstrap returned " +
+        append_log(root_dir, "refused (entry=" + entry + "): vise_core_bootstrap returned " +
                                  std::to_string(bootstrap_result));
         return 2;
     }
-    append_log(root_dir, "vise_core bootstrap started");
+    append_log(root_dir, "vise_core bootstrap started (entry=" + entry + ")");
     return 0;
+}
+
+std::int32_t on_title_mapped(const KelvaroqTitleInfo* info, const char* host_entry) noexcept
+{
+    if (!info || info->struct_size < sizeof(KelvaroqTitleInfo) || info->version != 1)
+        return 1;
+
+    // Keep the result of the one bootstrap attempt across both host entry points,
+    // including failures, so repeated or cross-export calls are safe no-ops.
+    static std::once_flag once;
+    static std::int32_t result = 1;
+    try {
+        std::call_once(once, [info, host_entry] { result = start_core(*info, host_entry); });
+    } catch (...) {
+        return 1;
+    }
+    return result;
 }
 
 } // namespace
@@ -150,18 +180,13 @@ int start_core(const KelvaroqTitleInfo& info)
 extern "C" __declspec(dllexport) std::int32_t __cdecl
 kelvaroq_on_title_mapped(const KelvaroqTitleInfo* info) noexcept
 {
-    if (!info || info->struct_size < sizeof(KelvaroqTitleInfo) || info->version != 1)
-        return 1;
+    return on_title_mapped(info, "kelvaroq_on_title_mapped");
+}
 
-    // Keep the result of the one bootstrap attempt, including failures.
-    static std::once_flag once;
-    static int result = 1;
-    try {
-        std::call_once(once, [info] { result = start_core(*info); });
-    } catch (...) {
-        return 1;
-    }
-    return result;
+extern "C" __declspec(dllexport) std::int32_t __cdecl
+coroq_on_title_mapped(const CoroqTitleInfo* info) noexcept
+{
+    return on_title_mapped(info, "coroq_on_title_mapped");
 }
 
 // Core owns a worker thread. Keep it loaded for the process lifetime and

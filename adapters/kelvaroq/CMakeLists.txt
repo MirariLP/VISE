@@ -1,9 +1,10 @@
-# Kelvaroq script-hook adapter (vise_kelvaroq_hook.dll).
+# Kelvaroq / Coroq script-hook adapter (vise_kelvaroq_hook.dll).
 #
-# Kelvaroq ignores proxy DLLs in the game folder and loads .asi files only
-# through a loader. Instead it calls kelvaroq_on_title_mapped() on each script
-# hook; this adapter uses that callback to bootstrap vise_core.dll from the
-# hook's own folder, the same way xinput1_4.dll does for runner installs.
+# Kelvaroq and Coroq (v1.5.1+) ignore proxy DLLs in the game/install folder and
+# load .asi files only through a loader. Instead they call
+# kelvaroq_on_title_mapped() or coroq_on_title_mapped() on each script hook;
+# this adapter uses that callback to bootstrap vise_core.dll from the hook's
+# own folder, the same way xinput1_4.dll does for runner installs.
 
 if(NOT WIN32)
     return()
@@ -58,8 +59,17 @@ if(BUILD_TESTING)
         COMMAND vise_kelvaroq_hook_tests
             "$<TARGET_FILE:vise_adapter_kelvaroq>"
             "$<TARGET_FILE:vise_kelvaroq_fake_core>"
+            kelvaroq_on_title_mapped
     )
     set_tests_properties(vise.adapter.kelvaroq PROPERTIES TIMEOUT 20)
+
+    add_test(NAME vise.adapter.kelvaroq.coroq
+        COMMAND vise_kelvaroq_hook_tests
+            "$<TARGET_FILE:vise_adapter_kelvaroq>"
+            "$<TARGET_FILE:vise_kelvaroq_fake_core>"
+            coroq_on_title_mapped
+    )
+    set_tests_properties(vise.adapter.kelvaroq.coroq PROPERTIES TIMEOUT 20)
 endif()
 
 if(BUILD_TESTING)
@@ -75,5 +85,12 @@ if(BUILD_TESTING)
     endif()
     add_dependencies(vise_kelvaroq_hook_tests vise_kelvaroq_legacy_core)
     add_test(NAME vise.adapter.kelvaroq.legacy COMMAND vise_kelvaroq_hook_tests
-        "$<TARGET_FILE:vise_adapter_kelvaroq>" "$<TARGET_FILE:vise_kelvaroq_legacy_core>")
+        "$<TARGET_FILE:vise_adapter_kelvaroq>" "$<TARGET_FILE:vise_kelvaroq_legacy_core>"
+        kelvaroq_on_title_mapped)
+    set_tests_properties(vise.adapter.kelvaroq.legacy PROPERTIES TIMEOUT 20)
+
+    add_test(NAME vise.adapter.kelvaroq.coroq.legacy COMMAND vise_kelvaroq_hook_tests
+        "$<TARGET_FILE:vise_adapter_kelvaroq>" "$<TARGET_FILE:vise_kelvaroq_legacy_core>"
+        coroq_on_title_mapped)
+    set_tests_properties(vise.adapter.kelvaroq.coroq.legacy PROPERTIES TIMEOUT 20)
 endif()

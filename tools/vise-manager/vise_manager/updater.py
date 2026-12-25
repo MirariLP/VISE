@@ -42,8 +42,10 @@ from .runners import (
     MANIFEST_FILE_NAME,
     PROXY_DISABLED_NAME,
     PROXY_ENABLED_NAME,
+    detect_script_hook_host,
     find_runner_exe,
     inspect_install,
+    script_hook_guidance,
 )
 
 GITHUB_API_URL = "https://api.github.com/repos/letilav0/VISE/releases/latest"
@@ -418,6 +420,20 @@ def plan_update(install: RunnerInstall, bundle: InstalledBundle | None, release:
         raise UpdateError(f"Latest release version is not valid: {release.version!r}")
 
     current = bundle.version if bundle is not None else None
+    script_hook_host = detect_script_hook_host(install.runner_dir)
+    if script_hook_host is None and install.launcher.strip().lower() in ("coroq", "kelvaroq"):
+        script_hook_host = "Coroq" if install.launcher.strip().lower() == "coroq" else "Kelvaroq"
+    if script_hook_host is not None:
+        return UpdatePlan(
+            install_id=install.id,
+            runner_dir=install.runner_dir,
+            current_version=current if isinstance(current, str) and current.strip() else None,
+            latest_version=release.version,
+            needs_update=False,
+            release=release,
+            reason=script_hook_guidance(script_hook_host),
+        )
+
     current_v = _parse_version(current) if isinstance(current, str) else None
     manifest_missing = bundle is None or not isinstance(current, str) or not current.strip()
 
@@ -1250,6 +1266,10 @@ def perform_update(
         if not runner_dir.is_dir():
             raise UpdateError(f"Runner directory does not exist: {runner_dir}")
 
+        script_hook_host = detect_script_hook_host(runner_dir)
+        if script_hook_host is not None:
+            raise UpdateError(script_hook_guidance(script_hook_host))
+
         check_running = running_processes_fn if running_processes_fn is not None else find_running_runner_processes
         running = check_running(runner_dir)
         if running:
@@ -1531,6 +1551,9 @@ def uninstall_vise(
         directory = Path(runner_dir)
         if not directory.is_dir():
             raise UpdateError(f"Runner directory does not exist: {directory}")
+
+        if (directory / "vise_kelvaroq_hook.dll").is_file():
+            raise UpdateError(script_hook_guidance("Kelvaroq / Coroq"))
 
         check_running = running_processes_fn if running_processes_fn is not None else find_running_runner_processes
         running = check_running(directory)

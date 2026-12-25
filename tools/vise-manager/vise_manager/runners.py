@@ -46,7 +46,6 @@ _RUNNER_EXE_PATTERNS: tuple[str, ...] = (
     "larpsandwich*.exe",
     "lmb*.exe",
     "larpmorebetter*.exe",
-    "coroq*.exe",
     "cnf*.exe",
     "inevitable*.exe",
     "fidelity-hustler*.exe",
@@ -108,6 +107,7 @@ _NON_RUNNER_EXE_PATTERNS: tuple[str, ...] = (
     "*launcher*",
     "*helper*",
     "kelvaroq*",
+    "coroq*",
     "vc_redist*",
     "build-script-*",
     "game_*",
@@ -137,6 +137,7 @@ _OBVIOUS_RUNNER_SUBDIRS: tuple[tuple[str, ...], ...] = (
 _NATIVE_MODE_DLLS: tuple[str, ...] = ("hustler_game.dll", "darner_native.dll", "render.pack")
 _NATIVE_MODE_LAUNCHERS: tuple[str, ...] = ("PLAY.cmd", "START.cmd", "MAKE.cmd")
 _KELVAROQ_HOOK_NAME = "vise_kelvaroq_hook.dll"
+_COROQ_MARKER_DLLS: tuple[str, ...] = ("coroq_simd.dll",)
 
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
@@ -233,15 +234,130 @@ def _is_non_runner_exe(name: str) -> bool:
     return any(fnmatch.fnmatchcase(stem, pattern) for pattern in _NON_RUNNER_EXE_PATTERNS)
 
 
+def _manifest_has_entry_hook(directory: Path) -> bool:
+    """Return True when ``vise-bundle.json`` declares a script-hook ``entry_hook``."""
+    manifest_path = directory / MANIFEST_FILE_NAME
+    try:
+        if not manifest_path.is_file() or _is_reparse_point(manifest_path):
+            return False
+        data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    hook = data.get("entry_hook")
+    return isinstance(hook, str) and bool(hook.strip())
+
+
+def _dir_script_hook_host(directory: Path) -> str | None:
+    """Inspect one directory (non-recursive) for Coroq or Kelvaroq script-hook markers."""
+    if not _safe_dir(directory):
+        return None
+    for entry in _iter_files(directory):
+        low = entry.name.lower()
+        if low in _COROQ_MARKER_DLLS:
+            return "Coroq"
+        if entry.suffix.lower() == ".exe":
+            stem = entry.stem.lower()
+            if fnmatch.fnmatchcase(stem, "coroq*"):
+                return "Coroq"
+            if fnmatch.fnmatchcase(stem, "kelvaroq*"):
+                return "Kelvaroq"
+    try:
+        if (directory / _KELVAROQ_HOOK_NAME).is_file() or _manifest_has_entry_hook(directory):
+            return "Kelvaroq / Coroq"
+        name_low = directory.name.lower()
+        if name_low == "coroq" and (
+            (directory / "mods").is_dir()
+            or (directory / "settings").is_dir()
+            or (directory / "settings").is_file()
+        ):
+            return "Coroq"
+        if name_low in ("mods", "settings") and directory.parent.name.lower() == "coroq":
+            return "Coroq"
+    except OSError:
+        return None
+    return None
+
+
+def detect_script_hook_host(path: str | Path) -> str | None:
+    """Identify a non-proxy script-hook host (Coroq / Kelvaroq) from a file or folder.
+
+    Returns ``"Coroq"`` for Coroq installs (``Coroq.exe``, ``coroq-cli.exe``,
+    ``coroq-desktop.exe``, ``coroq_simd.dll``) or Coroq user-data folders
+    (``%LOCALAPPDATA%\\Coroq``, ``%APPDATA%\\Coroq``), ``"Kelvaroq"`` for
+    Kelvaroq installs, ``"Kelvaroq / Coroq"`` for an extracted
+    ``vise_kelvaroq_hook.dll`` bundle folder, or ``None`` for standard
+    ``xinput1_4.dll`` proxy runners.
+    """
+    try:
+        target = Path(path)
+    except (TypeError, ValueError):
+        return None
+    try:
+        if target.is_file():
+            low = target.name.lower()
+            if low in _COROQ_MARKER_DLLS:
+                return "Coroq"
+            if target.suffix.lower() == ".exe":
+                stem = target.stem.lower()
+                if fnmatch.fnmatchcase(stem, "coroq*"):
+                    return "Coroq"
+                if fnmatch.fnmatchcase(stem, "kelvaroq*"):
+                    return "Kelvaroq"
+            parent_host = _dir_script_hook_host(target.parent)
+            if parent_host is not None:
+                return parent_host
+            if low == _KELVAROQ_HOOK_NAME:
+                return "Kelvaroq / Coroq"
+            return None
+    except OSError:
+        return None
+
+    host = _dir_script_hook_host(target)
+    if host is not None:
+        return host
+    for parts in _OBVIOUS_RUNNER_SUBDIRS:
+        sub_host = _dir_script_hook_host(target.joinpath(*parts))
+        if sub_host is not None:
+            return sub_host
+    return None
+
+
+def script_hook_guidance(host: str) -> str:
+    """Return user-facing hook-mode guidance for non-proxy script-hook hosts."""
+    if host == "Coroq":
+        return (
+            "Coroq ignores xinput1_4.dll proxy DLLs and loads VISE as a script hook "
+            "via coroq_on_title_mapped. Extract VISE-Kelvaroq-<version>-windows-x64.zip "
+            "to its own dedicated folder (do not drop xinput1_4.dll into the Coroq folder) "
+            "and add vise_kelvaroq_hook.dll from Coroq's Mods tab (Add a mod...)."
+        )
+    if host == "Kelvaroq":
+        return (
+            "Kelvaroq ignores xinput1_4.dll proxy DLLs and loads VISE as a script hook "
+            "via kelvaroq_on_title_mapped. Extract VISE-Kelvaroq-<version>-windows-x64.zip "
+            "to its own dedicated folder and add vise_kelvaroq_hook.dll from Kelvaroq's "
+            "Mods tab (Add a script hook.)."
+        )
+    return (
+        "This folder contains a Kelvaroq / Coroq script-hook bundle "
+        "(vise_kelvaroq_hook.dll), not a Windows xinput1_4.dll proxy runner. "
+        "Load vise_kelvaroq_hook.dll from Coroq's Mods tab (Add a mod...) or "
+        "Kelvaroq's Mods tab (Add a script hook.) instead of installing xinput1_4.dll here."
+    )
+
+
 def find_runner_exe(runner_dir: Path) -> Path | None:
     """Best-effort lookup of the runner executable directly inside ``runner_dir``.
 
     Known runner executable names win over a single unknown ``.exe`` fallback.
-    Installer/setup/launcher names are ignored. Returns ``None`` when nothing
-    plausible is found or the folder does not exist.
+    Installer/setup/launcher names and script-hook hosts (Kelvaroq/Coroq) are
+    ignored. Returns ``None`` when nothing plausible is found or the folder does
+    not exist.
     """
     directory = Path(runner_dir)
-    if not directory.is_dir() or (directory / _KELVAROQ_HOOK_NAME).is_file():
+    if not directory.is_dir() or _dir_script_hook_host(directory) is not None:
         return None
     files = [entry for entry in _iter_files(directory) if entry.suffix.lower() == ".exe"]
     if not files:
@@ -328,7 +444,7 @@ def _has_vise_markers(directory: Path) -> bool:
 
 def _looks_like_runner_dir(directory: Path) -> bool:
     """Return True when ``directory`` looks like a VISE-capable runner folder."""
-    if not _safe_dir(directory) or (directory / _KELVAROQ_HOOK_NAME).is_file():
+    if not _safe_dir(directory) or _dir_script_hook_host(directory) is not None:
         return False
     return (
         find_runner_exe(directory) is not None
@@ -807,7 +923,6 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
         "cointosser": "Hustler",
         "lmb": "LMB",
         "larpmorebetter": "LMB",
-        "coroq": "Coroq",
         "cnf-kittygasm": "KittyGasm",
         "cnf": "CNF",
         "inevitable": "Inevitable",
@@ -825,7 +940,7 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
         for container in (base_path, base_path / "Programs"):
             for child in _appdata_children(container):
                 low = child.name.lower()
-                if "vodka" in low or "bogdy" in low or low.startswith(("revictory", "victory")):
+                if "vodka" in low or "bogdy" in low or low.startswith(("revictory", "victory", "kelvaroq", "coroq")):
                     continue
                 matched_label: str | None = None
                 for prefix, label in known_launchers.items():
@@ -844,9 +959,10 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
     seen_ids: set[str] = set()
     for root, launcher_name in roots:
         for directory in _iter_scan_dirs(root, max_depth=3, max_dirs=120):
-            # The desktop manager installs the Windows xinput bundle. Kelvaroq
-            # hook bundles are installed separately as described in docs/kelvaroq.md.
-            if (directory / _KELVAROQ_HOOK_NAME).is_file():
+            # The desktop manager installs the Windows xinput1_4.dll proxy bundle.
+            # Kelvaroq and Coroq ignore xinput1_4.dll and load vise_kelvaroq_hook.dll
+            # from their Mods tab instead (see docs/kelvaroq.md and docs/runner-integration.md).
+            if _dir_script_hook_host(directory) is not None:
                 continue
             exe = find_runner_exe(directory)
             native_mode = is_native_mode_dir(directory)
@@ -937,10 +1053,17 @@ def add_custom_runner(path: str | Path) -> RunnerInstall:
         raise RunnerError(f"Runner path does not exist: {raw}")
 
     if raw.is_file():
-        if raw.suffix.lower() != ".exe":
+        low_name = raw.name.lower()
+        if raw.suffix.lower() != ".exe" and low_name not in (_KELVAROQ_HOOK_NAME, *_COROQ_MARKER_DLLS):
             raise RunnerError(f"Expected a runner folder or .exe file: {raw}")
+        script_hook_host = detect_script_hook_host(raw)
+        if script_hook_host is not None:
+            raise RunnerError(script_hook_guidance(script_hook_host))
         candidate_root = raw.parent
     elif raw.is_dir():
+        script_hook_host = detect_script_hook_host(raw)
+        if script_hook_host is not None:
+            raise RunnerError(script_hook_guidance(script_hook_host))
         candidate_root = raw
     else:
         raise RunnerError(f"Runner path is not a file or folder: {raw}")
