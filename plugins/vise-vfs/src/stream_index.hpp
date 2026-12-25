@@ -659,6 +659,17 @@ public:
                 continue;
             }
 
+            if (dir_entry.is_directory(entry_ec) && !entry_ec) {
+                const auto u8_dir = dir_entry.path().filename().u8string();
+                const std::string dir_lower = stream_detail::to_lower_ascii(
+                    std::string_view(reinterpret_cast<const char*>(u8_dir.data()), u8_dir.size()));
+                if (dir_lower == ".disabled") {
+                    it.disable_recursion_pending();
+                }
+                it.increment(ec);
+                continue;
+            }
+
             if (dir_entry.is_regular_file(entry_ec) && !entry_ec) {
                 if (next_entries.size() >= max_files) {
                     stats.hit_file_limit = true;

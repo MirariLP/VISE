@@ -3778,6 +3778,8 @@ void test_xml_patch_store_and_layer1_skips() {
     check(vise_vfs::layer1_filename_is_patch("GRIP.VPATCH.JSON"), "vpatch suffix is case-insensitive");
     check(vise_vfs::layer1_skip_directory("patches", 0), "top-level patches skipped");
     check(vise_vfs::layer1_skip_directory("patches", 2), "nested patches skipped");
+    check(vise_vfs::layer1_skip_directory("textures", 0), "top-level textures skipped");
+    check(vise_vfs::layer1_skip_directory(".disabled", 0), "top-level .disabled skipped");
     check(vise_vfs::layer1_skip_directory(".vise_cache", 0), "top-level cache skipped");
     check(!vise_vfs::layer1_skip_directory(".vise_cache", 2), "nested cache name is not a blanket skip");
     check(!vise_vfs::layer1_skip_directory("common", 0), "common mount kept");

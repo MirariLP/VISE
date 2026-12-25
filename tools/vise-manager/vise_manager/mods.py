@@ -13,17 +13,21 @@ Layout rules follow ``docs/launcher-integration.md`` and ``scripts/vise-manage.p
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from pathlib import Path
 
-from .models import ModToggleError, PluginItem, ScriptItem
+from .models import AssetItem, ModToggleError, PluginItem, ScriptItem
 
 __all__ = [
     "list_plugins",
     "toggle_plugin",
     "list_scripts",
     "toggle_script",
+    "list_assets",
+    "toggle_asset",
+    "summarize_existing_mods",
     "is_proxy_enabled",
     "set_proxy_enabled",
     "install_mod_file",
@@ -32,6 +36,9 @@ __all__ = [
 PLUGIN_EXTENSIONS: tuple[str, ...] = (".asi",)
 SCRIPT_EXTENSIONS: tuple[str, ...] = (".luau",)
 TEXTURE_EXTENSIONS: tuple[str, ...] = (".dgtex",)
+MODEL_STREAM_EXTENSIONS: frozenset[str] = frozenset({".zdr", ".zdd", ".zft"})
+TEXTURE_STREAM_EXTENSIONS: frozenset[str] = frozenset({".ztd"})
+ANIM_STREAM_EXTENSIONS: frozenset[str] = frozenset({".zcd", ".mrf", ".zfd", ".zmmd"})
 STREAM_EXTENSIONS: tuple[str, ...] = (
     ".zft",
     ".zdr",
@@ -42,6 +49,25 @@ STREAM_EXTENSIONS: tuple[str, ...] = (
     ".zmap",
     ".ztyp",
     ".zmt",
+    ".zvr",
+    ".zpt",
+    ".mrf",
+    ".zfd",
+    ".zmmd",
+)
+_STREAM_IGNORED_EXTENSIONS: frozenset[str] = frozenset({".txt", ".md", ".ini"})
+_RESERVED_MODS_SUBDIRS: frozenset[str] = frozenset(
+    {"stream", "textures", "patches", ".disabled", ".vise_cache", "bogdymenu"}
+)
+_CORE_PLUGIN_NAMES: frozenset[str] = frozenset(
+    {
+        "vise-menu.asi",
+        "vise-luau.asi",
+        "vise-vfs.asi",
+        "vise-mnk.asi",
+        "vise-console.asi",
+        "vise-textures.asi",
+    }
 )
 _PROTECTED_CORE_NAMES: frozenset[str] = frozenset(
     {"xinput1_4.dll", "xinput1_4.dll.off", "vise_core.dll", "vicehook.dll", "vise.ini", "vise-bundle.json"}
@@ -275,6 +301,365 @@ def toggle_script(runner_dir: Path, name: str, enabled: bool) -> ScriptItem:
         size=_safe_size(dst),
         is_module=False,
     )
+
+
+def _is_reparse(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(os.path, "isjunction", None)
+        return bool(is_junction and is_junction(path))
+    except OSError:
+        return True
+
+
+def _dir_size(directory: Path) -> int:
+    total = 0
+    if _is_reparse(directory) or not directory.is_dir():
+        return 0
+    for current, dir_names, file_names in os.walk(directory):
+        dir_names[:] = [d for d in dir_names if not _is_reparse(Path(current) / d)]
+        for fn in file_names:
+            full = Path(current) / fn
+            if not _is_reparse(full):
+                total += _safe_size(full)
+    return total
+
+
+def _validate_relative_asset_path(raw_rel: str, kind: str) -> tuple[str, ...]:
+    if not isinstance(raw_rel, str):
+        raise ModToggleError(f"Invalid {kind} path: expected a string")
+    cleaned = raw_rel.strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or "\x00" in cleaned:
+        raise ModToggleError(f"Invalid {kind} path: {raw_rel!r}")
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        raise ModToggleError(f"Invalid {kind} path: drive letters are not allowed")
+    parts: list[str] = []
+    for part in cleaned.split("/"):
+        if part in ("", "."):
+            continue
+        if part in ("..", DISABLED_DIR_NAME) or ":" in part or part.startswith("."):
+            raise ModToggleError(f"Invalid {kind} path segment: {part!r}")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+            raise ModToggleError(f"Invalid {kind} path: control characters are not allowed")
+        if part.endswith((".", " ")):
+            raise ModToggleError(f"Invalid {kind} path segment: {part!r}")
+        stem = part.split(".", 1)[0].lower()
+        if part.lower() in _WINDOWS_RESERVED_NAMES or stem in _WINDOWS_RESERVED_NAMES:
+            raise ModToggleError(f"Invalid {kind} path: reserved name {part!r}")
+        parts.append(part)
+    if not parts:
+        raise ModToggleError(f"Invalid {kind} path: empty")
+    return tuple(parts)
+
+
+def _classify_stream_ext(suffix: str) -> str:
+    low = suffix.lower()
+    if low in MODEL_STREAM_EXTENSIONS:
+        return "model"
+    if low in TEXTURE_STREAM_EXTENSIONS:
+        return "texture"
+    if low in ANIM_STREAM_EXTENSIONS:
+        return "anim"
+    return "stream"
+
+
+def _walk_asset_files(root: Path, *, skip_top_dirs: frozenset[str] = frozenset()) -> list[tuple[str, Path]]:
+    """Recursively list regular non-symlink files under ``root`` while skipping ``.disabled``."""
+    results: list[tuple[str, Path]] = []
+    if _is_reparse(root) or not root.is_dir():
+        return results
+    for current, dir_names, file_names in os.walk(root):
+        cur_path = Path(current)
+        is_root = cur_path == root
+        kept_dirs: list[str] = []
+        for d in sorted(dir_names, key=str.lower):
+            low = d.lower()
+            if low == DISABLED_DIR_NAME or low.startswith("."):
+                continue
+            if is_root and low in skip_top_dirs:
+                continue
+            if _is_reparse(cur_path / d):
+                continue
+            kept_dirs.append(d)
+        dir_names[:] = kept_dirs
+        for fn in sorted(file_names, key=str.lower):
+            if fn.startswith("."):
+                continue
+            full = cur_path / fn
+            if _is_reparse(full) or not full.is_file():
+                continue
+            rel = full.relative_to(root).as_posix()
+            results.append((rel, full))
+    return results
+
+
+def list_assets(runner_dir: Path) -> list[AssetItem]:
+    """List installed models, textures, packages, and loose VFS overrides.
+
+    Covers:
+    * ``mods/stream/**`` & ``mods/stream/.disabled/**`` (3D models, drawables,
+      animations, streaming add-ons)
+    * ``mods/textures/**/*.dgtex`` & ``mods/textures/.disabled/**/*.dgtex``
+    * ``packages/<id>/`` & ``packages/.disabled/<id>/``
+    * ``mods/<mount>/**`` & ``mods/.disabled/<mount>/**`` (loose VFS overrides)
+    """
+    runner_dir = Path(runner_dir)
+    items: list[AssetItem] = []
+
+    # 1. Streamed models, drawables, animations, and streaming add-ons (mods/stream/)
+    stream_root = runner_dir / "mods" / "stream"
+    for base, enabled in ((stream_root, True), (stream_root / DISABLED_DIR_NAME, False)):
+        for rel, full in _walk_asset_files(base):
+            ext = full.suffix.lower()
+            if not ext or ext in _STREAM_IGNORED_EXTENSIONS:
+                continue
+            cat = _classify_stream_ext(ext)
+            items.append(
+                AssetItem(
+                    name=rel,
+                    category=cat,
+                    path=_absolute(full),
+                    relative=rel,
+                    enabled=enabled,
+                    size=_safe_size(full),
+                    detail="mods/stream",
+                    toggleable=True,
+                )
+            )
+
+    # 2. DirectStorage textures (mods/textures/*.dgtex)
+    tex_root = runner_dir / "mods" / "textures"
+    for base, enabled in ((tex_root, True), (tex_root / DISABLED_DIR_NAME, False)):
+        for rel, full in _walk_asset_files(base):
+            if full.suffix.lower() != ".dgtex":
+                continue
+            items.append(
+                AssetItem(
+                    name=rel,
+                    category="texture",
+                    path=_absolute(full),
+                    relative=rel,
+                    enabled=enabled,
+                    size=_safe_size(full),
+                    detail="mods/textures",
+                    toggleable=True,
+                )
+            )
+
+    # 3. One-folder VISE mod packages (packages/<id>/)
+    pkg_root = runner_dir / "packages"
+    for base, enabled in ((pkg_root, True), (pkg_root / DISABLED_DIR_NAME, False)):
+        if _is_reparse(base) or not base.is_dir():
+            continue
+        try:
+            children = sorted(base.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            children = []
+        for child in children:
+            if child.name.startswith(".") or _is_reparse(child) or not child.is_dir():
+                continue
+            manifest_path = child / "vise.mod.json"
+            if not manifest_path.is_file():
+                manifest_path = child / "vise-package.json"
+            display_name = child.name
+            version_tag = "packages/"
+            if manifest_path.is_file() and not _is_reparse(manifest_path):
+                try:
+                    meta = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(meta, dict):
+                        if isinstance(meta.get("name"), str) and meta["name"].strip():
+                            display_name = meta["name"].strip()
+                        if isinstance(meta.get("version"), str) and meta["version"].strip():
+                            version_tag = f"v{meta['version'].strip()}"
+                except (OSError, ValueError, UnicodeError):
+                    pass
+            items.append(
+                AssetItem(
+                    name=display_name,
+                    category="package",
+                    path=_absolute(child),
+                    relative=child.name,
+                    enabled=enabled,
+                    size=_dir_size(child),
+                    detail=version_tag,
+                    toggleable=True,
+                )
+            )
+
+    # 4. Loose VFS overrides (mods/<mount>/...)
+    mods_root = runner_dir / "mods"
+    for base, enabled in ((mods_root, True), (mods_root / DISABLED_DIR_NAME, False)):
+        for rel, full in _walk_asset_files(base, skip_top_dirs=_RESERVED_MODS_SUBDIRS):
+            parts = rel.split("/")
+            if len(parts) < 2:
+                continue
+            low_name = full.name.lower()
+            if low_name.endswith(".vpatch.json") or low_name.endswith(".asi") or low_name == "vicehook.dll":
+                continue
+            items.append(
+                AssetItem(
+                    name=rel,
+                    category="override",
+                    path=_absolute(full),
+                    relative=rel,
+                    enabled=enabled,
+                    size=_safe_size(full),
+                    detail=f"{parts[0]}:/",
+                    toggleable=True,
+                )
+            )
+
+    return items
+
+
+def _prune_empty_parents(start: Path, stop: Path) -> None:
+    cur = start
+    while cur != stop and cur != cur.parent:
+        try:
+            if not any(cur.iterdir()):
+                cur.rmdir()
+                cur = cur.parent
+            else:
+                break
+        except OSError:
+            break
+
+
+def toggle_asset(runner_dir: Path, category: str, relative: str, enabled: bool) -> AssetItem:
+    """Enable or disable a model, texture, package, or loose VFS override."""
+    root = Path(runner_dir)
+    cat = (category or "").strip().lower()
+    parts = _validate_relative_asset_path(relative, cat or "asset")
+
+    if cat in ("model", "anim", "stream"):
+        base_dir = root / "mods" / "stream"
+        is_dir_asset = False
+        detail = "mods/stream"
+    elif cat == "texture":
+        if parts[-1].lower().endswith(".dgtex"):
+            base_dir = root / "mods" / "textures"
+            detail = "mods/textures"
+        else:
+            base_dir = root / "mods" / "stream"
+            detail = "mods/stream"
+        is_dir_asset = False
+    elif cat == "package":
+        if len(parts) != 1:
+            raise ModToggleError("Package toggle expects a single package directory id.")
+        base_dir = root / "packages"
+        is_dir_asset = True
+        detail = "packages/"
+    elif cat == "override":
+        if len(parts) < 2 or parts[0].lower() in _RESERVED_MODS_SUBDIRS:
+            raise ModToggleError(f"Invalid override path: {relative!r}")
+        base_dir = root / "mods"
+        is_dir_asset = False
+        detail = f"{parts[0]}:/"
+    else:
+        raise ModToggleError(f"Unsupported asset category: {category!r}")
+
+    disabled_dir = base_dir / DISABLED_DIR_NAME
+    src_root, dst_root = (disabled_dir, base_dir) if enabled else (base_dir, disabled_dir)
+    _check_toggle_dirs(src_root, dst_root, cat)
+
+    src = src_root.joinpath(*parts)
+    dst = dst_root.joinpath(*parts)
+    if _is_reparse(src):
+        raise ModToggleError(f"Refusing to move symlinked asset: '{src}'")
+    if is_dir_asset:
+        if not src.is_dir():
+            raise ModToggleError(f"Package '{parts[0]}' was not found in '{src_root}'")
+    else:
+        if not src.is_file():
+            raise ModToggleError(f"Asset '{'/'.join(parts)}' was not found in '{src_root}'")
+    if dst.exists() or _is_reparse(dst):
+        raise ModToggleError(f"Destination already exists: '{dst}'")
+
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        _prune_empty_parents(src.parent, src_root)
+    except OSError as exc:
+        raise ModToggleError(f"Failed to move asset '{'/'.join(parts)}': {exc}") from exc
+
+    rel_posix = "/".join(parts)
+    size = _dir_size(dst) if is_dir_asset else _safe_size(dst)
+    return AssetItem(
+        name=parts[0] if is_dir_asset else rel_posix,
+        category=cat,
+        path=_absolute(dst),
+        relative=rel_posix,
+        enabled=bool(enabled),
+        size=size,
+        detail=detail,
+        toggleable=True,
+    )
+
+
+def summarize_existing_mods(runner_dir: Path) -> dict[str, int]:
+    """Return read-only counts of all existing user mods, scripts, models, and assets."""
+    root = Path(runner_dir)
+    counts = {
+        "user_plugins": 0,
+        "scripts": 0,
+        "models": 0,
+        "textures": 0,
+        "anims": 0,
+        "stream": 0,
+        "packages": 0,
+        "overrides": 0,
+        "patches": 0,
+        "legacy_mods_asi": 0,
+        "total": 0,
+    }
+    if not root.is_dir():
+        return counts
+
+    plugins = list_plugins(root)
+    counts["user_plugins"] = sum(1 for p in plugins if p.name.lower() not in _CORE_PLUGIN_NAMES)
+    counts["scripts"] = len(list_scripts(root))
+
+    for asset in list_assets(root):
+        if asset.category == "model":
+            counts["models"] += 1
+        elif asset.category == "texture":
+            counts["textures"] += 1
+        elif asset.category == "anim":
+            counts["anims"] += 1
+        elif asset.category == "stream":
+            counts["stream"] += 1
+        elif asset.category == "package":
+            counts["packages"] += 1
+        elif asset.category == "override":
+            counts["overrides"] += 1
+
+    patches_dir = root / "mods" / "patches"
+    if patches_dir.is_dir() and not _is_reparse(patches_dir):
+        counts["patches"] = sum(
+            1 for _rel, p in _walk_asset_files(patches_dir) if p.name.lower().endswith(".vpatch.json")
+        )
+
+    mods_dir = root / "mods"
+    if mods_dir.is_dir() and not _is_reparse(mods_dir):
+        for entry in _list_files(mods_dir, PLUGIN_EXTENSIONS):
+            low = entry.name.lower()
+            if low != "bogdymenu.asi" and not low.startswith("vise-"):
+                counts["legacy_mods_asi"] += 1
+
+    counts["total"] = (
+        counts["user_plugins"]
+        + counts["scripts"]
+        + counts["models"]
+        + counts["textures"]
+        + counts["anims"]
+        + counts["stream"]
+        + counts["packages"]
+        + counts["overrides"]
+        + counts["patches"]
+        + counts["legacy_mods_asi"]
+    )
+    return counts
 
 
 def is_proxy_enabled(runner_dir: Path) -> bool:

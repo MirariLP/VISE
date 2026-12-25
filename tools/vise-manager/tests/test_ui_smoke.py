@@ -190,3 +190,14 @@ def test_bridge_mod_upload_install_and_toggle(tmp_path: Path, make_runner) -> No
     assert proxy["ok"] is True
     assert proxy["enabled"] is False
     assert (runner_dir / "xinput1_4.dll.off").is_file()
+
+    # Upload a 3D model (.zdr), verify it surfaces in get_mods()["assets"], and toggle it
+    model_b64 = base64.b64encode(b"RSC8MODELDATA").decode("ascii")
+    up_model = bridge.install_mod_upload("adder.zdr", model_b64)
+    assert up_model["ok"] is True
+    assert any(a["name"] == "adder.zdr" and a["category"] == "model" for a in up_model["mods"]["assets"])
+
+    toggled_asset = bridge.toggle_asset("model", "adder.zdr", False)
+    assert toggled_asset["ok"] is True
+    assert toggled_asset["enabled"] is False
+    assert (runner_dir / "mods" / "stream" / ".disabled" / "adder.zdr").is_file()

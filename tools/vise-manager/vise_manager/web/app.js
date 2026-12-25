@@ -34,7 +34,7 @@
     inputMode: "keyboard", // "keyboard" | "xbox" | "ps"
     gpFocused: null,
     onboardingStep: 0,
-    mods: { plugins: [], scripts: [] },
+    mods: { plugins: [], scripts: [], assets: [] },
     modsFilter: "all",
     modsQuery: "",
     hub: {
@@ -189,7 +189,7 @@
     const active = activeRunner();
     const supMods = $("#sup-mods");
     if (active) {
-      const userTotal = (active.user_plugin_count || 0) + (active.script_count || 0);
+      const userTotal = (active.user_plugin_count || 0) + (active.script_count || 0) + (active.asset_count || 0);
       supMods.textContent = String(userTotal);
       supMods.hidden = userTotal === 0;
     } else {
@@ -449,7 +449,7 @@
       if (needsUpdate) runUpdate(active.id, false);
       else showReleaseNotes();
     } else if (state.page === "mods") {
-      const order = ["all", "user", "script", "core", "patches"];
+      const order = ["all", "user", "script", "assets", "core", "patches"];
       const next = order[(order.indexOf(state.modsFilter) + 1) % order.length];
       const btn = document.querySelector(`#mods-filter .sub-tab[data-filter="${next}"]`);
       if (btn) btn.click();
@@ -654,7 +654,9 @@
     }
 
     const { line1, line2 } = splitHeroTitle(active);
-    const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, `${active.launcher} Launcher`];
+    const launcherClean = String(active.launcher || "").replace(/\s+native$/i, "");
+    const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, `${launcherClean} Launcher`];
+    if (active.is_native_mode) kickerParts.push("Native Build");
     if (active.is_default) kickerParts.push("Default");
     if (active.is_custom) kickerParts.push("Custom");
 
@@ -718,6 +720,7 @@
       </div>
 
       ${active.manifest_error && active.installed ? `<div class="hero-warning">${esc(active.manifest_error)}</div>` : ""}
+      ${!active.installed && active.existing_mod_count > 0 ? `<div class="hero-note">${esc(active.existing_mod_count)} existing mod / model asset${active.existing_mod_count === 1 ? "" : "s"} detected — preserved${active.legacy_mods_asi_count > 0 ? " & migrated cleanly" : ""} when VISE installs.</div>` : ""}
 
       <div class="hero-cta-row">${ctaButtons}</div>
 
@@ -802,15 +805,15 @@
     updAll.disabled = data.busy;
     $("#btn-update-all-label").textContent = `Update All Installations (${data.update_count})`;
 
-    const userMods = active.user_plugin_count || 0;
-    const scripts = active.script_count || 0;
+    const userMods = (active.user_plugin_count || 0) + (active.script_count || 0);
+    const assets = active.asset_count || 0;
     const conflicts = data.conflict_count || 0;
     $("#quick-stats").innerHTML = `
-      <button type="button" class="qstat" data-jump="mods" data-mod-filter="user">
-        <strong>${userMods}</strong><span>User Mods</span>
+      <button type="button" class="qstat" data-jump="mods" data-mod-filter="all">
+        <strong>${userMods}</strong><span>Mods &amp; Scripts</span>
       </button>
-      <button type="button" class="qstat" data-jump="mods" data-mod-filter="script">
-        <strong>${scripts}</strong><span>Scripts</span>
+      <button type="button" class="qstat" data-jump="mods" data-mod-filter="assets">
+        <strong>${assets}</strong><span>Models &amp; Assets</span>
       </button>
       <button type="button" class="qstat" data-jump="mods" data-mod-filter="patches">
         <strong class="${conflicts > 0 ? "warn" : ""}">${conflicts}</strong><span>Conflicts</span>
@@ -819,7 +822,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Page 2: MODS (User Mods & Scripts separated cleanly from Core VISE Modules)
+  // Page 2: MODS (User Mods, Scripts, Models & Assets separated from Core VISE)
   // ---------------------------------------------------------------------------
 
   async function loadMods() {
@@ -827,12 +830,45 @@
     if (state.modsFilter === "patches") return loadPresets();
     const res = await callApi("get_mods");
     if (res.ok) {
-      state.mods = { plugins: res.plugins || [], scripts: res.scripts || [] };
+      state.mods = {
+        plugins: res.plugins || [],
+        scripts: res.scripts || [],
+        assets: res.assets || [],
+      };
       renderMods();
     }
   }
 
   function renderModRow(item) {
+    if (item.kind === "asset") {
+      const catLabels = {
+        model: "MODEL",
+        texture: "TEXTURE",
+        anim: "ANIM",
+        stream: "STREAM",
+        package: "PACKAGE",
+        override: "VFS",
+      };
+      const ext = catLabels[item.category] || String(item.category || "ASSET").toUpperCase();
+      return `
+      <div class="mod-row ${item.enabled ? "" : "disabled"}">
+        <div class="mod-name-wrap">
+          <span class="mod-name">${esc(item.name)}</span>
+          ${item.detail ? `<span class="mod-core-mark">${esc(item.detail)}</span>` : ""}
+        </div>
+        <span class="mod-ext">${esc(ext)}</span>
+        <span class="mod-size">${esc(item.size_label)}</span>
+        <div class="mod-ctrl">
+          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="Reveal in Explorer">
+            <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <label class="geo-switch">
+            <input type="checkbox" data-toggle-kind="asset" data-toggle-category="${esc(item.category)}" data-toggle-name="${esc(item.relative)}" ${item.enabled ? "checked" : ""}>
+            <span class="geo-track"></span>
+          </label>
+        </div>
+      </div>`;
+    }
     const ext = item.kind === "plugin" ? "ASI" : "LUAU";
     return `
       <div class="mod-row ${item.enabled ? "" : "disabled"}">
@@ -1097,15 +1133,20 @@
     const userPlugins = state.mods.plugins.filter((p) => !p.is_core);
     const corePlugins = state.mods.plugins.filter((p) => p.is_core);
     const scripts = state.mods.scripts;
+    const assets = state.mods.assets || [];
 
     $("#mods-sub").textContent = active
-      ? `${active.title}  ·  ${userPlugins.length} user mods  ·  ${scripts.length} scripts  ·  ${corePlugins.length} core VISE modules`
+      ? `${active.title}  ·  ${userPlugins.length} user mods  ·  ${scripts.length} scripts  ·  ${assets.length} models & assets  ·  ${corePlugins.length} core modules`
       : "Select an installation on Play to manage mods.";
 
     if (patches) return;
 
     const q = state.modsQuery.trim().toLowerCase();
-    const matches = (item) => !q || item.name.toLowerCase().includes(q);
+    const matches = (item) =>
+      !q ||
+      item.name.toLowerCase().includes(q) ||
+      (item.category && item.category.toLowerCase().includes(q)) ||
+      (item.detail && item.detail.toLowerCase().includes(q));
 
     const listEl = $("#mod-list");
     if (!active) {
@@ -1117,10 +1158,15 @@
     let html = "";
     if (state.modsFilter === "all") {
       const userGroup = [...userPlugins, ...scripts].filter(matches);
+      const assetGroup = assets.filter(matches);
       const coreGroup = corePlugins.filter(matches);
       if (userGroup.length) {
         html += `<div class="mod-group-head"><span>User Mods &amp; Scripts</span><span>${userGroup.length}</span></div>`;
         html += userGroup.map(renderModRow).join("");
+      }
+      if (assetGroup.length) {
+        html += `<div class="mod-group-head"><span>Models, Textures &amp; Packages</span><span>${assetGroup.length}</span></div>`;
+        html += assetGroup.map(renderModRow).join("");
       }
       if (coreGroup.length) {
         html += `<div class="mod-group-head"><span>Core VISE Modules</span><span>${coreGroup.length}</span></div>`;
@@ -1132,6 +1178,9 @@
     } else if (state.modsFilter === "script") {
       const rows = scripts.filter(matches);
       if (rows.length) html = rows.map(renderModRow).join("");
+    } else if (state.modsFilter === "assets") {
+      const rows = assets.filter(matches);
+      if (rows.length) html = rows.map(renderModRow).join("");
     } else if (state.modsFilter === "core") {
       const rows = corePlugins.filter(matches);
       if (rows.length) html = rows.map(renderModRow).join("");
@@ -1140,11 +1189,11 @@
     if (!html) {
       html = q
         ? `<div class="empty-block"><strong>No matching items</strong>Try clearing your search or switching filters.</div>`
-        : `<div class="empty-block"><strong>Nothing installed in this category</strong>Drag and drop any .asi, .luau, .dgtex, .vpatch.json, or .zip onto this window to install.</div>`;
+        : `<div class="empty-block"><strong>Nothing installed in this category</strong>Drag and drop any .asi, .luau, .zdr/.zft model, .dgtex texture, .vpatch.json, or .zip onto this window to install.</div>`;
     }
     listEl.innerHTML = html;
 
-    const all = [...state.mods.plugins, ...scripts];
+    const all = [...state.mods.plugins, ...scripts, ...assets];
     const enabledCount = all.filter((x) => x.enabled).length;
     $("#mods-foot").innerHTML = `<span>${enabledCount} of ${all.length} enabled</span><span>Drag &amp; drop mod files anywhere to install</span>`;
   }
@@ -1674,7 +1723,11 @@
       const res = await callApi("install_mod_upload", file.name, b64, true);
       if (res.ok) {
         total += (res.installed || []).length;
-        state.mods = { plugins: res.mods.plugins || [], scripts: res.mods.scripts || [] };
+        state.mods = {
+          plugins: res.mods.plugins || [],
+          scripts: res.mods.scripts || [],
+          assets: res.mods.assets || [],
+        };
         state.data = res.state;
       } else {
         showToast(`${file.name}: ${res.error || "Install failed"}`, "error");
@@ -1801,7 +1854,13 @@
     $("#btn-browse-mod").onclick = async () => {
       const res = await callApi("browse_and_install_mod");
       if (res.cancelled) return;
-      if (res.mods) state.mods = { plugins: res.mods.plugins || [], scripts: res.mods.scripts || [] };
+      if (res.mods) {
+        state.mods = {
+          plugins: res.mods.plugins || [],
+          scripts: res.mods.scripts || [],
+          assets: res.mods.assets || [],
+        };
+      }
       if (res.state) state.data = res.state;
       renderGlobal();
       renderMods();
@@ -1865,10 +1924,17 @@
       const input = e.target.closest("[data-toggle-kind]");
       if (!input) return;
       tickSound(input.checked ? 600 : 420);
-      const method = input.dataset.toggleKind === "plugin" ? "toggle_plugin" : "toggle_script";
-      const res = await callApi(method, input.dataset.toggleName, input.checked);
+      const kind = input.dataset.toggleKind;
+      const res =
+        kind === "asset"
+          ? await callApi("toggle_asset", input.dataset.toggleCategory, input.dataset.toggleName, input.checked)
+          : await callApi(kind === "plugin" ? "toggle_plugin" : "toggle_script", input.dataset.toggleName, input.checked);
       if (res.ok) {
-        state.mods = { plugins: res.mods.plugins || [], scripts: res.mods.scripts || [] };
+        state.mods = {
+          plugins: res.mods.plugins || [],
+          scripts: res.mods.scripts || [],
+          assets: res.mods.assets || [],
+        };
         state.data = res.state;
         renderGlobal();
         renderMods();

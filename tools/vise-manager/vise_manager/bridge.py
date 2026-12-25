@@ -635,6 +635,17 @@ class ManagerBridge:
         plugins_all = mods_mod.list_plugins(install.runner_dir)
         user_plugin_count = sum(1 for p in plugins_all if p.name.lower() not in _CORE_PLUGIN_NAMES)
         core_plugin_count = len(plugins_all) - user_plugin_count
+        existing_counts = mods_mod.summarize_existing_mods(install.runner_dir)
+        asset_count = (
+            existing_counts["models"]
+            + existing_counts["textures"]
+            + existing_counts["anims"]
+            + existing_counts["stream"]
+            + existing_counts["packages"]
+            + existing_counts["overrides"]
+        )
+        is_native_mode = runners_mod.is_native_mode_dir(install.runner_dir)
+        native_launcher = runners_mod.find_native_launcher(install.runner_dir) if is_native_mode else None
 
         if not installed:
             status = "not_installed"
@@ -656,9 +667,10 @@ class ManagerBridge:
             "raw_label": install.label,
             "is_default": is_default,
             "is_custom": install.is_custom,
+            "is_native_mode": is_native_mode,
             "runner_dir": str(install.runner_dir),
             "runner_exe": str(install.runner_exe) if install.runner_exe else "",
-            "has_exe": bool(install.runner_exe and install.runner_exe.is_file()),
+            "has_exe": bool((install.runner_exe and install.runner_exe.is_file()) or native_launcher),
             "installed": installed,
             "version": bundle.version or "",
             "abi": bundle.abi or "",
@@ -673,6 +685,13 @@ class ManagerBridge:
             "core_plugin_count": core_plugin_count,
             "script_count": bundle.script_count,
             "disabled_script_count": bundle.disabled_script_count,
+            "asset_count": asset_count,
+            "model_count": existing_counts["models"],
+            "texture_count": existing_counts["textures"],
+            "package_count": existing_counts["packages"],
+            "override_count": existing_counts["overrides"],
+            "legacy_mods_asi_count": existing_counts["legacy_mods_asi"],
+            "existing_mod_count": existing_counts["total"],
             "manifest_error": bundle.error or "",
             "needs_update": needs_update,
             "update_reason": update_reason,
@@ -854,10 +873,43 @@ class ManagerBridge:
         if install is None:
             return {"ok": False, "error": "No runner selected."}
         exe = install.runner_exe or runners_mod.find_runner_exe(install.runner_dir)
+        native_mode = runners_mod.is_native_mode_dir(install.runner_dir)
+        native_launcher = runners_mod.find_native_launcher(install.runner_dir) if native_mode else None
+
+        # Native builds like CoinTosser / LarpSandwich_Native rely on PLAY.cmd or
+        # START.cmd to set LARP_GAME_DIR (and build bin\larp.exe from hustler.exe).
+        use_native_cmd = bool(
+            native_launcher is not None
+            and (
+                exe is None
+                or not exe.is_file()
+                or exe.name.lower() in ("hustler.exe", "larp.exe")
+            )
+        )
+        if use_native_cmd and native_launcher is not None:
+            try:
+                kwargs: dict[str, Any] = {"cwd": str(native_launcher.parent)}
+                if sys.platform == "win32":
+                    cmd = ["cmd.exe", "/c", str(native_launcher)]
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                else:
+                    cmd = [str(native_launcher)]
+                subprocess.Popen(cmd, **kwargs)
+                self._log(f"Launched {native_launcher.name} (Native mode)")
+                return {"ok": True, "exe": native_launcher.name}
+            except OSError as exc:
+                return {"ok": False, "error": _friendly_error(exc)}
+
         if exe is None or not exe.is_file():
             return {"ok": False, "error": f"No runner executable found in {install.runner_dir}"}
         try:
-            kwargs: dict[str, Any] = {"cwd": str(exe.parent)}
+            kwargs = {"cwd": str(exe.parent)}
+            if native_mode:
+                game_dir = runners_mod.read_game_dir_txt(install.runner_dir)
+                if game_dir is not None and "LARP_GAME_DIR" not in os.environ:
+                    env = dict(os.environ)
+                    env["LARP_GAME_DIR"] = str(game_dir)
+                    kwargs["env"] = env
             if sys.platform == "win32":
                 kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
             subprocess.Popen([str(exe)], **kwargs)
@@ -951,11 +1003,23 @@ class ManagerBridge:
                 running_processes_fn=self._running_processes_fn,
             )
             if res.ok:
-                action = "Reinstalled" if force else "Updated"
-                msg = f"{action} VISE {res.to_version} in {_clean_runner_title(install.label)[0]}."
+                action = "Reinstalled" if force else ("Installed" if not plan.current_version else "Updated")
+                notes: list[str] = []
+                if res.migrated_mods:
+                    notes.append(f"migrated {len(res.migrated_mods)} mod item(s)")
+                if res.parked_conflicts:
+                    notes.append(f"parked {len(res.parked_conflicts)} conflict(s)")
+                existing_total = int(res.existing_summary.get("total", 0)) if res.existing_summary else 0
+                if existing_total > 0 and not res.migrated_mods:
+                    notes.append(f"preserved {existing_total} existing mod/asset item(s)")
+                suffix = f" ({', '.join(notes)})" if notes else ""
+                msg = f"{action} VISE {res.to_version} in {_clean_runner_title(install.label)[0]}{suffix}."
                 self._log(msg, "success")
                 result_holder["ok"] = True
                 result_holder["message"] = msg
+                result_holder["migrated_mods"] = list(res.migrated_mods)
+                result_holder["parked_conflicts"] = list(res.parked_conflicts)
+                result_holder["existing_summary"] = dict(res.existing_summary)
                 self._emit("toast", {"tone": "success", "message": msg})
             else:
                 err = res.error or "Update failed."
@@ -1153,7 +1217,7 @@ class ManagerBridge:
     def get_mods(self, runner_id: str | None = None) -> dict[str, Any]:
         install = self._get_install(runner_id)
         if install is None:
-            return {"ok": True, "plugins": [], "scripts": [], "runner_dir": ""}
+            return {"ok": True, "plugins": [], "scripts": [], "assets": [], "runner_dir": ""}
         plugins = [
             {
                 "name": item.name,
@@ -1178,13 +1242,48 @@ class ManagerBridge:
             }
             for item in mods_mod.list_scripts(install.runner_dir)
         ]
+        assets = [
+            {
+                "name": item.name,
+                "kind": "asset",
+                "category": item.category,
+                "enabled": item.enabled,
+                "size": item.size,
+                "size_label": _format_size(item.size),
+                "path": str(item.path),
+                "relative": item.relative,
+                "detail": item.detail,
+                "toggleable": item.toggleable,
+            }
+            for item in mods_mod.list_assets(install.runner_dir)
+        ]
         return {
             "ok": True,
             "runner_id": install.id,
             "runner_dir": str(install.runner_dir),
             "plugins": plugins,
             "scripts": scripts,
+            "assets": assets,
         }
+
+    def toggle_asset(
+        self,
+        category: str,
+        relative: str,
+        enabled: bool,
+        runner_id: str | None = None,
+    ) -> dict[str, Any]:
+        install = self._get_install(runner_id)
+        if install is None:
+            return {"ok": False, "error": "No runner selected."}
+        try:
+            item = mods_mod.toggle_asset(install.runner_dir, category, relative, bool(enabled))
+        except ViseManagerError as exc:
+            return {"ok": False, "error": _friendly_error(exc)}
+        self._log(f"{item.category.capitalize()} {item.name} {'enabled' if item.enabled else 'disabled'}.")
+        state = self.get_state()
+        self._emit("state", state)
+        return {"ok": True, "enabled": item.enabled, "mods": self.get_mods(install.id), "state": state}
 
     def toggle_plugin(self, name: str, enabled: bool, runner_id: str | None = None) -> dict[str, Any]:
         install = self._get_install(runner_id)

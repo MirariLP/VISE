@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from .hub import normalize_hub_url
+from .mods import summarize_existing_mods
 from .models import (
     ACCEPTED_BUNDLE_MANIFEST_SCHEMAS,
     APP_VERSION,
@@ -73,6 +74,24 @@ _ALLOWED_ROOT_FILES = frozenset(
 
 PRE_VISE_PROXY_BACKUP_NAME = "xinput1_4.dll.pre-vise.bak"
 _DEFAULT_VICEHOOK_INI = "[keys]\r\nreload_key=145\r\n"
+_BOGDY_LAUNCHER_MARKER = ".victory-launcher-bogdy-menu.txt"
+_EXTERNAL_DISABLED_DIR = "mods_disabled_external"
+_RESERVED_MODS_DATA_DIRS = frozenset(
+    {
+        "stream",
+        "textures",
+        "patches",
+        "common",
+        "platform",
+        "g",
+        "update",
+        "x64",
+        "data",
+        "bogdymenu",
+        ".disabled",
+        ".vise_cache",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -852,11 +871,177 @@ def _ensure_dirs(directory: Path, root: Path, created: list[Path]) -> None:
         created.append(path)
 
 
+def _is_reparse_path(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(os.path, "isjunction", None)
+        return bool(is_junction and is_junction(path))
+    except OSError:
+        return True
+
+
+def _unique_park_dest(park_root: Path, name: str) -> Path:
+    candidate = park_root / name
+    if not candidate.exists() and not _is_reparse_path(candidate):
+        return candidate
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    candidate = park_root / f"{name}.{stamp}"
+    counter = 2
+    while candidate.exists() or _is_reparse_path(candidate):
+        candidate = park_root / f"{name}.{stamp}-{counter}"
+        counter += 1
+    return candidate
+
+
+def _prepare_existing_mods_for_vise(
+    runner_dir: Path,
+    *,
+    has_vise_vicehook: bool,
+    created_dirs: list[Path],
+    moved_existing: list[tuple[Path, Path]],
+    log: Callable[[str], None],
+) -> tuple[list[str], list[str]]:
+    """Migrate pre-existing ``mods/*.asi`` into ``plugins/`` and park conflicting files.
+
+    Never deletes any user file. All moves are appended to ``moved_existing`` so
+    ``_rollback`` restores them cleanly if the VISE update fails later.
+    """
+    migrated: list[str] = []
+    parked: list[str] = []
+    mods_dir = runner_dir / "mods"
+    if not mods_dir.is_dir() or _is_reparse_path(mods_dir):
+        return migrated, parked
+
+    park_root = runner_dir / _EXTERNAL_DISABLED_DIR
+    if park_root.exists() and (_is_reparse_path(park_root) or not park_root.is_dir()):
+        return migrated, parked
+
+    def move_tracked(src: Path, dst: Path) -> None:
+        if _is_reparse_path(src) or _is_reparse_path(dst):
+            return
+        _ensure_dirs(dst.parent, runner_dir, created_dirs)
+        shutil.move(str(src), str(dst))
+        moved_existing.append((src, dst))
+
+    # 1. Park conflicting bundled VIctory-Bogdy Menu payload if present.
+    bogdy_asi = mods_dir / "BogdyMenu.asi"
+    bogdy_vh = mods_dir / "ViceHook.dll"
+    bogdy_marker = mods_dir / _BOGDY_LAUNCHER_MARKER
+    has_bogdy_conflict = (
+        (bogdy_asi.is_file() and not _is_reparse_path(bogdy_asi)
+         and bogdy_vh.is_file() and not _is_reparse_path(bogdy_vh))
+        or (bogdy_marker.is_file() and not _is_reparse_path(bogdy_marker))
+    )
+    if has_bogdy_conflict:
+        for name in ("ViceHook.dll", "BogdyMenu.asi", "BogdyMenu", _BOGDY_LAUNCHER_MARKER):
+            src = mods_dir / name
+            if not src.exists() or _is_reparse_path(src):
+                continue
+            if name == _BOGDY_LAUNCHER_MARKER and not src.is_file():
+                continue
+            dst = _unique_park_dest(park_root, name)
+            move_tracked(src, dst)
+            rel_dst = dst.relative_to(runner_dir).as_posix()
+            parked.append(f"mods/{name} -> {rel_dst}")
+            log(f"Parked conflicting bundled Bogdy file mods/{name} -> {rel_dst}")
+        if parked:
+            log('Reminder: toggle OFF "Bogdy Menu" in VIctory-Bogdy Launcher so it does not re-copy mods/ViceHook.dll.')
+
+    # 2. Migrate existing third-party mods/*.asi -> plugins/ (with companion config folders).
+    try:
+        entries = sorted(mods_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        entries = []
+
+    plugins_dir = runner_dir / "plugins"
+    for entry in entries:
+        if _is_reparse_path(entry) or not entry.is_file():
+            continue
+        if entry.suffix.lower() != ".asi":
+            continue
+        low = entry.name.lower()
+        if low == "bogdymenu.asi" or low.startswith("vise-"):
+            continue
+
+        dest_asi = plugins_dir / entry.name
+        if dest_asi.exists() or _is_reparse_path(dest_asi):
+            dst_park = _unique_park_dest(park_root, entry.name)
+            move_tracked(entry, dst_park)
+            rel_dst = dst_park.relative_to(runner_dir).as_posix()
+            parked.append(f"mods/{entry.name} -> {rel_dst}")
+            log(f"Kept existing plugins/{entry.name}; parked duplicate mods/{entry.name} -> {rel_dst}")
+        else:
+            move_tracked(entry, dest_asi)
+            migrated.append(f"mods/{entry.name} -> plugins/{entry.name}")
+            log(f"Migrated existing mod mods/{entry.name} -> plugins/{entry.name}")
+
+        # Move/merge matching companion folder (e.g. mods/Kerosene/ -> plugins/Kerosene/)
+        stem = entry.stem
+        if stem.lower() not in _RESERVED_MODS_DATA_DIRS:
+            src_data = mods_dir / stem
+            if src_data.is_dir() and not _is_reparse_path(src_data):
+                dst_data = plugins_dir / stem
+                if not dst_data.exists() and not _is_reparse_path(dst_data):
+                    move_tracked(src_data, dst_data)
+                    migrated.append(f"mods/{stem}/ -> plugins/{stem}/")
+                    log(f"Migrated mod data folder mods/{stem}/ -> plugins/{stem}/")
+                elif dst_data.is_dir() and not _is_reparse_path(dst_data):
+                    merged = 0
+                    for current, dir_names, file_names in os.walk(src_data):
+                        dir_names[:] = [d for d in sorted(dir_names, key=str.lower) if not _is_reparse_path(Path(current) / d)]
+                        for fn in sorted(file_names, key=str.lower):
+                            sf = Path(current) / fn
+                            if _is_reparse_path(sf) or not sf.is_file():
+                                continue
+                            rel_part = sf.relative_to(src_data)
+                            df = dst_data / rel_part
+                            if not df.exists() and not _is_reparse_path(df):
+                                move_tracked(sf, df)
+                                merged += 1
+                    if merged:
+                        migrated.append(f"mods/{stem}/ -> plugins/{stem}/ ({merged} file(s))")
+                        log(f"Merged {merged} file(s) from mods/{stem}/ into plugins/{stem}/")
+
+    # 3. Park standalone conflicting mods/ViceHook.dll when VISE provides ViceHook.dll bridge.
+    standalone_vh = mods_dir / "ViceHook.dll"
+    if has_vise_vicehook and standalone_vh.is_file() and not _is_reparse_path(standalone_vh):
+        dst_park = _unique_park_dest(park_root, "ViceHook.dll")
+        move_tracked(standalone_vh, dst_park)
+        rel_dst = dst_park.relative_to(runner_dir).as_posix()
+        parked.append(f"mods/ViceHook.dll -> {rel_dst}")
+        log(f"Parked standalone mods/ViceHook.dll -> {rel_dst} (VISE's ViceHook.dll bridge serves plugins/)")
+
+    return migrated, parked
+
+
+def _format_existing_summary(counts: Mapping[str, int]) -> str:
+    labels = (
+        ("models", "model"),
+        ("textures", "texture"),
+        ("anims", "animation"),
+        ("stream", "stream asset"),
+        ("packages", "package"),
+        ("overrides", "VFS override"),
+        ("patches", "XML patch"),
+        ("user_plugins", "user plugin"),
+        ("scripts", "script"),
+    )
+    parts: list[str] = []
+    for key, singular in labels:
+        val = int(counts.get(key, 0))
+        if val > 0:
+            plural = f"{singular}s" if not singular.endswith("ch") else f"{singular}es"
+            parts.append(f"{val} {singular if val == 1 else plural}")
+    return ", ".join(parts)
+
+
 def _rollback(
     replaced: list[tuple[Path, Path | None]],
     stage_paths: list[Path],
     created_dirs: list[Path],
     log: Callable[[str], None],
+    moved_existing: list[tuple[Path, Path]] | None = None,
 ) -> None:
     """Restore replaced files from backup and remove new files / staged temp files."""
     for dest, backup in reversed(replaced):
@@ -874,6 +1059,13 @@ def _rollback(
                 stage.unlink()
         except OSError:
             pass
+    for src, dest in reversed(moved_existing or []):
+        try:
+            if (dest.exists() or dest.is_symlink()) and not (src.exists() or src.is_symlink()):
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dest), str(src))
+        except OSError as exc:
+            log(f"Rollback warning: could not restore moved mod {src}: {exc}")
     for directory in reversed(created_dirs):
         try:
             directory.rmdir()
@@ -1199,7 +1391,19 @@ def perform_update(
         created_dirs: list[Path] = []
         stage_paths: list[Path] = []
         replaced: list[tuple[Path, Path | None]] = []
+        moved_existing: list[tuple[Path, Path]] = []
+        has_vise_vicehook = (
+            any(target.lower() == "vicehook.dll" for target, _ in pending)
+            or (runner_dir / "ViceHook.dll").is_file()
+        )
         try:
+            migrated_mods, parked_conflicts = _prepare_existing_mods_for_vise(
+                runner_dir,
+                has_vise_vicehook=has_vise_vicehook,
+                created_dirs=created_dirs,
+                moved_existing=moved_existing,
+                log=log,
+            )
             for target, content in pending:
                 destination = runner_dir / target
                 _ensure_dirs(destination.parent, runner_dir, created_dirs)
@@ -1216,9 +1420,16 @@ def perform_update(
                 log(f"Updated {target}")
         except Exception as exc:
             log(f"Write failed ({exc}); rolling back {len(replaced)} file(s)")
-            _rollback(replaced, stage_paths, created_dirs, log)
+            _rollback(replaced, stage_paths, created_dirs, log, moved_existing=moved_existing)
             result.files_written.clear()
             raise UpdateError(str(exc)) from exc
+
+        result.migrated_mods = migrated_mods
+        result.parked_conflicts = parked_conflicts
+        result.existing_summary = summarize_existing_mods(runner_dir)
+        preserved_text = _format_existing_summary(result.existing_summary)
+        if preserved_text:
+            log(f"Preserved existing mods & assets: {preserved_text}")
 
         result.ok = True
         result.updated = True

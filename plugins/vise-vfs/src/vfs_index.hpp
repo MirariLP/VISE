@@ -301,14 +301,15 @@ inline bool relative_disk_path_to_vfs_key(const std::filesystem::path& rel_path,
     return true;
 }
 
-// Top-level `.vise_cache`, top-level `patches`, top-level `stream`, and any
+// Top-level `.vise_cache`, `.disabled`, `patches`, `stream`, `textures`, and any
 // directory named `patches` are not Layer 1 mounts. Names such as
 // `patchday.meta` or `my_patches_list.xml` are ordinary files and are not skipped here.
 [[nodiscard]] inline bool layer1_skip_directory(std::string_view dir_name_lower, int depth) noexcept {
     if (dir_name_lower == "patches") {
         return true;
     }
-    if (depth == 0 && (dir_name_lower == "stream" || dir_name_lower == ".vise_cache")) {
+    if (depth == 0 && (dir_name_lower == "stream" || dir_name_lower == "textures" ||
+                       dir_name_lower == ".disabled" || dir_name_lower == ".vise_cache")) {
         return true;
     }
     return false;

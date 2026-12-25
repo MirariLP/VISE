@@ -336,3 +336,75 @@ def test_install_mod_file_routes_single_files_and_zips(tmp_path: Path) -> None:
     assert "mods/textures/roblox_jason_diff.dgtex" in installed_pkg
     assert (runner / "mods" / "stream" / "roblox_jason" / "addon" / "roblox_jason_head.zdr").read_bytes() == b"RSC8HEAD"
     assert (runner / "mods" / "textures" / "roblox_jason_diff.dgtex").read_bytes() == b"DGTXDIFF"
+
+
+def test_list_toggle_and_summarize_existing_models_and_assets(tmp_path: Path) -> None:
+    from vise_manager.mods import list_assets, summarize_existing_mods, toggle_asset
+
+    runner = tmp_path / "runner"
+    (runner / "mods" / "stream" / "vehicles").mkdir(parents=True)
+    (runner / "mods" / "stream" / "vehicles" / "cheetah.zdr").write_bytes(b"RSC8CAR")
+    (runner / "mods" / "stream" / "custom_anim.zcd").write_bytes(b"RSC8ANIM")
+    (runner / "mods" / "stream" / "README.txt").write_text("ignore me", encoding="utf-8")
+    (runner / "mods" / "textures").mkdir(parents=True)
+    (runner / "mods" / "textures" / "vice_roads.dgtex").write_bytes(b"DGTEX")
+    (runner / "mods" / "common" / "data").mkdir(parents=True)
+    (runner / "mods" / "common" / "data" / "handling.meta").write_text("<xml/>", encoding="utf-8")
+    (runner / "packages" / "jason_rig").mkdir(parents=True)
+    (runner / "packages" / "jason_rig" / "vise.mod.json").write_text(
+        '{"schema":"vise.mod.v1","id":"jason_rig","name":"Jason Custom Rig","version":"1.2.0","entry":"scripts/main.luau"}',
+        encoding="utf-8",
+    )
+    (runner / "plugins").mkdir(parents=True)
+    (runner / "plugins" / "vise-menu.asi").write_bytes(b"CORE")
+    (runner / "plugins" / "custom_trainer.asi").write_bytes(b"USER")
+    (runner / "scripts").mkdir(parents=True)
+    (runner / "scripts" / "freecam.luau").write_text("print('ok')\n", encoding="utf-8")
+
+    assets = list_assets(runner)
+    by_rel = {(a.category, a.relative): a for a in assets}
+    assert ("model", "vehicles/cheetah.zdr") in by_rel
+    assert ("anim", "custom_anim.zcd") in by_rel
+    assert ("texture", "vice_roads.dgtex") in by_rel
+    assert ("package", "jason_rig") in by_rel
+    assert by_rel[("package", "jason_rig")].name == "Jason Custom Rig"
+    assert by_rel[("package", "jason_rig")].detail == "v1.2.0"
+    assert ("override", "common/data/handling.meta") in by_rel
+    assert not any("README.txt" in a.name for a in assets)
+
+    summary = summarize_existing_mods(runner)
+    assert summary["models"] == 1
+    assert summary["anims"] == 1
+    assert summary["textures"] == 1
+    assert summary["packages"] == 1
+    assert summary["overrides"] == 1
+    assert summary["user_plugins"] == 1
+    assert summary["scripts"] == 1
+    assert summary["total"] == 7
+
+    # Toggle a 3D model off -> mods/stream/.disabled/vehicles/cheetah.zdr, then back on
+    off = toggle_asset(runner, "model", "vehicles/cheetah.zdr", False)
+    assert off.enabled is False
+    assert (runner / "mods" / "stream" / ".disabled" / "vehicles" / "cheetah.zdr").read_bytes() == b"RSC8CAR"
+    assert not (runner / "mods" / "stream" / "vehicles" / "cheetah.zdr").exists()
+
+    on = toggle_asset(runner, "model", "vehicles/cheetah.zdr", True)
+    assert on.enabled is True
+    assert (runner / "mods" / "stream" / "vehicles" / "cheetah.zdr").read_bytes() == b"RSC8CAR"
+
+    # Toggle a texture and a package off and back on
+    tex_off = toggle_asset(runner, "texture", "vice_roads.dgtex", False)
+    assert tex_off.enabled is False
+    assert (runner / "mods" / "textures" / ".disabled" / "vice_roads.dgtex").is_file()
+    assert toggle_asset(runner, "texture", "vice_roads.dgtex", True).enabled is True
+
+    pkg_off = toggle_asset(runner, "package", "jason_rig", False)
+    assert pkg_off.enabled is False
+    assert (runner / "packages" / ".disabled" / "jason_rig" / "vise.mod.json").is_file()
+    assert toggle_asset(runner, "package", "jason_rig", True).enabled is True
+
+    # Traversal and reserved names refused
+    with pytest.raises(ModToggleError):
+        toggle_asset(runner, "model", "../evil.zdr", False)
+    with pytest.raises(ModToggleError):
+        toggle_asset(runner, "override", "stream/cheetah.zdr", False)

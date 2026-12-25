@@ -129,6 +129,9 @@ class UpdateResult:
     downloaded_asset: Optional[Path] = None
     files_written: list[str] = field(default_factory=list)
     files_preserved: list[str] = field(default_factory=list)
+    migrated_mods: list[str] = field(default_factory=list)
+    parked_conflicts: list[str] = field(default_factory=list)
+    existing_summary: dict[str, int] = field(default_factory=dict)
     error: Optional[str] = None
     log: list[str] = field(default_factory=list)
 
@@ -167,6 +170,20 @@ class ScriptItem:
     relative: str = ""           # relative to scripts/ (or scripts/.disabled/)
     size: int = 0
     is_module: bool = False
+
+
+@dataclass(slots=True)
+class AssetItem:
+    """One installed model, texture, animation, package, or VFS override asset."""
+
+    name: str                    # display filename or package name
+    category: str                # "model" | "texture" | "anim" | "stream" | "package" | "override"
+    path: Path                   # current absolute path
+    relative: str                # relative POSIX path under its category root
+    enabled: bool
+    size: int = 0
+    detail: str = ""             # location/version badge, e.g. "mods/stream" or "v1.0.0"
+    toggleable: bool = True
 
 
 @dataclass(slots=True)

@@ -1247,3 +1247,107 @@ def test_perform_update_updates_vicehook_locales_stdlib_and_fresh_install_uninst
     assert (runner / "vise.ini").is_file()
     assert (runner / "plugins" / "my_third_party.asi").read_bytes() == b"custom"
     assert (runner / "scripts" / "my_mod.luau").is_file()
+
+
+def test_perform_update_migrates_existing_mods_parks_conflicts_and_preserves_models(
+    tmp_path: Path,
+) -> None:
+    runner = tmp_path / "vodka-with-existing"
+    (runner / "mods" / "Kerosene").mkdir(parents=True)
+    (runner / "mods" / "stream" / "peds").mkdir(parents=True)
+    (runner / "mods" / "textures").mkdir(parents=True)
+    (runner / "mods" / "BogdyMenu").mkdir(parents=True)
+    (runner / "vodka.exe").write_bytes(b"MZ vodka")
+    # Existing mods/*.asi + data folder, BogdyMenu conflict, plus existing 3D models & textures
+    (runner / "mods" / "Kerosene.asi").write_bytes(b"MZ kerosene")
+    (runner / "mods" / "Kerosene" / "settings.ini").write_text("menu_key=auto\n", encoding="utf-8")
+    (runner / "mods" / "BogdyMenu.asi").write_bytes(b"MZ bogdy")
+    (runner / "mods" / "ViceHook.dll").write_bytes(b"MZ external-vh")
+    (runner / "mods" / "BogdyMenu" / "cfg.json").write_text("{}", encoding="utf-8")
+    (runner / "mods" / ".victory-launcher-bogdy-menu.txt").write_text("enabled\n", encoding="utf-8")
+    (runner / "mods" / "stream" / "peds" / "custom_lucia.zdr").write_bytes(b"RSC8MODEL")
+    (runner / "mods" / "stream" / "custom_car.zft").write_bytes(b"RSC8VEH")
+    (runner / "mods" / "textures" / "hq_asphalt.dgtex").write_bytes(b"DGTEXHQ")
+
+    install = make_install(runner)
+    release = make_release("1.0.0")
+    plan = plan_update(install, inspect_install(runner), release)
+    archive = build_bundle_zip(
+        "1.0.0",
+        files={
+            "ViceHook.dll": b"MZ vise-vh",
+            "vise.ini": "[vise]\ntick_hz = 60\n",
+        },
+        manifest_override={
+            "schema": "vise.bundle_manifest.v1",
+            "version": "1.0.0",
+            "abi": "1.1",
+            "target_build": "1.0.2.1",
+            "platform": "windows-x64",
+            "compat_libraries": ["ViceHook.dll"],
+            "bundled_plugins": ["plugins/vise-menu.asi", "plugins/vise-luau.asi"],
+            "preserved_user_files": ["vise.ini"],
+        },
+    )
+
+    result = perform_update(
+        plan,
+        work_dir=tmp_path / "work",
+        fetch_bytes=lambda _rel: archive,
+        running_processes_fn=lambda _dir: [],
+    )
+    assert result.ok is True, result.error
+    # Kerosene.asi + companion folder migrated cleanly to plugins/
+    assert (runner / "plugins" / "Kerosene.asi").read_bytes() == b"MZ kerosene"
+    assert (runner / "plugins" / "Kerosene" / "settings.ini").read_text(encoding="utf-8") == "menu_key=auto\n"
+    assert not (runner / "mods" / "Kerosene.asi").exists()
+    assert any("Kerosene.asi" in item for item in result.migrated_mods)
+    # Conflicting Bogdy payload parked safely in mods_disabled_external/ (never deleted!)
+    assert (runner / "mods_disabled_external" / "BogdyMenu.asi").read_bytes() == b"MZ bogdy"
+    assert (runner / "mods_disabled_external" / "ViceHook.dll").read_bytes() == b"MZ external-vh"
+    assert (runner / "mods_disabled_external" / "BogdyMenu" / "cfg.json").is_file()
+    assert not (runner / "mods" / "BogdyMenu.asi").exists()
+    assert not (runner / "mods" / "ViceHook.dll").exists()
+    assert result.parked_conflicts
+    # Existing 3D models & textures preserved byte-for-byte and inventoried
+    assert (runner / "mods" / "stream" / "peds" / "custom_lucia.zdr").read_bytes() == b"RSC8MODEL"
+    assert (runner / "mods" / "stream" / "custom_car.zft").read_bytes() == b"RSC8VEH"
+    assert (runner / "mods" / "textures" / "hq_asphalt.dgtex").read_bytes() == b"DGTEXHQ"
+    assert result.existing_summary["models"] == 2
+    assert result.existing_summary["textures"] == 1
+    assert result.existing_summary["user_plugins"] == 1
+
+
+def test_perform_update_rolls_back_migrated_mods_on_write_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runner = tmp_path / "rollback-mods"
+    (runner / "mods").mkdir(parents=True)
+    (runner / "vodka.exe").write_bytes(b"MZ")
+    (runner / "mods" / "MyTrainer.asi").write_bytes(b"MZ trainer")
+    (runner / "mods" / "ViceHook.dll").write_bytes(b"MZ ext-vh")
+
+    install = make_install(runner)
+    release = make_release("1.0.0")
+    plan = plan_update(install, inspect_install(runner), release)
+    archive = build_bundle_zip("1.0.0", files={"ViceHook.dll": b"MZ vise-vh"})
+
+    real_replace = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name.lower() == "vise_core.dll":
+            raise OSError("simulated disk error")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", boom)
+    res = perform_update(
+        plan,
+        work_dir=tmp_path / "work",
+        fetch_bytes=lambda _rel: archive,
+        running_processes_fn=lambda _dir: [],
+    )
+    assert res.ok is False
+    # Migrated & parked mods restored cleanly to mods/
+    assert (runner / "mods" / "MyTrainer.asi").read_bytes() == b"MZ trainer"
+    assert (runner / "mods" / "ViceHook.dll").read_bytes() == b"MZ ext-vh"
+    assert not (runner / "plugins" / "MyTrainer.asi").exists()
