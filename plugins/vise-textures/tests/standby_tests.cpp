@@ -124,6 +124,57 @@ int main(int argc, char** argv)
     vise_textures::drain_logs(restart_logs);
     if (!restart_logs.empty() || *slot != reinterpret_cast<void*>(&factory))
         ++failures;
+
+    // Native-mode builds (HUSTLER2: Darner Native, LarpSandwich_Native, CoinTosser, Fidelity-Hustler)
+    // grow SizeOfImage past stock 0x0B06D000 while keeping 1.0.2.1 RVAs and TimeDateStamp.
+    // Also verify mods/textures/.disabled/*.dgtex is skipped.
+    {
+        const fs::path native_runner = root / "CoinTosser" / "bin";
+        fs::create_directories(native_runner / "mods" / "textures" / ".disabled");
+        std::ofstream(native_runner / "mods" / "textures" / ".disabled" / "off.dgtex") << "invalid";
+        std::ofstream(native_runner.parent_path() / "game-dir.txt") << (root / "game").generic_string();
+        const vise_textures::TargetImage native_target{
+            true, reinterpret_cast<std::uintptr_t>(image),
+            image_size + 0x374000u, 0x6AF783D4u, "1.0.2.1"};
+
+        // Only a disabled texture exists -> standby without touching game folder.
+        vise_textures::start(native_runner, native_target);
+        vise_textures::stop();
+        std::vector<std::string> disabled_logs;
+        vise_textures::drain_logs(disabled_logs);
+        bool saw_no_dgtex = false;
+        for (const auto& line : disabled_logs) {
+            if (line.find("standby: no .dgtex") != std::string::npos)
+                saw_no_dgtex = true;
+        }
+        if (!saw_no_dgtex) {
+            std::fprintf(stderr, "native disabled check failed (%zu logs):\n", disabled_logs.size());
+            for (const auto& l : disabled_logs) std::fprintf(stderr, "  %s\n", l.c_str());
+            ++failures;
+        }
+
+        // Active texture with native-mode extended SizeOfImage must NOT be rejected by image_size.
+        std::ofstream(native_runner / "mods" / "textures" / "active.dgtex") << "invalid";
+        vise_textures::start(native_runner, native_target);
+        vise_textures::stop();
+        std::vector<std::string> native_logs;
+        vise_textures::drain_logs(native_logs);
+        bool saw_game_folder = false;
+        bool saw_build_reject = false;
+        for (const auto& line : native_logs) {
+            if (line.find("game folder:") != std::string::npos)
+                saw_game_folder = true;
+            if (line.find("only known for GTA VI 1.0.2.1") != std::string::npos)
+                saw_build_reject = true;
+        }
+        if (!saw_game_folder || saw_build_reject) {
+            std::fprintf(stderr, "native extended check failed (game=%d reject=%d, %zu logs):\n",
+                         saw_game_folder, saw_build_reject, native_logs.size());
+            for (const auto& l : native_logs) std::fprintf(stderr, "  %s\n", l.c_str());
+            ++failures;
+        }
+    }
+
     VirtualFree(image, 0, MEM_RELEASE);
     fs::remove_all(root);
     if (failures != 0)

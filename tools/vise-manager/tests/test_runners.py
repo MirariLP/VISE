@@ -592,3 +592,51 @@ def test_local_vodka_config_redirect(tmp_path: Path) -> None:
     config.write_text(json.dumps({"paths": {"larp_exe": str(exe)}}), encoding="utf-8")
     found = detect_runners({"LOCALAPPDATA": str(local)})
     assert [entry.runner_dir for entry in found] == [exe.parent.resolve()]
+
+
+def test_detect_fresh_native_builds_without_xinput_and_skip_shadermaker(tmp_path: Path) -> None:
+    from vise_manager.runners import find_native_launcher, is_native_mode_dir, read_game_dir_txt
+
+    local = tmp_path / "Local"
+
+    # Fresh LarpSandwich_Native (START.cmd + MAKE.cmd, bin/ has shadermaker.exe + render.pack, no xinput1_4.dll yet)
+    lsn_root = local / "LarpSandwich_Native"
+    lsn_bin = lsn_root / "bin"
+    lsn_bin.mkdir(parents=True)
+    (lsn_root / "START.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    (lsn_root / "MAKE.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    (lsn_root / "game-dir.txt").write_text('  "D:\\Games\\GTA6"  \r\n', encoding="utf-8")
+    (lsn_bin / "shadermaker.exe").write_bytes(b"MZ")
+    (lsn_bin / "render.pack").write_bytes(b"PACK")
+
+    # Fresh CoinTosser (PLAY.cmd, bin/ only has shadermaker.exe before larp.exe is compiled)
+    ct_root = local / "CoinTosser"
+    ct_bin = ct_root / "bin"
+    ct_bin.mkdir(parents=True)
+    (ct_root / "PLAY.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    (ct_bin / "shadermaker.exe").write_bytes(b"MZ")
+
+    # Raw game data folder with bin/ must NOT be flagged as native mode
+    raw_game = tmp_path / "RawGTA6"
+    (raw_game / "bin").mkdir(parents=True)
+    (raw_game / "game_scarlett_master.exe").write_bytes(b"MZ")
+    (raw_game / "PLAY.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    assert is_native_mode_dir(raw_game / "bin") is False
+
+    assert is_native_mode_dir(lsn_bin) is True
+    assert is_native_mode_dir(ct_bin) is True
+    assert find_runner_exe(lsn_bin) is None
+    assert find_runner_exe(ct_bin) is None
+    assert find_native_launcher(lsn_bin) == (lsn_root / "START.cmd").resolve()
+    assert find_native_launcher(ct_bin) == (ct_root / "PLAY.cmd").resolve()
+    assert read_game_dir_txt(lsn_bin) == Path(r"D:\Games\GTA6")
+
+    # Custom folder resolution descends into bin/ for both fresh native installs
+    assert add_custom_runner(lsn_root).runner_dir == lsn_bin.resolve()
+    assert add_custom_runner(ct_root).runner_dir == ct_bin.resolve()
+
+    found = {entry.runner_dir: entry for entry in detect_runners({"LOCALAPPDATA": str(local)})}
+    assert lsn_bin.resolve() in found
+    assert found[lsn_bin.resolve()].launcher == "LarpSandwich Native"
+    assert ct_bin.resolve() in found
+    assert found[ct_bin.resolve()].launcher == "Hustler Native"

@@ -292,9 +292,31 @@ void test_fitted_hash_and_fingerprint()
     ModKitCatalogView view;
     CHECK(!vise::core::bind_mod_kit_catalog(component.data(), 1u, kGameCoffTimestamp_1_0_2_1, nullptr,
                                            nullptr, view));
+    CHECK(!vise::core::bind_mod_kit_catalog(component.data(), kGameImageSize_1_0_2_1 - 1u,
+                                           kGameCoffTimestamp_1_0_2_1, nullptr, nullptr, view));
     CHECK(!vise::core::bind_mod_kit_catalog(component.data(), kGameImageSize_1_0_2_1, 1u, nullptr,
                                            nullptr, view));
     CHECK(view.catalog == nullptr);
+
+    // Native builds (HUSTLER2) grow SizeOfImage beyond stock 1.0.2.1 while keeping stock RVAs.
+    struct NativeProbe {
+        const void* base = nullptr;
+        bool saw_db = false;
+        bool saw_cat = false;
+    } probe{};
+    std::vector<uint8_t> fake_slots(16u, 0u);
+    probe.base = fake_slots.data();
+    const auto reject_after_header = [](const void* bytes, std::size_t, void* user) noexcept -> bool {
+        auto* p = static_cast<NativeProbe*>(user);
+        const auto delta = reinterpret_cast<std::uintptr_t>(bytes) - reinterpret_cast<std::uintptr_t>(p->base);
+        if (delta == vise::core::kItemDatabaseBaseRva) p->saw_db = true;
+        if (delta == vise::core::kModKitCatalogRva) p->saw_cat = true;
+        return false;
+    };
+    const uint32_t native_size = kGameImageSize_1_0_2_1 + 0x374000u; // 188,616,704 bytes
+    CHECK(!vise::core::bind_mod_kit_catalog(fake_slots.data(), native_size, kGameCoffTimestamp_1_0_2_1,
+                                            reject_after_header, &probe, view));
+    CHECK(probe.saw_db);
 }
 
 void test_ring()

@@ -10831,9 +10831,35 @@ private:
             }
 
             const auto report = manager.load_directory(plugins_dir, package_exclusions);
-            if (GetModuleHandleW(L"hustler_game.dll") || GetModuleHandleW(L"darner_native.dll") ||
-                host_prefix(launcher_stem, L"hustler") || host_prefix(launcher_stem, L"cointosser") ||
-                host_prefix(launcher_stem, L"larpsandwich")) {
+            const auto has_native_marker = [&](const std::filesystem::path& dir) noexcept {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(dir / L"hustler_game.dll", ec) ||
+                    std::filesystem::is_regular_file(dir / L"darner_native.dll", ec) ||
+                    std::filesystem::is_regular_file(dir / L"hustler.exe", ec) ||
+                    std::filesystem::is_regular_file(dir / L"render.pack", ec)) {
+                    return true;
+                }
+                const auto leaf = dir.filename().wstring();
+                if (_wcsicmp(leaf.c_str(), L"bin") == 0 && dir.has_parent_path()) {
+                    const auto parent = dir.parent_path();
+                    if (std::filesystem::is_regular_file(parent / L"PLAY.cmd", ec) ||
+                        std::filesystem::is_regular_file(parent / L"START.cmd", ec) ||
+                        std::filesystem::is_regular_file(parent / L"MAKE.cmd", ec)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const bool is_native_runner =
+                GetModuleHandleW(L"hustler_game.dll") != nullptr ||
+                GetModuleHandleW(L"darner_native.dll") != nullptr ||
+                host_prefix(launcher_stem, L"hustler") ||
+                host_prefix(launcher_stem, L"cointosser") ||
+                host_prefix(launcher_stem, L"larpsandwich") ||
+                host_prefix(launcher_stem, L"fidelity") ||
+                match->identity.image_size > matched_profile->pe_image_size ||
+                has_native_marker(root_path);
+            if (is_native_runner) {
                 const auto mods = manager.load_runner_mods(root_path / L"mods", package_exclusions);
                 for (const auto& failure : mods.failures)
                     log(VISE_LOG_ERROR, failure.message);
@@ -10842,7 +10868,7 @@ private:
             }
             StartupRetirement startup_retirement;
             const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
-                                          match->identity.image_size == 184995840u &&
+                                          match->identity.image_size >= 184995840u &&
                                           match->identity.coff_timestamp == 0x6AF783D4u;
             startup_participation.prepare(
                 manager, coordinator_1021 ? static_cast<std::uintptr_t>(matched_base) : 0u);

@@ -22,7 +22,6 @@ namespace vise::core {
 namespace {
 
 constexpr std::size_t pe_header_scan_bytes = 4096u;
-constexpr uint32_t max_native_wrapper_growth = 64u * 1024u * 1024u;
 constexpr std::size_t hustler2_kept_min_bytes = 52u;
 constexpr std::size_t hustler2_kept_size_of_image_offset = 48u;
 
@@ -200,7 +199,7 @@ bool try_read_hustler2_original_image_size(std::uintptr_t image_base,
     return false;
 }
 
-bool verify_mapped_code_region(std::uintptr_t image_base, const Profile& profile) noexcept
+bool is_mapped_code_region_executable(std::uintptr_t image_base, const Profile& profile) noexcept
 {
     if (!profile.script_tick.has_value())
         return true;
@@ -219,13 +218,24 @@ bool verify_mapped_code_region(std::uintptr_t image_base, const Profile& profile
     if (hook.prologue.size() > std::numeric_limits<std::uintptr_t>::max() - target_uptr)
         return false;
 
-    const auto target_addr = reinterpret_cast<LPCVOID>(target_uptr);
     MEMORY_BASIC_INFORMATION code_mbi{};
-    if (VirtualQuery(target_addr, &code_mbi, sizeof(code_mbi)) != sizeof(code_mbi))
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(target_uptr), &code_mbi, sizeof(code_mbi)) != sizeof(code_mbi))
         return false;
-    if (code_mbi.State != MEM_COMMIT || !is_executable_protection(code_mbi.Protect))
-        return false;
+    return code_mbi.State == MEM_COMMIT && is_executable_protection(code_mbi.Protect);
+}
 
+bool verify_mapped_code_region(std::uintptr_t image_base, const Profile& profile) noexcept
+{
+    if (!is_mapped_code_region_executable(image_base, profile))
+        return false;
+    if (!profile.script_tick.has_value())
+        return true;
+
+    const auto& hook = *profile.script_tick;
+    if (hook.rva == 0u || hook.prologue.empty())
+        return true;
+
+    const auto target_addr = reinterpret_cast<LPCVOID>(image_base + hook.rva);
     return try_match_bytes_guarded(target_addr, hook.prologue.data(), hook.prologue.size());
 }
 
@@ -244,11 +254,13 @@ bool matches_profile(std::uintptr_t image_base, std::span<const std::byte> heade
     if (code_matches && profile.script_tick && profile.script_tick->rva != 0u &&
         !profile.script_tick->prologue.empty())
         return true;
-    if (!code_matches && growth <= max_native_wrapper_growth)
+    if (!is_mapped_code_region_executable(image_base, profile))
         return false;
 
-    // A very large HUSTLER2 wrapper can retain its original identity even if
-    // the interpreter bytes changed. Hook installation verifies them separately.
+    // A HUSTLER2 native-mode wrapper (Darner Native, LarpSandwich_Native, CoinTosser,
+    // Fidelity-Hustler) retains its original SizeOfImage inside `.pcdata` even if its
+    // host or another early hook modified the interpreter prologue. Hook installation
+    // verifies the prologue bytes separately.
     uint32_t original_size = 0u;
     return try_read_hustler2_original_image_size(image_base, header, pe.image_size, original_size) &&
            original_size == profile.pe_image_size;
@@ -341,6 +353,22 @@ static std::optional<MappedImageMatch> scan_candidates(const Profile& profile, s
 
 std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profile) noexcept
 {
+    if (profile.pe_image_size == 0u)
+        return std::nullopt;
+
+    // Fast path for native builds (Darner Native, LarpSandwich_Native, CoinTosser,
+    // Fidelity-Hustler) where the title PE is the main process executable itself.
+    if (const HMODULE main_module = GetModuleHandleW(nullptr)) {
+        std::array<std::byte, pe_header_scan_bytes> header{};
+        if (try_copy_pe_header_bytes(main_module, header.size(), header.data())) {
+            const auto pe = inspect_pe_header(header);
+            const auto base = reinterpret_cast<std::uintptr_t>(main_module);
+            if (pe && matches_profile(base, header, *pe, profile)) {
+                return MappedImageMatch{base, *pe};
+            }
+        }
+    }
+
     return scan_candidates(profile, nullptr);
 }
 

@@ -117,6 +117,8 @@ _NON_RUNNER_EXE_PATTERNS: tuple[str, ...] = (
     "xsemu",
     "revive",
     "larpgpufixer",
+    "shadermaker*",
+    "packtool*",
     "dxc",
     "cargo",
     "rustc",
@@ -132,8 +134,8 @@ _OBVIOUS_RUNNER_SUBDIRS: tuple[tuple[str, ...], ...] = (
     ("runtime",),
 )
 
-_NATIVE_MODE_DLLS: tuple[str, ...] = ("hustler_game.dll", "darner_native.dll")
-_NATIVE_MODE_LAUNCHER = "PLAY.cmd"
+_NATIVE_MODE_DLLS: tuple[str, ...] = ("hustler_game.dll", "darner_native.dll", "render.pack")
+_NATIVE_MODE_LAUNCHERS: tuple[str, ...] = ("PLAY.cmd", "START.cmd", "MAKE.cmd")
 _KELVAROQ_HOOK_NAME = "vise_kelvaroq_hook.dll"
 
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
@@ -254,16 +256,63 @@ def find_runner_exe(runner_dir: Path) -> Path | None:
     return None
 
 
-def is_native_mode_dir(directory: Path) -> bool:
-    """Return True when ``directory`` contains native runtime markers."""
+def _has_raw_game_files(directory: Path) -> bool:
+    """Return True when ``directory`` looks like the raw GTA VI game data root."""
     try:
-        return any((directory / name).is_file() for name in _NATIVE_MODE_DLLS) or (
-            directory.name.lower() == "bin"
-            and (directory.parent / _NATIVE_MODE_LAUNCHER).is_file()
-            and (directory / PROXY_ENABLED_NAME).is_file()
-        )
+        if (directory / "game_scarlett_master.exe").is_file():
+            return True
+        return any(entry.is_file() and entry.suffix.lower() == ".rpf" for entry in directory.iterdir())
     except OSError:
         return False
+
+
+def is_native_mode_dir(directory: Path) -> bool:
+    """Return True when ``directory`` contains native-build runtime markers."""
+    try:
+        if any((directory / name).is_file() for name in _NATIVE_MODE_DLLS):
+            return True
+        if directory.name.lower() == "bin" and not _has_raw_game_files(directory.parent):
+            if any((directory.parent / name).is_file() for name in _NATIVE_MODE_LAUNCHERS):
+                return True
+        return False
+    except OSError:
+        return False
+
+
+def find_native_launcher(runner_dir: Path) -> Path | None:
+    """Return ``PLAY.cmd`` or ``START.cmd`` for a native-mode runner directory."""
+    directory = Path(runner_dir)
+    if not is_native_mode_dir(directory):
+        return None
+    search_dirs = [directory.parent, directory] if directory.name.lower() == "bin" else [directory, directory.parent]
+    for folder in search_dirs:
+        for name in ("PLAY.cmd", "START.cmd"):
+            candidate = folder / name
+            try:
+                if candidate.is_file() and not _is_reparse_point(candidate):
+                    return candidate.resolve()
+            except OSError:
+                continue
+    return None
+
+
+def read_game_dir_txt(runner_dir: Path) -> Path | None:
+    """Read ``game-dir.txt`` from ``runner_dir`` or its parent (used by native builds)."""
+    directory = Path(runner_dir)
+    for folder in (directory, directory.parent):
+        candidate = folder / "game-dir.txt"
+        try:
+            if not candidate.is_file() or _is_reparse_point(candidate):
+                continue
+            first = candidate.read_text(encoding="utf-8-sig").splitlines()
+            if not first:
+                continue
+            raw = first[0].strip().strip('"').strip()
+            if raw:
+                return Path(raw)
+        except (OSError, UnicodeError):
+            continue
+    return None
 
 
 def _has_vise_markers(directory: Path) -> bool:

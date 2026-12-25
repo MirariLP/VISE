@@ -249,6 +249,7 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "ditto.exe",
     "xmem.exe",
     "xmem-win.exe",
+    "hustler*.exe",
     "vice.exe",
 )
 # Downloaded setup programs and uninstallers match the patterns above (vodka-setup.exe) but are
@@ -256,12 +257,12 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
 NOT_RUNNER_PATTERNS: Tuple[str, ...] = (
     "*setup*", "*install*", "unins*", "*crash*", "*updat*", "*launcher*", "*helper*",
     "vc_redist*", "build-script-*", "game_*", "gta6", "gtavi", "ignition", "xsemu",
-    "revive", "larpgpufixer", "dxc", "cargo", "rustc",
+    "revive", "larpgpufixer", "shadermaker*", "packtool*", "dxc", "cargo", "rustc",
 )
 RUNNER_FOLDER_PATTERNS = (
     "cnf*", "app.skuza.vodka", "cgbj*", "sandbar*", "slaktarnvi*", "whiplash*",
     "smoothlarp*", "darlinglucia*", "delusion*", "project*kovak*", "project*revive*", "revive*", "mandy*",
-    "hitman-v7*", "longroad*", "kilo-nvidia*", "cool_fox*", "oldwolf*", "razda4a*",
+    "hitman-v7*", "longroad*", "kilo-nvidia*", "cool_fox*", "oldwolf*", "razda4a*", "fidelity*",
 ) + tuple(pattern[:-4].rstrip("*") + "*" for pattern in WINDOWS_RUNNER_PATTERNS)
 LAUNCHER_FOLDERS = (
     "americaslauncher", "ignition", "xsemu", "vilauncher", "vicelauncher",
@@ -281,7 +282,10 @@ BOGDY_REINJECTION_WARNING = (
 )
 BOGDY_REINJECTION_FIX = 'Toggle OFF "Bogdy Menu" in the VIctory-Bogdy Launcher Mods tab before clicking Play.'
 RUST_OUTPUT_FOLDERS = ("release", "diag", "dist", "fast")
-RUNNER_MARKERS = ("config.toml", "victory.toml", "larp.toml", "pengvin.toml", ".larp-root")
+RUNNER_MARKERS = (
+    "config.toml", "victory.toml", "larp.toml", "pengvin.toml", ".larp-root",
+    "game-dir.txt", "PLAY.cmd", "START.cmd", "MAKE.cmd", "render.pack", "made.txt",
+)
 RUNNER_ASSET_DIRS = ("game", "larp", "xenon", "scarlett", "xmem", "mods", "shaders")
 LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "pengvin",
@@ -2954,18 +2958,19 @@ def cmd_install(args: argparse.Namespace) -> int:
     runner_exes: List[str] = []
     if target_dir.is_dir():
         target_dir, _, _, runner_exes = resolve_runner_dir(str(target_dir))
-        if not runner_exes and _folder_has_bogdy_launcher(target_dir):
+        native_mode = _is_native_runner_dir(target_dir)
+        if not runner_exes and not native_mode and _folder_has_bogdy_launcher(target_dir):
             target_dir, _, _, runner_exes = resolve_runner_dir(str(_resolve_bogdy_launcher_redirect()))
-        if not runner_exes and _is_game_data_folder(target_dir):
+        if not runner_exes and not native_mode and _is_game_data_folder(target_dir):
             raise CliError(
                 f"Raw GTA VI game data folder selected: '{target_dir}'. "
                 "Select the runner folder containing the executable that starts your runner."
             )
-        if not runner_exes and any((target_dir / name).is_file() for name in VODKA_NON_RUNNER_EXES):
+        if not runner_exes and not native_mode and any((target_dir / name).is_file() for name in VODKA_NON_RUNNER_EXES):
             raise CliError(
                 f"Select the folder containing vodka.exe. No VODKA runner was found in '{target_dir}'."
             )
-        if not runner_exes:
+        if not runner_exes and not native_mode:
             exes = [entry for entry in _runner_dir_entries(target_dir) if entry.suffix.lower() == ".exe" and entry.is_file()]
             if exes and all(_is_non_runner_exe(entry.name) for entry in exes):
                 raise CliError(f"No runner executable was found in '{target_dir}'. Select the runner folder.")
@@ -3830,6 +3835,17 @@ def _is_game_data_folder(directory: Path) -> bool:
             or (directory.name.lower() == "bin" and _has_raw_game_files(directory.parent)))
 
 
+def _is_native_runner_dir(directory: Path) -> bool:
+    if not directory.is_dir() or _is_reparse_path(directory):
+        return False
+    if any((directory / name).is_file() for name in ("hustler_game.dll", "darner_native.dll", "render.pack")):
+        return True
+    if directory.name.lower() == "bin" and not _has_raw_game_files(directory.parent):
+        if any((directory.parent / name).is_file() for name in ("PLAY.cmd", "START.cmd", "MAKE.cmd")):
+            return True
+    return False
+
+
 def _has_runner_markers(directory: Path) -> bool:
     if any((directory / name).is_file() for name in RUNNER_MARKERS):
         return True
@@ -3837,7 +3853,7 @@ def _has_runner_markers(directory: Path) -> bool:
         return True
     return any(
         entry.is_file() and entry.suffix.lower() == ".dll"
-        and entry.name.lower().startswith(("xinput", "d3d12", "xenon", "scarlett", "xmem"))
+        and entry.name.lower().startswith(("xinput", "d3d12", "xenon", "scarlett", "xmem", "hustler_game", "darner_native"))
         for entry in _runner_dir_entries(directory)
     )
 
@@ -3902,7 +3918,7 @@ def _find_runner_executables(
     if known:
         return sorted(known.values(), key=str.lower)
     if len(windows_exes) == 1 and not _has_raw_game_files(directory):
-        if _is_americas_build(directory) or (
+        if _is_native_runner_dir(directory) or _is_americas_build(directory) or (
             directory.name.lower() == "bin" and not _has_raw_game_files(directory.parent)
             and (_has_runner_markers(directory) or _has_runner_markers(directory.parent))
         ):
@@ -3974,7 +3990,7 @@ def _runner_folders(root: Path) -> Iterable[Path]:
     """Try the package itself, then release package and Rust output directories."""
     if root.is_dir():
         yield root
-        for subdir in ("bin", "engine", "runtime", "nightly", "stable", *RUST_OUTPUT_FOLDERS):
+        for subdir in ("bin", "native", "engine", "runtime", "nightly", "stable", *RUST_OUTPUT_FOLDERS):
             yield root / subdir
         # PengVIn nightlies and launcher version trees keep the ELF under
         # launcher/versions/<ver>/bin or versions/<ver>, not next to the root.
@@ -4067,7 +4083,7 @@ def _runner_locations(root: Path, *, linux_only: bool = False) -> Iterable[Tuple
         for nested in packages:
             for folder in _runner_folders(nested):
                 exes = _find_runner_executables(folder, primary_only=not linux_only, linux_only=linux_only)
-                if exes:
+                if exes or (not linux_only and _is_native_runner_dir(folder)):
                     yield folder, exes
 
 

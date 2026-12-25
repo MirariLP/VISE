@@ -856,6 +856,13 @@ std::vector<FoundFile> find_dgtex(const std::filesystem::path& base_dir) {
         const fs::recursive_directory_iterator end;
         for (; !ec && it != end && paths.size() < 4096u; it.increment(ec)) {
             std::error_code fec;
+            if (it->is_directory(fec) && !fec) {
+                const std::wstring dir_name = it->path().filename().wstring();
+                if (_wcsicmp(dir_name.c_str(), L".disabled") == 0) {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
             if (!it->is_regular_file(fec)) {
                 continue;
             }
@@ -1040,7 +1047,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
     if (paths.empty()) {
         return;
     }
-    if (target.build != "1.0.2.1" || target.image_size != kExpectedImageSize ||
+    if (target.build != "1.0.2.1" || target.image_size < kExpectedImageSize ||
         target.timestamp != kExpectedTimestamp || target.base == 0) {
         log_line("DirectStorage texture-add is only known for GTA VI 1.0.2.1; this image is build '" +
                  target.build + "'; standby (nothing hooked)");

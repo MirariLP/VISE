@@ -106,9 +106,22 @@ int main()
     native_profile.script_tick->prologue.assign(prologue.begin(), prologue.end());
     ok = ok && vise::core::match_mapped_pe_for_profile(wrapped, wrapped_size, native_profile).has_value();
 
-    // Bad prologue on oversized wrapper must be rejected.
+    // Bad prologue on oversized non-HUSTLER2 wrapper must be rejected.
     wrapped[0x2000] = 0xCC;
     ok = ok && !vise::core::match_mapped_pe_for_profile(wrapped, wrapped_size, native_profile).has_value();
+
+    // Small-growth (<= 64 MiB) HUSTLER2 native wrapper with modified script_tick prologue
+    // must still match when the code page is executable and Kept original SizeOfImage matches.
+    std::memcpy(pcdata, "HUSTLER2", 8);
+    std::memcpy(pcdata + 48, &kept_size, sizeof(kept_size));
+    ok = ok && vise::core::match_mapped_pe_for_profile(wrapped, wrapped_size, native_profile).has_value();
+
+    // A non-executable copy of a HUSTLER2 wrapper must still be rejected.
+    DWORD prev_exec = 0;
+    if (!VirtualProtect(wrapped + 0x2000, 0x1000, PAGE_READONLY, &prev_exec)) return 1;
+    ok = ok && !vise::core::match_mapped_pe_for_profile(wrapped, wrapped_size, native_profile).has_value();
+    if (!VirtualProtect(wrapped + 0x2000, 0x1000, prev_exec, &prev_exec)) return 1;
+    std::memset(pcdata, 0, 64);
 
     const auto parsed = vise::core::load_profile_file(std::filesystem::path(repo_profiles_dir) / "1.0.2.1.json");
     if (parsed.error != vise::core::ProfileError::none || !parsed.profile.script_tick) return 1;

@@ -109,14 +109,14 @@ $RUNNER_PATTERNS = @(
 )
 $RUNNER_FOLDER_PATTERNS = @('cnf*', 'app.skuza.vodka', 'cgbj*', 'sandbar*', 'slaktarnvi*', 'whiplash*',
     'smoothlarp*', 'darlinglucia*', 'delusion*', 'project*kovak*', 'project*revive*', 'revive*', 'mandy*',
-    'hitman-v7*', 'longroad*', 'kilo-nvidia*', 'cool_fox*', 'oldwolf*', 'razda4a*') +
+    'hitman-v7*', 'longroad*', 'kilo-nvidia*', 'cool_fox*', 'oldwolf*', 'razda4a*', 'fidelity*') +
     @($RUNNER_PATTERNS | ForEach-Object { $_.Substring(0, $_.Length - 4).TrimEnd('*') + '*' })
 $LAUNCHER_FOLDERS = @('AmericasLauncher', 'Ignition', 'XSEmu', 'VILauncher', 'ViceLauncher', 'LarpLauncher', 'Larp-Launcher', 'VIctoryBogdy')
 $RUST_OUTPUT_FOLDERS = @('release', 'diag', 'dist', 'fast')
 $NOT_RUNNER_PATTERNS = @(
     '*setup*', '*install*', 'unins*', '*crash*', '*updat*', '*launcher*', '*helper*',
     'vc_redist*', 'build-script-*', 'game_*', 'gta6', 'gtavi', 'ignition', 'xsemu',
-    'revive', 'larpgpufixer', 'dxc', 'cargo', 'rustc'
+    'revive', 'larpgpufixer', 'shadermaker*', 'packtool*', 'dxc', 'cargo', 'rustc'
 )
 
 function Test-MatchesPattern {
@@ -499,11 +499,21 @@ function Show-MissingPayloadMessage {
 
 function Test-IsNativeRunnerDir {
     param([string]$Dir)
-    return ([IO.File]::Exists((Join-Path $Dir 'hustler_game.dll')) -or
-            [IO.File]::Exists((Join-Path $Dir 'darner_native.dll')) -or
-            ((Split-Path -Leaf $Dir) -ieq 'bin' -and
-             [IO.File]::Exists((Join-Path (Split-Path -Parent $Dir) 'PLAY.cmd')) -and
-             [IO.File]::Exists((Join-Path $Dir 'xinput1_4.dll'))))
+    if ([string]::IsNullOrWhiteSpace($Dir) -or -not [IO.Directory]::Exists($Dir)) { return $false }
+    if ([IO.File]::Exists((Join-Path $Dir 'hustler_game.dll')) -or
+        [IO.File]::Exists((Join-Path $Dir 'darner_native.dll')) -or
+        [IO.File]::Exists((Join-Path $Dir 'render.pack'))) {
+        return $true
+    }
+    if ((Split-Path -Leaf $Dir) -ieq 'bin') {
+        $parent = Split-Path -Parent $Dir
+        if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-HasRawGameFiles $parent)) {
+            foreach ($script in @('PLAY.cmd', 'START.cmd', 'MAKE.cmd')) {
+                if ([IO.File]::Exists((Join-Path $parent $script))) { return $true }
+            }
+        }
+    }
+    return $false
 }
 
 function Get-RunnerExesInDir {
@@ -529,7 +539,7 @@ function Get-RunnerExesInDir {
 
 function Test-HasRunnerMarkers {
     param([string]$Dir)
-    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', 'pengvin.toml', '.larp-root', 'game-dir.txt')) {
+    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', 'pengvin.toml', '.larp-root', 'game-dir.txt', 'PLAY.cmd', 'START.cmd', 'MAKE.cmd', 'render.pack', 'made.txt')) {
         if ([System.IO.File]::Exists((Join-Path $Dir $name))) { return $true }
     }
     $assetCount = 0
@@ -1917,7 +1927,7 @@ function Resolve-TargetRunnerFolder {
             for ($i = 0; $i -lt $detected.Count; $i++) {
                 $item = $detected[$i]
                 $tags = [System.Collections.Generic.List[string]]::new()
-                $tags.Add($item.ExeName)
+                if (-not [string]::IsNullOrWhiteSpace($item.ExeName)) { $tags.Add($item.ExeName) }
                 if (-not [string]::IsNullOrWhiteSpace($item.Label)) { $tags.Add($item.Label) }
                 if ($item.IsRunning) { $tags.Add('RUNNING') }
                 if ($item.ViseInstalled) { $tags.Add('VISE installed') }

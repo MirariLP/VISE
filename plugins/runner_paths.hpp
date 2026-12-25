@@ -82,7 +82,7 @@ inline std::filesystem::path find_game_root(const std::filesystem::path& base_di
         if (auto found = probe(dir); !found.empty()) return found;
     }
     for (const auto& dir : {base_dir, base_dir.parent_path(), exe, exe.parent_path(),
-                            local / L"Darner", roaming / L"Darner"}) {
+                            local / L"Darner", roaming / L"Darner", local / L"Hustler"}) {
         if (!dir.is_absolute()) continue;
         const auto file = dir / L"game-dir.txt";
         record(file);

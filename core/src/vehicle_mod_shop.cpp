@@ -257,7 +257,7 @@ bool bind_mod_kit_catalog(const void* image_base,
                           ModKitCatalogView& view) noexcept
 {
     view = {};
-    if (image_base == nullptr || image_size != kGameImageSize_1_0_2_1 ||
+    if (image_base == nullptr || image_size < kGameImageSize_1_0_2_1 ||
         coff_timestamp != kGameCoffTimestamp_1_0_2_1)
         return false;
 

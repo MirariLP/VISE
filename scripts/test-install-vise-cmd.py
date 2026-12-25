@@ -225,6 +225,17 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertTrue((marker_bin / "xinput1_4.dll").is_file())
         self.assertFalse((marker_bin.parent / "xinput1_4.dll").exists())
 
+        # Fresh LarpSandwich_Native (START.cmd + MAKE.cmd, bin/ has only shadermaker.exe before larp.exe is built)
+        fresh_lsn = self.root / "LarpSandwich_Fresh" / "bin"
+        fresh_lsn.mkdir(parents=True)
+        (fresh_lsn.parent / "START.cmd").write_text("@echo off\r\n", encoding="utf-8")
+        (fresh_lsn.parent / "MAKE.cmd").write_text("@echo off\r\n", encoding="utf-8")
+        (fresh_lsn / "shadermaker.exe").touch()
+        r_fresh_lsn = run_for(fresh_lsn.parent)
+        self.assertEqual(r_fresh_lsn.returncode, 0, r_fresh_lsn.stdout + r_fresh_lsn.stderr)
+        self.assertTrue((fresh_lsn / "xinput1_4.dll").is_file())
+        self.assertFalse((fresh_lsn.parent / "xinput1_4.dll").exists())
+
         # Explicit install into pure native-mode package redirects into bin\ (hustler.exe)
         r_lsn = run_for(lsn_root)
         self.assertEqual(r_lsn.returncode, 0, r_lsn.stdout + r_lsn.stderr)
