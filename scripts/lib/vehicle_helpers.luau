@@ -36,6 +36,11 @@ export type VehicleParamInfo = {
     tag: number,
 }
 
+export type VehicleHandlingFieldInfo = {
+    hash: number,
+    name: string,
+}
+
 export type StandoutVehicleVariant = {
     model: string,
     display: string,
@@ -827,6 +832,194 @@ function VehicleHelpers.apply_preset(veh: string, preset_hash: number | string):
         end
     end
     return true
+end
+
+-- ---------------------------------------------------------------------------
+-- 5. Live Vehicle Handling & Mod-Kit Introspection (GTA VI 1.0.2.1)
+-- ---------------------------------------------------------------------------
+
+-- Returns true if VISE's live vehicle handling & mod-kit built-in natives are available.
+function VehicleHelpers.handling_available(): boolean
+    if not vise.native.available() then
+        return false
+    end
+    local ok, resolved = pcall(vise.native.resolve, "VISE::_GET_VEHICLE_HANDLING_FIELD_COUNT")
+    return ok and resolved ~= nil
+end
+
+-- Enumerates all supported live vehicle handling/physics fields -> `{ { hash = u32, name = string }, ... }`.
+function VehicleHelpers.handling_fields(): { VehicleHandlingFieldInfo }
+    local out: { VehicleHandlingFieldInfo } = {}
+    if not vise.native.available() then
+        return out
+    end
+    local ok_c, count = pcall(vise.native.call, "VISE::_GET_VEHICLE_HANDLING_FIELD_COUNT", "->i32")
+    if not ok_c or type(count) ~= "number" or count <= 0 then
+        return out
+    end
+    local total = math.floor(count)
+    local name_buf = buffer.create(64)
+    for i = 0, total - 1 do
+        local ok_h, fhash = pcall(vise.native.call, "VISE::_GET_VEHICLE_HANDLING_FIELD_AT", "i32->u32", i)
+        if ok_h and type(fhash) == "number" and fhash ~= 0 then
+            local ok_n, written = pcall(
+                vise.native.call,
+                "VISE::_GET_VEHICLE_HANDLING_FIELD_NAME_AT",
+                "i32,buf,i32->i32",
+                i,
+                name_buf,
+                64
+            )
+            local fname = ""
+            if ok_n and type(written) == "number" and written > 0 then
+                fname = buffer.readstring(name_buf, 0, math.min(math.floor(written), 64))
+            end
+            table.insert(out, { hash = fhash, name = fname })
+        end
+    end
+    return out
+end
+
+-- Reads a live float handling/physics field on `veh` by field name, hex string, or u32 hash -> (ok, value).
+function VehicleHelpers.get_handling(veh: string, field_or_hash: number | string): (boolean, number)
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false, 0.0
+    end
+    local fhash = resolve_u32_key(field_or_hash)
+    if not fhash or fhash == 0 then
+        return false, 0.0
+    end
+    local ok, found, val = pcall(
+        vise.native.call,
+        "VISE::_GET_VEHICLE_HANDLING_F32",
+        "h,u32->b,f32",
+        veh,
+        fhash
+    )
+    if not ok or found ~= true or type(val) ~= "number" then
+        return false, 0.0
+    end
+    return true, val
+end
+
+-- Writes a live float handling/physics field on `veh` (records stock baseline on first write) -> ok.
+function VehicleHelpers.set_handling(veh: string, field_or_hash: number | string, value: number): boolean
+    if
+        not vise.native.available()
+        or not vise.native.handle_valid(veh)
+        or type(value) ~= "number"
+        or value ~= value
+        or value == math.huge
+        or value == -math.huge
+    then
+        return false
+    end
+    local fhash = resolve_u32_key(field_or_hash)
+    if not fhash or fhash == 0 then
+        return false
+    end
+    local ok, applied = pcall(
+        vise.native.call,
+        "VISE::_SET_VEHICLE_HANDLING_F32",
+        "h,u32,f32->b",
+        veh,
+        fhash,
+        value
+    )
+    return ok and applied == true
+end
+
+-- Restores a single modified handling/physics field on `veh` back to its recorded stock value -> ok.
+function VehicleHelpers.reset_handling_field(veh: string, field_or_hash: number | string): boolean
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false
+    end
+    local fhash = resolve_u32_key(field_or_hash)
+    if not fhash or fhash == 0 then
+        return false
+    end
+    local ok, restored = pcall(
+        vise.native.call,
+        "VISE::_RESET_VEHICLE_HANDLING_FIELD",
+        "h,u32->b",
+        veh,
+        fhash
+    )
+    return ok and restored == true
+end
+
+-- Restores all modified handling/physics fields on `veh` back to their recorded stock values -> ok.
+function VehicleHelpers.reset_handling(veh: string): boolean
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return false
+    end
+    local ok, restored = pcall(vise.native.call, "VISE::_RESET_VEHICLE_HANDLING", "h->b", veh)
+    return ok and restored == true
+end
+
+-- Returns the fitted 32-bit mod kit hash on `veh` (0 if none or unavailable).
+function VehicleHelpers.get_mod_kit_hash(veh: string): number
+    if not vise.native.available() or not vise.native.handle_valid(veh) then
+        return 0
+    end
+    local ok, kit_hash = pcall(vise.native.call, "VISE::_GET_VEHICLE_MOD_KIT_HASH", "h->u32", veh)
+    if not ok or type(kit_hash) ~= "number" then
+        return 0
+    end
+    return kit_hash
+end
+
+-- Returns the number of mod groups in `kit_hash` (0 if unknown or unavailable).
+function VehicleHelpers.mod_kit_groups(kit_hash: number | string): number
+    if not vise.native.available() then
+        return 0
+    end
+    local khash = resolve_u32_key(kit_hash)
+    if not khash or khash == 0 then
+        return 0
+    end
+    local ok, count = pcall(vise.native.call, "VISE::_GET_VEHICLE_MOD_KIT_GROUP_COUNT", "u32->i32", khash)
+    if not ok or type(count) ~= "number" or count <= 0 then
+        return 0
+    end
+    return math.floor(count)
+end
+
+-- Enumerates all non-zero 32-bit mod item hashes in `group_index` (0-based) of `kit_hash`.
+function VehicleHelpers.mod_kit_items(kit_hash: number | string, group_index: number): { number }
+    local out: { number } = {}
+    if not vise.native.available() or type(group_index) ~= "number" or group_index < 0 then
+        return out
+    end
+    local khash = resolve_u32_key(kit_hash)
+    if not khash or khash == 0 then
+        return out
+    end
+    local gidx = math.floor(group_index)
+    local ok_c, count = pcall(
+        vise.native.call,
+        "VISE::_GET_VEHICLE_MOD_KIT_ITEM_COUNT",
+        "u32,i32->i32",
+        khash,
+        gidx
+    )
+    if not ok_c or type(count) ~= "number" or count <= 0 then
+        return out
+    end
+    for i = 0, math.floor(count) - 1 do
+        local ok_h, item_hash = pcall(
+            vise.native.call,
+            "VISE::_GET_VEHICLE_MOD_KIT_ITEM_HASH",
+            "u32,i32,i32->u32",
+            khash,
+            gidx,
+            i
+        )
+        if ok_h and type(item_hash) == "number" and item_hash ~= 0 then
+            table.insert(out, item_hash)
+        end
+    end
+    return out
 end
 
 return VehicleHelpers

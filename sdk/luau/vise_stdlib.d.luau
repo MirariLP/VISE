@@ -190,6 +190,11 @@ type VehiclePartParamInfo = {
     tag: number,
 }
 
+type VehicleHandlingFieldInfo = {
+    hash: number,
+    name: string,
+}
+
 type StandoutVehicleVariantInfo = {
     model: string,
     display: string,
@@ -252,6 +257,15 @@ type VehicleHelpersModule = {
     format_model_preset: (model: string, preset_hash: number?) -> string,
     find_standout_variant: (model_or_preset: string | number, preset_hash: number?) -> StandoutVehicleVariantInfo?,
     apply_preset: (veh: string, preset_hash: number | string) -> boolean,
+    handling_available: () -> boolean,
+    handling_fields: () -> { VehicleHandlingFieldInfo },
+    get_handling: (veh: string, field_or_hash: number | string) -> (boolean, number),
+    set_handling: (veh: string, field_or_hash: number | string, value: number) -> boolean,
+    reset_handling_field: (veh: string, field_or_hash: number | string) -> boolean,
+    reset_handling: (veh: string) -> boolean,
+    get_mod_kit_hash: (veh: string) -> number,
+    mod_kit_groups: (kit_hash: number | string) -> number,
+    mod_kit_items: (kit_hash: number | string, group_index: number) -> { number },
 }
 
 -- ============================================================================
