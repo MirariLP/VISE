@@ -178,7 +178,7 @@ struct ViceHookRuntime {
     // tick must expire through the 500 ms check, not wipe a call that just landed.
     std::atomic<uint64_t> keyboard_block_armed_ms{0u};
     std::array<std::atomic_bool, 256> blocked_keys{};
-    std::array<int, VH_KEY_COUNT> hook_keys{0, VK_INSERT};
+    std::array<int, VH_KEY_COUNT> hook_keys{0, VK_SCROLL};
     bool perf_log = false;
     std::chrono::steady_clock::time_point perf_since{};
     std::chrono::nanoseconds perf_ticks{};
@@ -1066,10 +1066,35 @@ void VISE_CALL before_unload(void* module)
     unbind_owned_native_watches(rt, mod, false);
     wait_watch_calls_idle();
 
+    const vise_host_api_v1* host = nullptr;
+    std::vector<std::unique_ptr<ScriptRecord>> to_cancel;
     {
         std::scoped_lock dispatch_lock(rt.key_dispatch_mutex);
-        scriptUnregister(mod);
         std::scoped_lock lock(rt.mutex);
+        host = rt.host;
+        const void* const current_fiber = IsThreadAFiber() ? GetCurrentFiber() : nullptr;
+        try {
+            to_cancel.reserve(rt.scripts.size());
+        } catch (...) {
+        }
+        for (auto it = rt.scripts.begin(); it != rt.scripts.end();) {
+            if ((*it)->module == mod) {
+                if (current_fiber && (*it)->running_fiber == current_fiber) {
+                    (*it)->unregister_requested = true;
+                    ++it;
+                } else {
+                    try {
+                        to_cancel.push_back(std::move(*it));
+                        it = rt.scripts.erase(it);
+                    } catch (...) {
+                        (*it)->unregister_requested = true;
+                        ++it;
+                    }
+                }
+            } else {
+                ++it;
+            }
+        }
         std::erase_if(rt.unload_handlers, [mod](const UnloadHandlerRecord& rec) {
             return rec.module == mod;
         });
@@ -1079,6 +1104,12 @@ void VISE_CALL before_unload(void* module)
                                      GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                      reinterpret_cast<LPCWSTR>(handler), &owner) && owner == module;
         });
+    }
+    if (host && host->unregister_script) {
+        for (const auto& record : to_cancel) {
+            if (vise_handle_valid(record->fiber_handle))
+                (void)host->unregister_script(host->ctx, record->fiber_handle);
+        }
     }
 
     cleanup_module_resources(rt, mod, false, true);
@@ -1090,8 +1121,8 @@ void read_hook_settings(ViceHookRuntime& rt)
 {
     const auto path = rt.self_dir / L"ViceHook.ini";
     const int reload = static_cast<int>(
-        GetPrivateProfileIntW(L"keys", kHookKeyNames[VH_KEY_RELOAD], VK_INSERT, path.c_str()));
-    rt.hook_keys = {0, (valid_hook_key(reload) && reload != VK_OEM_3) ? reload : VK_INSERT};
+        GetPrivateProfileIntW(L"keys", kHookKeyNames[VH_KEY_RELOAD], VK_SCROLL, path.c_str()));
+    rt.hook_keys = {0, (valid_hook_key(reload) && reload != VK_OEM_3) ? reload : VK_SCROLL};
     rt.perf_log = GetPrivateProfileIntW(L"debug", L"perf_log", 0, path.c_str()) != 0;
     rt.perf_since = std::chrono::steady_clock::now();
 }
@@ -1464,6 +1495,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
     if (host->register_key)
         (void)host->register_key(host->ctx, &bridge_key, nullptr, &key_h);
 
+    bool reload_collides_insert = false;
     {
         std::scoped_lock lock(rt.mutex);
         rt.host = host;
@@ -1475,6 +1507,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
             read_hook_settings(rt);
         } catch (...) {
         }
+        reload_collides_insert = (rt.hook_keys[VH_KEY_RELOAD] == VK_INSERT);
         for (auto& rec : rt.scripts) {
             if (!rec->unregister_requested) {
                 rec->fiber_handle = {};
@@ -1483,6 +1516,11 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
                 rec->running_fiber = nullptr;
             }
         }
+    }
+    if (reload_collides_insert) {
+        log_to_host(VISE_LOG_WARN,
+                    "[ViceHook] ViceHook.ini binds reload_key=45 (Insert), which collides with VISE Menu; "
+                    "change reload_key=145 (Scroll Lock) to avoid reloading plugins when pressing Insert");
     }
     start_mouse_hook();
     if (vise::compat::install_game_keyboard_block(&game_hides_polled_key, &game_blanks_polled_keyboard)) {

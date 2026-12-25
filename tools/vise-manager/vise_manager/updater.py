@@ -74,6 +74,33 @@ _ALLOWED_ROOT_FILES = frozenset(
 
 PRE_VISE_PROXY_BACKUP_NAME = "xinput1_4.dll.pre-vise.bak"
 _DEFAULT_VICEHOOK_INI = "[keys]\r\nreload_key=145\r\n"
+
+
+def _ensure_vicehook_ini_reload_key(raw: bytes) -> bytes | None:
+    """Return updated ViceHook.ini bytes with reload_key=145 under [keys], or None if already set."""
+    text = raw.decode("utf-8", errors="replace")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    in_keys = False
+    keys_header_idx: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip().lower()
+            in_keys = section == "keys"
+            if in_keys and keys_header_idx is None:
+                keys_header_idx = idx
+            continue
+        if in_keys and re.match(r"^\s*reload_key\s*=", line, flags=re.IGNORECASE):
+            return None
+    if keys_header_idx is not None:
+        out_lines = list(lines[: keys_header_idx + 1]) + ["reload_key=145"] + list(lines[keys_header_idx + 1 :])
+    else:
+        out_lines = list(lines)
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.extend(["[keys]", "reload_key=145"])
+    return (newline.join(out_lines) + newline).encode("utf-8")
 _BOGDY_LAUNCHER_MARKER = ".victory-launcher-bogdy-menu.txt"
 _EXTERNAL_DISABLED_DIR = "mods_disabled_external"
 _RESERVED_MODS_DATA_DIRS = frozenset(
@@ -1358,16 +1385,27 @@ def perform_update(
                 raise UpdateError(f"cannot inspect destination '{target}': {exc}") from exc
             pending.append((target, content))
 
-        # Ensure fresh installs with ViceHook.dll get a default ViceHook.ini so
-        # Insert stays free for VISE Menu (Scroll Lock = 145).
-        if (
+        # Ensure installs with ViceHook.dll get a ViceHook.ini with reload_key=145
+        # (Scroll Lock) so Insert stays free for VISE Menu, including existing INIs
+        # that omit reload_key.
+        has_vise_vicehook_target = (
             any(target.lower() == "vicehook.dll" for target, _ in pending)
-            and not (runner_dir / "ViceHook.ini").exists()
-            and "ViceHook.ini" not in targets_seen
-        ):
-            vh_bytes = _DEFAULT_VICEHOOK_INI.encode("utf-8")
-            pending.append(("ViceHook.ini", vh_bytes))
-            targets_seen["ViceHook.ini"] = vh_bytes
+            or (runner_dir / "ViceHook.dll").is_file()
+        )
+        if has_vise_vicehook_target and "ViceHook.ini" not in targets_seen:
+            vh_ini_path = runner_dir / "ViceHook.ini"
+            if not vh_ini_path.exists():
+                vh_bytes = _DEFAULT_VICEHOOK_INI.encode("utf-8")
+                pending.append(("ViceHook.ini", vh_bytes))
+                targets_seen["ViceHook.ini"] = vh_bytes
+            elif vh_ini_path.is_file():
+                try:
+                    updated_vh = _ensure_vicehook_ini_reload_key(vh_ini_path.read_bytes())
+                except OSError:
+                    updated_vh = None
+                if updated_vh is not None:
+                    pending.append(("ViceHook.ini", updated_vh))
+                    targets_seen["ViceHook.ini"] = updated_vh
 
         result.files_preserved = sorted(preserved)
 

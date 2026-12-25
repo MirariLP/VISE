@@ -410,7 +410,8 @@ int main()
     const int bad_norm_dup[2] = {VK_LSHIFT, VK_RSHIFT};
     const int combo_a[2] = {VK_LSHIFT, 'K'};
     const int combo_b[2] = {'K', VK_RSHIFT}; // same canonical combo after normalization + sort
-    const int reload_key[1] = {VK_INSERT};
+    const int reload_key[1] = {VK_SCROLL};
+    const int insert_key[1] = {VK_INSERT};
     CHECK(inputClaim(modA, "ModA", nullptr, 1, "Bad") == 0);
     CHECK(inputClaim(modA, "ModA", combo_a, 0, "Bad") == 0);
     CHECK(inputClaim(modA, "ModA", combo_a, 4, "Bad") == 0);
@@ -428,6 +429,10 @@ int main()
     const int claim3 = inputClaim(modA, "ModA", reload_key, 1, "Reload conflict");
     CHECK(claim3 > 0);
     CHECK(inputConflicts(claim3, buf, sizeof(buf)) == 1 && std::string(buf).find("ViceHook") != std::string::npos);
+    const int claim_insert = inputClaim(modA, "ModA", insert_key, 1, "Menu toggle");
+    CHECK(claim_insert > 0);
+    CHECK(inputConflicts(claim_insert, buf, sizeof(buf)) == 0 && buf[0] == '\0');
+    inputRelease(claim_insert);
     CHECK(inputClaimsText(buf, sizeof(buf)) > 0);
     const std::string claims_dump(buf);
     CHECK(claims_dump.find("ModA - Boost") != std::string::npos);

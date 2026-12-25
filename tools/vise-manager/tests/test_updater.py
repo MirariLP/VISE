@@ -1229,6 +1229,7 @@ def test_perform_update_updates_vicehook_locales_stdlib_and_fresh_install_uninst
     assert (runner / PRE_VISE_PROXY_BACKUP_NAME).read_bytes() == b"MZ orig-xinput"
     assert (runner / "ViceHook.dll").read_bytes() == b"MZ new-vicehook"
     assert (runner / "ViceHook.ini").is_file()
+    assert "reload_key=145" in (runner / "ViceHook.ini").read_text(encoding="utf-8")
     assert (runner / "vise.ini").read_text(encoding="utf-8") == "[vise]\ntick_hz = 60\n"
     assert (runner / "plugins" / "locales" / "zh-CN.json").is_file()
     assert (runner / "scripts" / "lib" / "game_ui.luau").read_text(encoding="utf-8") == "-- new stdlib 1.0.0\n"
@@ -1351,3 +1352,38 @@ def test_perform_update_rolls_back_migrated_mods_on_write_failure(
     assert (runner / "mods" / "MyTrainer.asi").read_bytes() == b"MZ trainer"
     assert (runner / "mods" / "ViceHook.dll").read_bytes() == b"MZ ext-vh"
     assert not (runner / "plugins" / "MyTrainer.asi").exists()
+
+
+def test_perform_update_patches_existing_vicehook_ini_missing_reload_key(tmp_path: Path) -> None:
+    runner = tmp_path / "vh-ini-patch"
+    runner.mkdir()
+    (runner / "vodka.exe").write_bytes(b"MZ")
+    (runner / "ViceHook.dll").write_bytes(b"MZ vise-vh")
+    (runner / "ViceHook.ini").write_bytes(b"[keys]\r\nconsole_key=192\r\n")
+
+    install = make_install(runner)
+    release = make_release("1.0.0")
+    plan = plan_update(install, inspect_install(runner), release)
+    archive = build_bundle_zip("1.0.0", files={"ViceHook.dll": b"MZ vise-vh"})
+    res = perform_update(
+        plan,
+        work_dir=tmp_path / "work",
+        fetch_bytes=lambda _rel: archive,
+        running_processes_fn=lambda _dir: [],
+    )
+    assert res.ok is True, res.error
+    vh_text = (runner / "ViceHook.ini").read_text(encoding="utf-8")
+    assert "reload_key=145" in vh_text
+    assert "console_key=192" in vh_text
+
+    # Explicit custom reload_key is preserved verbatim on subsequent updates.
+    custom = b"[keys]\r\nreload_key=120\r\n"
+    (runner / "ViceHook.ini").write_bytes(custom)
+    res2 = perform_update(
+        plan,
+        work_dir=tmp_path / "work2",
+        fetch_bytes=lambda _rel: archive,
+        running_processes_fn=lambda _dir: [],
+    )
+    assert res2.ok is True, res2.error
+    assert (runner / "ViceHook.ini").read_bytes() == custom

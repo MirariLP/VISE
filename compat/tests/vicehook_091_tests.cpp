@@ -342,6 +342,7 @@ int test_vicehook_091()
     CHECK(getPluginInfo(2, text, sizeof(text), &error) == -1);
 
     const int prior = getHookKey(VH_KEY_RELOAD);
+    CHECK(prior == VK_SCROLL);
     const int chosen = getHookKey(VH_KEY_CONSOLE) != VK_F12 ? VK_F12 : VK_F11;
     CHECK(getHookKey(-1) == -1 && getHookKey(VH_KEY_COUNT) == -1);
     CHECK(!setHookKey(VH_KEY_COUNT, 0) && !setHookKey(VH_KEY_RELOAD, VK_LBUTTON));

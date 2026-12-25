@@ -854,17 +854,19 @@ int test_vicehook_asi_integration()
             !vh_host.query_stats(stats) || stats.active_scripts != 2u || stats.keyboard_handlers != 1u)
             return fail("ViceHook reload did not replace the script generation");
 
-        // Unload .asi -> DllMain(DLL_PROCESS_DETACH) calls scriptUnregister + keyboardHandlerUnregister.
+        // Unload .asi -> before_unload synchronously cancels module fibers before FreeLibrary.
         manager.unload_all();
         if (manager.has_vicehook_plugins())
             return fail("unloaded manager retained a ViceHook overlay consumer");
-        // Next tick drains scriptUnregister and cancels fibers cleanly.
-        if (core.dispatch(0.016) != VISE_OK)
-            return fail("post-unload ViceHook dispatch failed");
+        if (core.script_count() != 0u)
+            return fail("ViceHook before_unload left live fibers registered across FreeLibrary");
         if (!vh_host.query_stats(stats) || stats.active_scripts != 0u ||
             stats.keyboard_handlers != 0u) {
-            return fail("ViceHook scripts or keyboard handlers leaked after plugin unload");
+            return fail("ViceHook scripts or keyboard handlers leaked immediately after unload");
         }
+        // Next tick stays clean with no stale fibers left to drain.
+        if (core.dispatch(0.016) != VISE_OK)
+            return fail("post-unload ViceHook dispatch failed");
     }
 
     vh_host.detach();
