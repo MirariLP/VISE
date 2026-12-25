@@ -105,7 +105,24 @@ $RUNNER_PATTERNS = @(
     'xmem.exe',
     'xmem-win.exe',
     'hustler*.exe',
-    'vice.exe'
+    'vice.exe',
+    'vibox.exe',
+    'vibox-*.exe',
+    'yotikz.exe',
+    'yotikz-*.exe',
+    'dagorhir*.exe',
+    'off-record.exe',
+    'ghostx-engine.exe',
+    'shadder-v10-engine.exe',
+    'vcrr*.exe',
+    'jhx.exe',
+    'legend-fac.exe',
+    'legend*.exe',
+    'larp-viking*.exe',
+    'viking-engine.exe',
+    'sludgemu.exe',
+    'jbox.exe',
+    'leonida larp city.exe'
 )
 $RUNNER_FOLDER_PATTERNS = @('cnf*', 'app.skuza.vodka', 'cgbj*', 'sandbar*', 'slaktarnvi*', 'whiplash*',
     'smoothlarp*', 'darlinglucia*', 'delusion*', 'project*kovak*', 'project*revive*', 'revive*', 'mandy*',
@@ -116,7 +133,9 @@ $RUST_OUTPUT_FOLDERS = @('release', 'diag', 'dist', 'fast')
 $NOT_RUNNER_PATTERNS = @(
     '*setup*', '*install*', 'unins*', '*crash*', '*updat*', '*launcher*', '*helper*',
     'vc_redist*', 'build-script-*', 'game_*', 'gta6', 'gtavi', 'ignition', 'xsemu',
-    'revive', 'larpgpufixer', 'shadermaker*', 'packtool*', 'dxc', 'cargo', 'rustc'
+    'revive', 'larpgpufixer', 'shadermaker*', 'packtool*', 'dxc', 'cargo', 'rustc',
+    '*trainer*', 'probe', 'larp-pack', 'sixm-server*', 'buildengine*',
+    'play-series-*', 'play-ps5-*', 'quicksilver*'
 )
 
 function Test-MatchesPattern {
@@ -1563,6 +1582,27 @@ function Get-RunnerPackages {
     }
 }
 
+function Test-IsGuiWrapperExeName {
+    param([string]$Name)
+    $leaf = [System.IO.Path]::GetFileName($Name).ToLowerInvariant()
+    $wrappers = @(
+        'bandaid.exe', 'ryuki.exe', 'dilih-stable.exe', 'gimzzylarp.exe', 'gimmzylarp.exe',
+        'goldenhour.exe', 'darp.exe', 'delusion.exe', 'classy.exe', 'kxr.exe', 'nerr.exe',
+        'unvitect.exe', 'yotikz.exe', 'cnf - inevitable build.exe'
+    )
+    return ($wrappers -contains $leaf)
+}
+
+function Test-IsWrapperOnlyLocation {
+    param($Location)
+    $names = @($Location.RunnerExes)
+    if ($names.Count -eq 0) { return $false }
+    foreach ($exe in $names) {
+        if (-not (Test-IsGuiWrapperExeName $exe)) { return $false }
+    }
+    return $true
+}
+
 function Get-RunnerLocations {
     param([string]$Dir)
     if (-not [System.IO.Directory]::Exists($Dir)) { return }
@@ -1575,7 +1615,7 @@ function Get-RunnerLocations {
         }
         foreach ($nested in $packages) {
             $folders = @($nested)
-            foreach ($sub in @('bin', 'native', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
+            foreach ($sub in @('bin', 'Larp\bin', 'runtime\bin', 'native', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
                 $folders += [System.IO.Path]::Combine($nested, $sub)
             }
             foreach ($target in @('target', 'target\x86_64-pc-windows-msvc', 'runtime\target')) {
@@ -1599,11 +1639,14 @@ function Resolve-SubfolderRedirect {
     param([string]$Dir, [string]$Mode)
 
     $launcher = Get-LauncherKind $Dir
-    $matches = @(if ($launcher) {
-        Get-RunnerLocations $Dir | Sort-Object DirPath -Unique
+    $matches = @(Get-RunnerLocations $Dir)
+    $runtimeMatches = @($matches | Where-Object { -not (Test-IsWrapperOnlyLocation $_) })
+    if ($runtimeMatches.Count -gt 0) { $matches = $runtimeMatches }
+    if ($launcher) {
+        $matches = @($matches | Sort-Object DirPath -Unique)
     } else {
-        Get-RunnerLocations $Dir | Select-Object -First 1
-    })
+        $matches = @($matches | Select-Object -First 1)
+    }
     $here = @($matches | Where-Object DirPath -IEQ $Dir)
     if ($here.Count -gt 0) {
         $nativeSub = Join-Path $Dir 'native'

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping
 
@@ -95,6 +96,44 @@ _RUNNER_EXE_PATTERNS: tuple[str, ...] = (
     "xmem-win.exe",
     "hustler*.exe",
     "vice.exe",
+    "vibox.exe",
+    "vibox-*.exe",
+    "yotikz.exe",
+    "yotikz-*.exe",
+    "dagorhir*.exe",
+    "off-record.exe",
+    "ghostx-engine.exe",
+    "shadder-v10-engine.exe",
+    "vcrr*.exe",
+    "jhx.exe",
+    "legend-fac.exe",
+    "legend*.exe",
+    "larp-viking*.exe",
+    "viking-engine.exe",
+    "sludgemu.exe",
+    "jbox.exe",
+    "leonida larp city.exe",
+)
+
+# Root GUI shells that sit above bin/, Larp/bin/, runtime/bin/, engine/, or runtime/.
+_GUI_WRAPPER_EXE_PATTERNS: tuple[str, ...] = (
+    "bandaid.exe",
+    "ryuki.exe",
+    "dilih-stable.exe",
+    "dilih*.exe",
+    "gimzzylarp*.exe",
+    "gimmzylarp*.exe",
+    "goldenhour*.exe",
+    "darp.exe",
+    "delusion*.exe",
+    "classy.exe",
+    "kxr.exe",
+    "nerr.exe",
+    "unvitect.exe",
+    "yotikz.exe",
+    "cnf - inevitable build.exe",
+    "larpslop.exe",
+    "vibox.exe",
 )
 
 # Names that match the patterns above but are not runnable game runners.
@@ -122,17 +161,69 @@ _NON_RUNNER_EXE_PATTERNS: tuple[str, ...] = (
     "dxc",
     "cargo",
     "rustc",
+    "*trainer*",
+    "probe",
+    "larp-pack",
+    "sixm-server*",
+    "buildengine*",
+    "play-series-*",
+    "play-ps5-*",
+    "quicksilver*",
 )
 
 # Subfolders an external runner folder may use for the actual runner directory.
 _OBVIOUS_RUNNER_SUBDIRS: tuple[tuple[str, ...], ...] = (
     ("bin",),
+    ("Larp", "bin"),
+    ("runtime", "bin"),
     ("native",),
-    ("target", "release"),
-    ("target", "diag"),
     ("engine",),
     ("runtime",),
+    ("target", "release"),
+    ("target", "diag"),
 )
+
+_LAUNCH_CMD_NAMES: tuple[str, ...] = ("play.cmd", "start.cmd")
+_SECONDARY_CMD_NAMES: tuple[str, ...] = (
+    "jaxe launcher.cmd",
+    "launcher.cmd",
+    "series-x.cmd",
+    "series-s.cmd",
+)
+_SECONDARY_PS1_NAMES: tuple[str, ...] = ("play.ps1", "start.ps1")
+_GAME_DIR_FILES: tuple[str, ...] = ("game-dir.txt", "game-folder.txt", "play.txt")
+_CURATED_GUI_EXES: tuple[str, ...] = (
+    "larpslop.exe",
+    "larp-launcher.exe",
+    "vespera-launcher.exe",
+    "funk-launcher.exe",
+    "jhxlauncher.exe",
+    "off-record-launcher.exe",
+    "sas-launcher.exe",
+    "ghostx-launcher.exe",
+    "triple-j launcher.exe",
+    "jaxe launcher.exe",
+    "yotikz-launcher.exe",
+    "yotikz.exe",
+    "jbox-launcher.exe",
+    "vikit-launcher.exe",
+    "dilih-stable.exe",
+    "gimzzylarp.exe",
+    "gimmzylarp.exe",
+    "goldenhour.exe",
+    "darp.exe",
+    "delusion.exe",
+    "classy.exe",
+    "kxr.exe",
+    "nerr.exe",
+    "ryuki.exe",
+    "bandaid.exe",
+    "unvitect.exe",
+    "cnf - inevitable build.exe",
+    "leonida larp city.exe",
+)
+_CLI_RUN_EXES: frozenset[str] = frozenset({"larp.exe", "off-record.exe", "vcrr.exe"})
+_NESTED_HOST_DIR_NAMES: frozenset[str] = frozenset({"bin", "engine", "runtime", "native"})
 
 _NATIVE_MODE_DLLS: tuple[str, ...] = ("hustler_game.dll", "darner_native.dll", "render.pack")
 _NATIVE_MODE_LAUNCHERS: tuple[str, ...] = ("PLAY.cmd", "START.cmd", "MAKE.cmd")
@@ -232,6 +323,20 @@ def _is_non_runner_exe(name: str) -> bool:
     if "victory-bogdy-launcher" in stem:
         return True
     return any(fnmatch.fnmatchcase(stem, pattern) for pattern in _NON_RUNNER_EXE_PATTERNS)
+
+
+def _matches_known_runner_pattern(name: str) -> bool:
+    """Return True when ``name`` matches a runtime host glob and is not excluded."""
+    if _is_non_runner_exe(name):
+        return False
+    low = Path(name).name.lower()
+    return any(fnmatch.fnmatchcase(low, pattern) for pattern in _RUNNER_EXE_PATTERNS)
+
+
+def _is_gui_wrapper_exe(name: str) -> bool:
+    """Return True for a root GUI shell that is not the DLL host."""
+    low = Path(name).name.lower()
+    return any(fnmatch.fnmatchcase(low, pattern) for pattern in _GUI_WRAPPER_EXE_PATTERNS)
 
 
 def _manifest_has_entry_hook(directory: Path) -> bool:
@@ -395,26 +500,73 @@ def is_native_mode_dir(directory: Path) -> bool:
         return False
 
 
+def _named_file(folder: Path, filename: str) -> Path | None:
+    """Return a direct child of ``folder`` whose name matches ``filename`` case-insensitively."""
+    if not _safe_dir(folder):
+        return None
+    want = filename.lower()
+    for entry in _iter_files(folder):
+        if entry.name.lower() != want:
+            continue
+        try:
+            if entry.is_file() and not _is_reparse_point(entry):
+                return entry.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _wants_parent_launch_search(directory: Path) -> bool:
+    """Return True when boot files live in the package root above a nested runtime host."""
+    name = directory.name.lower()
+    if name in _NESTED_HOST_DIR_NAMES or is_native_mode_dir(directory) or is_dilih_sidecar_dir(directory):
+        return not _has_raw_game_files(directory.parent)
+    return False
+
+
+def _launch_search_dirs(directory: Path) -> list[Path]:
+    """Package folders to search for boot scripts, parent-first for nested hosts."""
+    directory = Path(directory)
+    parent = directory.parent
+    extra: list[Path] = []
+    if _wants_parent_launch_search(directory):
+        extra.append(parent)
+        parent_name = parent.name.lower()
+        if directory.name.lower() == "bin" and parent_name in ("runtime", "larp"):
+            extra.append(parent.parent)
+        if is_dilih_sidecar_dir(directory):
+            extra.append(parent.parent)
+    native_bin = is_native_mode_dir(directory) and directory.name.lower() == "bin"
+    ordered = (extra + [directory]) if native_bin else ([directory] + extra)
+    return _dedupe_dirs(ordered)
+
+
+def _game_dir_search_dirs(directory: Path) -> list[Path]:
+    """Folders that may hold ``game-dir.txt``, ``game-folder.txt``, or ``play.txt``."""
+    directory = Path(directory)
+    folders = [directory, directory.parent]
+    name = directory.name.lower()
+    parent_name = directory.parent.name.lower()
+    if (name == "bin" and parent_name in ("larp", "runtime")) or (name == "vise" and parent_name == "bin"):
+        folders.append(directory.parent.parent)
+    return _dedupe_dirs(folders)
+
+
 def find_launcher_script(runner_dir: Path) -> Path | None:
-    """Return ``PLAY.cmd`` or ``START.cmd`` for any runner directory (Bogdy, Native, etc.)."""
+    """Return ``PLAY.cmd`` or ``START.cmd`` for any runner directory (Bogdy, Native, etc.).
+
+    Matching is case-insensitive (``play.cmd`` / ``Play.cmd``). Only those two
+    filenames are accepted. Nested hosts also look at the package root above
+    ``bin/``, ``Larp/bin/``, ``runtime/bin/``, and ``bin/vise/``.
+    """
     directory = Path(runner_dir)
     if not directory.is_dir():
         return None
-    search_dirs: list[Path] = [directory]
-    if is_native_mode_dir(directory):
-        search_dirs = (
-            [directory.parent, directory]
-            if directory.name.lower() == "bin"
-            else [directory, directory.parent]
-        )
-    for folder in search_dirs:
-        for name in ("PLAY.cmd", "START.cmd"):
-            candidate = folder / name
-            try:
-                if candidate.is_file() and not _is_reparse_point(candidate):
-                    return candidate.resolve()
-            except OSError:
-                continue
+    for folder in _launch_search_dirs(directory):
+        for name in _LAUNCH_CMD_NAMES:
+            found = _named_file(folder, name)
+            if found is not None:
+                return found
     return None
 
 
@@ -427,21 +579,26 @@ def find_native_launcher(runner_dir: Path) -> Path | None:
 
 
 def read_game_dir_txt(runner_dir: Path) -> Path | None:
-    """Read ``game-dir.txt`` from ``runner_dir`` or its parent (used by native builds)."""
+    """Read a game-directory pointer from the runner folder or its package root.
+
+    Checks ``game-dir.txt``, then ``game-folder.txt``, then ``play.txt``.
+    """
     directory = Path(runner_dir)
-    for folder in (directory, directory.parent):
-        candidate = folder / "game-dir.txt"
-        try:
-            if not candidate.is_file() or _is_reparse_point(candidate):
+    folders = _game_dir_search_dirs(directory)
+    for filename in _GAME_DIR_FILES:
+        for folder in folders:
+            candidate = _named_file(folder, filename)
+            if candidate is None:
                 continue
-            first = candidate.read_text(encoding="utf-8-sig").splitlines()
+            try:
+                first = candidate.read_text(encoding="utf-8-sig").splitlines()
+            except (OSError, UnicodeError):
+                continue
             if not first:
                 continue
             raw = first[0].strip().strip('"').strip()
-            if raw:
+            if raw and "\x00" not in raw:
                 return Path(raw)
-        except (OSError, UnicodeError):
-            continue
     return None
 
 
@@ -456,6 +613,65 @@ def _has_vise_markers(directory: Path) -> bool:
     return False
 
 
+def _dedupe_dirs(folders: list[Path]) -> list[Path]:
+    """Drop missing, unsafe, and duplicate directories, preserving order."""
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for folder in folders:
+        if not _safe_dir(folder):
+            continue
+        try:
+            key = os.path.normcase(str(folder.resolve()))
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(folder)
+    return unique
+
+
+def is_dilih_package_root(root: Path) -> bool:
+    """Return True when ``root`` contains the DILIH stable GUI (``dilih-stable.exe``)."""
+    for entry in _iter_files(root):
+        if entry.name.lower() == "dilih-stable.exe":
+            return True
+    return False
+
+
+def _dilih_sidecar_initialized(directory: Path) -> bool:
+    """Return True when ``bin\\vise`` already holds a VISE sidecar layout."""
+    if not _safe_dir(directory):
+        return False
+    if _has_vise_markers(directory):
+        return True
+    for name in ("plugins", "scripts"):
+        try:
+            if (directory / name).is_dir():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def is_dilih_sidecar_dir(directory: Path) -> bool:
+    """Return True for an initialized-or-not DILIH ``bin\\vise`` sidecar folder.
+
+    ``directory`` is the ``vise`` folder, its parent is ``bin`` (with a runner exe),
+    and the package root above ``bin`` contains ``dilih*.exe``.
+    """
+    if directory.name.lower() != "vise":
+        return False
+    bin_dir = directory.parent
+    if bin_dir.name.lower() != "bin" or find_runner_exe(bin_dir) is None:
+        return False
+    package = bin_dir.parent
+    for entry in _iter_files(package):
+        if entry.suffix.lower() == ".exe" and fnmatch.fnmatchcase(entry.name.lower(), "dilih*.exe"):
+            return True
+    return False
+
+
 def _looks_like_runner_dir(directory: Path) -> bool:
     """Return True when ``directory`` looks like a VISE-capable runner folder."""
     if not _safe_dir(directory) or _dir_script_hook_host(directory) is not None:
@@ -464,7 +680,44 @@ def _looks_like_runner_dir(directory: Path) -> bool:
         find_runner_exe(directory) is not None
         or _has_vise_markers(directory)
         or is_native_mode_dir(directory)
+        or is_dilih_sidecar_dir(directory)
     )
+
+
+def _find_nested_runtime_dir(root: Path) -> Path | None:
+    """Return the runtime host under a GUI package root, if one exists.
+
+    For DILIH >= 1.4 an initialized ``bin\\vise`` sidecar wins over ``bin`` itself.
+    """
+    if not _safe_dir(root):
+        return None
+    for parts in _OBVIOUS_RUNNER_SUBDIRS:
+        sub = root.joinpath(*parts)
+        if not _safe_dir(sub) or _dir_script_hook_host(sub) is not None:
+            continue
+        if (
+            find_runner_exe(sub) is None
+            and not is_native_mode_dir(sub)
+            and not _has_vise_markers(sub)
+        ):
+            continue
+        if sub.name.lower() == "bin" and is_dilih_package_root(root):
+            sidecar = sub / "vise"
+            if _safe_dir(sidecar) and _dilih_sidecar_initialized(sidecar):
+                return sidecar
+        return sub
+    return None
+
+
+def _outer_shadowed_by_nested(directory: Path) -> bool:
+    """Return True when ``directory`` is only a GUI shell above a real runtime host."""
+    nested = _find_nested_runtime_dir(directory)
+    if nested is None or _has_vise_markers(directory):
+        return False
+    exe = find_runner_exe(directory)
+    if exe is None or _is_gui_wrapper_exe(exe.name) or not _matches_known_runner_pattern(exe.name):
+        return True
+    return False
 
 
 def _has_victory_exe(directory: Path) -> bool:
@@ -667,8 +920,27 @@ def _is_absolute_path_text(raw: str) -> bool:
         return False
 
 
+def _first_path_string(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> str | None:
+    """Return the first non-empty string stored under ``keys``."""
+    for key in keys:
+        raw = mapping.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+_VODKA_PATH_KEYS: tuple[str, ...] = (
+    "larpExe",
+    "larp_exe",
+    "vodkaExe",
+    "vodka_exe",
+    "exePath",
+    "exe_path",
+)
+
+
 def _read_vodka_exe(config_path: Path) -> Path | None:
-    """Read ``paths.larpExe`` from VODKA's ``launcher-config.json``; reject bad data."""
+    """Read the runtime exe from a VODKA or vodka-rdna ``launcher-config.json``."""
     try:
         if not config_path.is_file() or _is_reparse_point(config_path):
             return None
@@ -677,12 +949,12 @@ def _read_vodka_exe(config_path: Path) -> Path | None:
         return None
     if not isinstance(data, dict):
         return None
+    raw: str | None = None
     paths = data.get("paths")
-    if not isinstance(paths, dict):
-        return None
-    raw = paths.get("larpExe")
-    if not isinstance(raw, str) or not raw.strip():
-        raw = paths.get("larp_exe")
+    if isinstance(paths, dict):
+        raw = _first_path_string(paths, _VODKA_PATH_KEYS)
+    if raw is None:
+        raw = _first_path_string(data, _VODKA_PATH_KEYS)
     if not isinstance(raw, str):
         return None
     raw = raw.strip()
@@ -745,8 +1017,12 @@ def _detect_vodka(env: Mapping[str, str]) -> list[RunnerInstall]:
     configs: list[Path] = []
     if roaming:
         configs.append(Path(roaming) / "app.skuza.vodka" / "launcher-config.json")
+        configs.append(Path(roaming) / "app.vglalala.vodka-rdna" / "launcher-config.json")
     if local:
-        configs.extend(Path(local) / name / "launcher-config.json" for name in ("VODKA", "app.skuza.vodka"))
+        configs.extend(
+            Path(local) / name / "launcher-config.json"
+            for name in ("VODKA", "app.skuza.vodka", "app.vglalala.vodka-rdna")
+        )
     candidates: list[tuple[Path, Path | None]] = []  # (runner_dir, source_path)
     seen_dirs: set[str] = set()
 
@@ -782,11 +1058,13 @@ def _detect_vodka(env: Mapping[str, str]) -> list[RunnerInstall]:
         else:
             digest = hashlib.sha1(str(runner_dir).encode("utf-8")).hexdigest()[:8]
             install_id = f"vodka-{digest}"
-        label = "VODKA" if single else f"VODKA ({runner_dir.name})"
+        origin = f"{source_path} {runner_dir}".lower()
+        brand = "VODKA-RDNA" if "vodka-rdna" in origin else "VODKA"
+        label = brand if single else f"{brand} ({runner_dir.name})"
         installs.append(
             RunnerInstall(
                 id=install_id,
-                launcher="VODKA",
+                launcher=brand,
                 label=label,
                 runner_dir=runner_dir,
                 launcher_dir=runner_dir,
@@ -800,11 +1078,24 @@ def _detect_vodka(env: Mapping[str, str]) -> list[RunnerInstall]:
 
 
 def _is_revictory_root_name(name: str) -> bool:
-    """Return True for plausible ReVictory/VIctory folder names (not Bogdy)."""
+    """Return True for plausible ReVictory/VIctory folder names (not Bogdy or the trainer)."""
     low = name.lower()
-    if "bogdy" in low:
+    if "bogdy" in low or "trainer" in low:
         return False
     return low.startswith("revictory") or low.startswith("victory")
+
+
+def _revictory_brand(root: Path) -> str:
+    """Return ``Rodrion`` when the VIctory tree is a Rodrion install."""
+    if "rodrion" in root.name.lower():
+        return "Rodrion"
+    for directory in _iter_scan_dirs(root, max_depth=2, max_dirs=40):
+        try:
+            if (directory / "victory.toml").is_file():
+                return "Rodrion"
+        except OSError:
+            continue
+    return "ReVictory"
 
 
 def _revictory_roots(env: Mapping[str, str]) -> list[Path]:
@@ -866,6 +1157,8 @@ def _detect_revictory(env: Mapping[str, str]) -> list[RunnerInstall]:
         vise_dirs: list[Path] = []
         exe_dirs: list[Path] = []
         for directory in _iter_scan_dirs(root):
+            if _outer_shadowed_by_nested(directory):
+                continue
             has_markers = _has_vise_markers(directory)
             has_exe = _has_victory_exe(directory)
             if has_markers:
@@ -888,11 +1181,12 @@ def _detect_revictory(env: Mapping[str, str]) -> list[RunnerInstall]:
             digest = hashlib.sha1(str(directory).encode("utf-8")).hexdigest()[:8]
             install_id = f"revictory-{digest}"
         seen_ids.add(install_id)
-        label = "ReVictory" if single else f"ReVictory ({directory.name})"
+        brand = _revictory_brand(root)
+        label = brand if single else f"{brand} ({directory.name})"
         installs.append(
             RunnerInstall(
                 id=install_id,
-                launcher="ReVictory",
+                launcher=brand,
                 label=label,
                 runner_dir=directory,
                 launcher_dir=root,
@@ -921,6 +1215,8 @@ def _add_install(installs: list[RunnerInstall], seen: set[str], install: RunnerI
 
 def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
     """Detect Windows proxy targets under launcher and runner folders."""
+    # More-specific prefixes must precede the shorter ones they would shadow
+    # (``larpslop`` before ``larp``, ``darner`` before ``darp``).
     known_launchers = {
         "americaslauncher": "AmericasLauncher",
         "ignition": "Ignition",
@@ -931,6 +1227,13 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
         "larp-launcher": "LarpLauncher",
         "darner": "Darner",
         "larpsandwich": "LarpSandwich",
+        "larpslop": "LARPSLOP",
+        "larp-lite": "Larp-Lite",
+        "larp-zer0": "Larp-Zer0",
+        "larp-winner": "Larp-Winner",
+        "larp-frontier": "Larp-Frontier",
+        "larp-battlemage": "Larp-Battlemage",
+        "larp-dilih": "DILIH",
         "fidelity-hustler": "Fidelity-Hustler",
         "fidelity": "Fidelity",
         "hustler": "Hustler",
@@ -942,6 +1245,44 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
         "inevitable": "Inevitable",
         "kittygasm": "KittyGasm",
         "pengvin": "PengVIn",
+        "vibox": "VIBox",
+        "bandaid": "Bandaid",
+        "jaxe": "Jaxe",
+        "rodrion": "Rodrion",
+        "ryuki": "Ryuki",
+        "jordsplayset": "Jord's Playset",
+        "delusion": "Delusion",
+        "sludgemu": "sludgemu",
+        "vespera": "Vespera",
+        "vcrr": "VCRR",
+        "jhx": "JHX",
+        "dilih": "DILIH",
+        "gimzzy": "GimzzyLarp",
+        "gimmzy": "GimzzyLarp",
+        "goldenhour": "Golden Hour",
+        "golden-hour": "Golden Hour",
+        "jbox": "J-Box",
+        "j-box": "J-Box",
+        "darp": "Darp",
+        "legend": "Legend",
+        "funk": "FUNK",
+        "leonida": "Leonida",
+        "yotikz": "Yotikz",
+        "dagorhir": "Dagorhir",
+        "sas": "SAS",
+        "kxr": "KXR",
+        "nerr": "Nerr",
+        "sacirema": "Sacirema",
+        "triple-j": "Sacirema",
+        "ghostx": "GhostX",
+        "offrecord": "Off Record",
+        "off-record": "Off Record",
+        "classy": "Classy",
+        "foxhound": "Foxhound",
+        "unvitect": "UnVItect",
+        "battlemage": "Battlemage",
+        "slopsoup": "SlopSoup",
+        "soggybiscot": "LarpFork",
         "larp": "Larp",
     }
     roots: list[tuple[Path, str]] = []
@@ -978,9 +1319,19 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
             # from their Mods tab instead (see docs/kelvaroq.md and docs/runner-integration.md).
             if _dir_script_hook_host(directory) is not None:
                 continue
+            if _outer_shadowed_by_nested(directory):
+                continue
+            if (
+                directory.name.lower() == "bin"
+                and is_dilih_sidecar_dir(directory / "vise")
+                and _dilih_sidecar_initialized(directory / "vise")
+                and not _has_vise_markers(directory)
+            ):
+                continue
             exe = find_runner_exe(directory)
             native_mode = is_native_mode_dir(directory)
-            if exe is None and not native_mode:
+            dilih_sidecar = is_dilih_sidecar_dir(directory) and _dilih_sidecar_initialized(directory)
+            if exe is None and not native_mode and not dilih_sidecar:
                 continue
             resolved = directory.resolve()
             digest = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:8]
@@ -1007,18 +1358,186 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
     return installs
 
 
+_VIKIT_TOP_KEYS: tuple[str, ...] = (
+    "victory_path",
+    "victoryPath",
+    "runtime_path",
+    "runtimePath",
+    "larp_exe",
+    "larpExe",
+)
+_VIKIT_COLLECTION_KEYS: tuple[str, ...] = (
+    "runtimes",
+    "runtime_profiles",
+    "runtimeProfiles",
+    "profiles",
+    "games",
+)
+_VIKIT_ITEM_KEYS: tuple[str, ...] = (
+    "path",
+    "exe",
+    "exe_path",
+    "exePath",
+    "victory_path",
+    "victoryPath",
+    "runtime_path",
+    "runtimePath",
+)
+
+
+def _plausible_runtime_exe(raw: object) -> Path | None:
+    """Validate a config exe path the way VODKA does, plus a live host check."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or "\x00" in text or not _is_absolute_path_text(text):
+        return None
+    exe = Path(text)
+    if exe.suffix.lower() != ".exe" or _is_non_runner_exe(exe.name):
+        return None
+    if exe.name.lower() == "vikit-launcher.exe":
+        return None
+    parent = exe.parent
+    if not _safe_dir(parent) or _dir_script_hook_host(parent) is not None:
+        return None
+    try:
+        exists = exe.is_file()
+    except OSError:
+        exists = False
+    if exists or find_runner_exe(parent) is not None or _has_vise_markers(parent):
+        return exe
+    return None
+
+
+def _iter_vikit_path_strings(data: Mapping[str, Any]) -> list[str]:
+    """Pull runtime path strings out of a VIKit config object."""
+    found: list[str] = []
+    for key in _VIKIT_TOP_KEYS:
+        raw = data.get(key)
+        if isinstance(raw, str):
+            found.append(raw)
+    for key in _VIKIT_COLLECTION_KEYS:
+        collection = data.get(key)
+        items: list[Any]
+        if isinstance(collection, list):
+            items = list(collection)
+        elif isinstance(collection, dict):
+            items = list(collection.values())
+        else:
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            for item_key in _VIKIT_ITEM_KEYS:
+                raw = item.get(item_key)
+                if isinstance(raw, str):
+                    found.append(raw)
+    return found
+
+
+def _vikit_launcher_dir(env: Mapping[str, str], config_path: Path, exe: Path) -> Path:
+    """Best-effort folder that contains ``vikit-launcher.exe``."""
+    candidates: list[Path] = []
+    local = _env_value(env, "LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "VIKitLauncher")
+        programs = Path(local) / "Programs"
+        for child in _appdata_children(programs):
+            if child.name.lower().startswith("vikit"):
+                candidates.append(child)
+    candidates.append(config_path.parent)
+    candidates.append(exe.parent.parent)
+    for folder in candidates:
+        if not _safe_dir(folder):
+            continue
+        if _named_file(folder, "vikit-launcher.exe") is not None:
+            try:
+                return folder.resolve()
+            except OSError:
+                return folder
+    try:
+        return exe.parent.resolve()
+    except OSError:
+        return exe.parent
+
+
+def _detect_vikit(env: Mapping[str, str]) -> list[RunnerInstall]:
+    """Detect VIKit runtimes from ``VIKitLauncher\\config.json``."""
+    configs: list[Path] = []
+    local = _env_value(env, "LOCALAPPDATA")
+    roaming = _env_value(env, "APPDATA")
+    if local:
+        configs.append(Path(local) / "VIKitLauncher" / "config.json")
+    if roaming:
+        configs.append(Path(roaming) / "VIKitLauncher" / "config.json")
+
+    installs: list[RunnerInstall] = []
+    seen_dirs: set[str] = set()
+    for config_path in configs:
+        try:
+            if not config_path.is_file() or _is_reparse_point(config_path):
+                continue
+            data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for raw in _iter_vikit_path_strings(data):
+            exe = _plausible_runtime_exe(raw)
+            if exe is None:
+                continue
+            try:
+                runner_dir = exe.parent.resolve()
+            except OSError:
+                runner_dir = exe.parent
+            key = os.path.normcase(str(runner_dir))
+            if key in seen_dirs:
+                continue
+            seen_dirs.add(key)
+            if not installs:
+                install_id = "vikit"
+            else:
+                digest = hashlib.sha1(str(runner_dir).encode("utf-8")).hexdigest()[:8]
+                install_id = f"vikit-{digest}"
+            launcher_dir = _vikit_launcher_dir(env, config_path, exe)
+            label = "VIKit" if len(seen_dirs) == 1 else f"VIKit ({runner_dir.name})"
+            try:
+                runner_exe = exe.resolve() if exe.is_file() else find_runner_exe(runner_dir)
+            except OSError:
+                runner_exe = find_runner_exe(runner_dir)
+            installs.append(
+                RunnerInstall(
+                    id=install_id,
+                    launcher="VIKit",
+                    label=label,
+                    runner_dir=runner_dir,
+                    launcher_dir=launcher_dir,
+                    runner_exe=runner_exe,
+                    detected_by="vikit-config",
+                    source_path=config_path,
+                    is_custom=False,
+                )
+            )
+    if len(installs) == 1:
+        installs[0].label = "VIKit"
+    elif len(installs) > 1:
+        for item in installs:
+            item.label = f"VIKit ({item.runner_dir.name})"
+    return installs
+
+
 def detect_runners(env: Mapping[str, str] | None = None) -> list[RunnerInstall]:
     """Auto-detect VISE runner installs using ``env`` (defaults to ``os.environ``).
 
     Order is deterministic: Bogdy versions (selected version first), then VODKA,
-    then ReVictory, then Darner/Hustler/launcher folders. Installs are deduplicated
-    by resolved ``runner_dir``. Missing folders and malformed launcher configs are
-    skipped silently.
+    then VIKit, then ReVictory, then other launcher folders. Installs are
+    deduplicated by resolved ``runner_dir``. Missing folders and malformed
+    launcher configs are skipped silently.
     """
     environment: Mapping[str, str] = os.environ if env is None else env
     installs: list[RunnerInstall] = []
     seen: set[str] = set()
-    for detector in (_detect_bogdy, _detect_vodka, _detect_revictory, _detect_other_runners):
+    for detector in (_detect_bogdy, _detect_vodka, _detect_vikit, _detect_revictory, _detect_other_runners):
         try:
             found = detector(environment)
         except Exception:
@@ -1035,14 +1554,26 @@ def detect_runners(env: Mapping[str, str] | None = None) -> list[RunnerInstall]:
 
 
 def _resolve_runner_dir(root: Path) -> Path | None:
-    """Find the actual runner directory: ``root`` itself or an obvious subfolder."""
+    """Find the actual runner directory: nested runtime host, sidecar, or ``root``."""
+    nested = _find_nested_runtime_dir(root)
+    root_exe = find_runner_exe(root)
+    if nested is not None and not _has_vise_markers(root):
+        if (
+            root_exe is None
+            or _is_gui_wrapper_exe(root_exe.name)
+            or not _matches_known_runner_pattern(root_exe.name)
+        ):
+            return nested
+    if (
+        root.name.lower() == "bin"
+        and is_dilih_sidecar_dir(root / "vise")
+        and _dilih_sidecar_initialized(root / "vise")
+        and not _has_vise_markers(root)
+    ):
+        return root / "vise"
     if _looks_like_runner_dir(root):
         return root
-    for parts in _OBVIOUS_RUNNER_SUBDIRS:
-        candidate = root.joinpath(*parts)
-        if _looks_like_runner_dir(candidate):
-            return candidate
-    return None
+    return nested
 
 
 def add_custom_runner(path: str | Path) -> RunnerInstall:
@@ -1110,3 +1641,347 @@ def add_custom_runner(path: str | Path) -> RunnerInstall:
         source_path=source_path,
         is_custom=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Launch target resolution
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchTarget:
+    """What VISE Manager should spawn to boot a runner."""
+
+    path: Path
+    cwd: Path
+    kind: str  # "script_cmd" | "script_ps1" | "gui" | "exe"
+    args: tuple[str, ...] = ()
+    env_overrides: tuple[tuple[str, str], ...] = ()
+
+
+def _is_bogdy_launcher_root(directory: Path) -> bool:
+    """Return True for the VIctory-Bogdy downloader folder, not a game version."""
+    if any(part.lower() == "victorybogdy" for part in directory.parts):
+        return True
+    for entry in _iter_files(directory):
+        if entry.name.lower().startswith("victory-bogdy-launcher") and entry.suffix.lower() == ".exe":
+            return True
+    return False
+
+
+def _is_env_profile_root(directory: Path, env: Mapping[str, str]) -> bool:
+    """Return True when ``directory`` is %LOCALAPPDATA%, %APPDATA%, or Programs."""
+    try:
+        resolved = os.path.normcase(str(directory.resolve()))
+    except OSError:
+        return False
+    for key in ("LOCALAPPDATA", "APPDATA"):
+        base = _env_value(env, key)
+        if not base:
+            continue
+        base_path = Path(base)
+        for candidate in (base_path, base_path / "Programs"):
+            try:
+                if os.path.normcase(str(candidate.resolve())) == resolved:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _package_search_dirs(
+    runner_dir: Path,
+    launcher_dir: Path | None,
+    env: Mapping[str, str],
+) -> list[Path]:
+    """Deduplicated package folders, runner dir first, then parents and launcher."""
+    folders: list[Path] = [runner_dir]
+    name = runner_dir.name.lower()
+    if name in _NESTED_HOST_DIR_NAMES or is_native_mode_dir(runner_dir):
+        folders.append(runner_dir.parent)
+    if name == "bin" and runner_dir.parent.name.lower() in ("runtime", "larp"):
+        folders.append(runner_dir.parent.parent)
+    if is_dilih_sidecar_dir(runner_dir):
+        folders.append(runner_dir.parent)
+        folders.append(runner_dir.parent.parent)
+    if (
+        launcher_dir is not None
+        and _safe_dir(launcher_dir)
+        and launcher_dir != runner_dir
+        and not _is_bogdy_launcher_root(launcher_dir)
+        and not _is_env_profile_root(launcher_dir, env)
+    ):
+        folders.append(launcher_dir)
+    return _dedupe_dirs(folders)
+
+
+def _is_safe_gui_candidate(entry: Path) -> bool:
+    """Return True for a desktop GUI exe that is safe to spawn."""
+    if entry.suffix.lower() != ".exe":
+        return False
+    stem = entry.stem.lower()
+    if "victory-bogdy-launcher" in stem:
+        return False
+    banned = ("*setup*", "*install*", "unins*", "*updat*", "*crash*", "*trainer*", "coroq*", "kelvaroq*")
+    return not any(fnmatch.fnmatchcase(stem, pattern) for pattern in banned)
+
+
+def _gui_target(entry: Path) -> LaunchTarget:
+    return LaunchTarget(path=entry.resolve(), cwd=entry.parent.resolve(), kind="gui")
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return os.path.normcase(str(left.resolve())) == os.path.normcase(str(right.resolve()))
+    except OSError:
+        return os.path.normcase(str(left)) == os.path.normcase(str(right))
+
+
+def _find_exe_named(folders: list[Path], filename: str) -> Path | None:
+    want = filename.lower()
+    for folder in folders:
+        found = _named_file(folder, want)
+        if found is not None and found.suffix.lower() == ".exe":
+            return found
+    return None
+
+
+def _vodka_gui_target(runner_dir: Path, exe: Path, env: Mapping[str, str]) -> LaunchTarget | None:
+    """Pick vodka-launcher, or skuza's VODKA.exe when this is not Jord's or rdna."""
+    sibling_dirs = [runner_dir, runner_dir.parent]
+    sibling = _find_exe_named(sibling_dirs, "vodka-launcher.exe")
+    if sibling is not None and not _same_path(sibling, exe):
+        return _gui_target(sibling)
+
+    def _has_configure(folder: Path) -> bool:
+        try:
+            return (folder / "configure.cmd").is_file()
+        except OSError:
+            return False
+
+    is_jords = any(_has_configure(folder) for folder in sibling_dirs) and _find_exe_named(
+        sibling_dirs, "vodka-launcher.exe"
+    ) is None
+    runner_text = str(runner_dir).lower()
+    is_rdna = "vodka-rdna" in runner_text or any(
+        _named_file(runner_dir, name) is not None for name in ("play.ps1", "play.txt")
+    )
+    if is_jords or is_rdna:
+        return None
+
+    candidates = [runner_dir.parent / "VODKA.exe"]
+    local = _env_value(env, "LOCALAPPDATA")
+    if local:
+        candidates.extend(
+            [
+                Path(local) / "VODKA" / "vodka-launcher.exe",
+                Path(local) / "VODKA" / "VODKA.exe",
+                Path(local) / "Programs" / "vodka" / "vodka-launcher.exe",
+                Path(local) / "Programs" / "vodka" / "VODKA.exe",
+            ]
+        )
+    for cand in candidates:
+        try:
+            if not cand.is_file() or _is_reparse_point(cand):
+                continue
+            if _same_path(cand, exe):
+                continue
+            return _gui_target(cand)
+        except OSError:
+            continue
+    return None
+
+
+def _vikit_gui_target(
+    runner_dir: Path,
+    package_dirs: list[Path],
+    launcher_dir: Path | None,
+    env: Mapping[str, str],
+) -> LaunchTarget | None:
+    mentions = bool(launcher_dir and "vikit" in str(launcher_dir).lower())
+    if not mentions:
+        for folder in package_dirs:
+            if _named_file(folder, "vikit-launcher.exe") is not None:
+                mentions = True
+                break
+    if not mentions:
+        return None
+    folders: list[Path] = []
+    if launcher_dir is not None:
+        folders.append(launcher_dir)
+    local = _env_value(env, "LOCALAPPDATA")
+    if local:
+        folders.append(Path(local) / "VIKitLauncher")
+    folders.extend(package_dirs)
+    found = _find_exe_named(_dedupe_dirs(folders), "vikit-launcher.exe")
+    if found is None:
+        return None
+    return _gui_target(found)
+
+
+def _curated_gui_target(runner_dir: Path, exe: Path, package_dirs: list[Path]) -> LaunchTarget | None:
+    """Search curated GUI names, preferring the package root over the runtime dir."""
+    parents = [folder for folder in package_dirs if not _same_path(folder, runner_dir)]
+    parent_first = parents + [runner_dir]
+    for filename in _CURATED_GUI_EXES:
+        beside = filename == "larpslop.exe" or "launcher" in filename
+        if filename == "yotikz.exe":
+            search = parents
+        elif beside:
+            search = parent_first
+        else:
+            search = parents
+        found = _find_exe_named(search, filename)
+        if found is None or _same_path(found, exe):
+            continue
+        if filename == "yotikz.exe" and _same_path(found.parent, runner_dir):
+            continue
+        return _gui_target(found)
+    for folder in parents:
+        for entry in _iter_files(folder):
+            if "launcher" not in entry.name.lower():
+                continue
+            if not _is_safe_gui_candidate(entry):
+                continue
+            if _same_path(entry, exe):
+                continue
+            return _gui_target(entry)
+    return None
+
+
+def _secondary_script_target(
+    runner_dir: Path,
+    exe: Path | None,
+    package_dirs: list[Path],
+    env: Mapping[str, str],
+) -> LaunchTarget | None:
+    """Boot .cmd/.ps1 files that are not PLAY.cmd/START.cmd."""
+    parents = [folder for folder in package_dirs if not _same_path(folder, runner_dir)]
+    nested = (
+        runner_dir.name.lower() in _NESTED_HOST_DIR_NAMES
+        or is_native_mode_dir(runner_dir)
+        or is_dilih_sidecar_dir(runner_dir)
+    )
+    ordered = (parents + [runner_dir]) if nested else list(package_dirs)
+    for filename in _SECONDARY_CMD_NAMES:
+        for folder in ordered:
+            candidate = _named_file(folder, filename)
+            if candidate is not None:
+                return LaunchTarget(path=candidate, cwd=candidate.parent, kind="script_cmd")
+    for filename in ("play.ps1",):
+        for folder in ordered:
+            candidate = _named_file(folder, filename)
+            if candidate is not None:
+                return LaunchTarget(path=candidate, cwd=candidate.parent, kind="script_ps1")
+    start_dirs = list(ordered)
+    if (
+        exe is not None
+        and exe.name.lower() == "larp.exe"
+        and (
+            read_game_dir_txt(runner_dir) is not None
+            or (runner_dir.parent / "config" / "settings.ini").is_file()
+        )
+    ):
+        local = _env_value(env, "LOCALAPPDATA")
+        if local:
+            start_dirs.append(Path(local) / "larp")
+    for folder in start_dirs:
+        candidate = _named_file(folder, "start.ps1")
+        if candidate is not None:
+            return LaunchTarget(path=candidate, cwd=candidate.parent, kind="script_ps1")
+    return None
+
+
+def _direct_exe_target(runner_dir: Path, exe: Path) -> LaunchTarget:
+    game_path = read_game_dir_txt(runner_dir)
+    env_overrides: tuple[tuple[str, str], ...] = ()
+    game_exe: Path | None = None
+    if game_path is not None:
+        if game_path.suffix.lower() == ".exe":
+            game_dir_val = str(game_path.parent)
+            game_exe = game_path
+        else:
+            game_dir_val = str(game_path)
+            game_exe = game_path / "game_scarlett_master.exe"
+        env_overrides = (("LARP_GAME_DIR", game_dir_val),)
+    args: tuple[str, ...] = ()
+    if (
+        not is_native_mode_dir(runner_dir)
+        and exe.name.lower() in _CLI_RUN_EXES
+        and game_path is not None
+        and game_exe is not None
+    ):
+        try:
+            game_exists = game_exe.is_file()
+        except OSError:
+            game_exists = False
+        if game_exists:
+            args = ("run", str(game_exe), "--execute")
+    return LaunchTarget(
+        path=exe.resolve(),
+        cwd=exe.parent.resolve(),
+        kind="exe",
+        args=args,
+        env_overrides=env_overrides,
+    )
+
+
+def find_launch_target(
+    runner_dir: Path,
+    runner_exe: Path | None = None,
+    *,
+    launcher_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> LaunchTarget | None:
+    """Resolve the process that should actually boot this runner.
+
+    Priority is ``PLAY.cmd``/``START.cmd``, then a companion GUI, then a
+    secondary boot script, then the runtime executable. Script-hook hosts
+    (Coroq / Kelvaroq) return ``None``.
+    """
+    directory = Path(runner_dir)
+    if detect_script_hook_host(directory) is not None:
+        return None
+    environment: Mapping[str, str] = os.environ if env is None else env
+    exe: Path | None
+    if runner_exe is not None:
+        try:
+            exe = runner_exe if runner_exe.is_file() else find_runner_exe(directory)
+        except OSError:
+            exe = find_runner_exe(directory)
+    else:
+        exe = find_runner_exe(directory)
+
+    script = find_launcher_script(directory)
+    if script is not None:
+        return LaunchTarget(path=script, cwd=script.parent, kind="script_cmd")
+
+    package_dirs = _package_search_dirs(directory, launcher_dir, environment)
+    if exe is not None and fnmatch.fnmatchcase(exe.name.lower(), "vodka*.exe") and not _is_non_runner_exe(exe.name):
+        vodka_gui = _vodka_gui_target(directory, exe, environment)
+        if vodka_gui is not None:
+            return vodka_gui
+    vikit_gui = _vikit_gui_target(directory, package_dirs, launcher_dir, environment)
+    if vikit_gui is not None:
+        return vikit_gui
+    if exe is not None:
+        curated = _curated_gui_target(directory, exe, package_dirs)
+        if curated is not None:
+            return curated
+    else:
+        curated = _curated_gui_target(directory, directory / "__missing__.exe", package_dirs)
+        if curated is not None:
+            return curated
+
+    secondary = _secondary_script_target(directory, exe, package_dirs, environment)
+    if secondary is not None:
+        return secondary
+
+    if exe is None:
+        return None
+    try:
+        if not exe.is_file():
+            return None
+    except OSError:
+        return None
+    return _direct_exe_target(directory, exe)

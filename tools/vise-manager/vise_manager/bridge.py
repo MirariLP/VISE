@@ -671,7 +671,13 @@ class ManagerBridge:
             "is_native_mode": is_native_mode,
             "runner_dir": str(install.runner_dir),
             "runner_exe": str(install.runner_exe) if install.runner_exe else "",
-            "has_exe": bool((install.runner_exe and install.runner_exe.is_file()) or launcher_script),
+            "has_exe": runners_mod.find_launch_target(
+                install.runner_dir,
+                install.runner_exe,
+                launcher_dir=install.launcher_dir,
+                env=self._env,
+            )
+            is not None,
             "installed": installed,
             "version": bundle.version or "",
             "abi": bundle.abi or "",
@@ -914,70 +920,65 @@ class ManagerBridge:
         install = self._get_install(runner_id)
         if install is None:
             return {"ok": False, "error": "No runner selected."}
-        exe = install.runner_exe or runners_mod.find_runner_exe(install.runner_dir)
-        native_mode = runners_mod.is_native_mode_dir(install.runner_dir)
-        launcher_script = runners_mod.find_launcher_script(install.runner_dir)
+        host = runners_mod.detect_script_hook_host(install.runner_dir)
+        if host is None and install.runner_exe is not None:
+            host = runners_mod.detect_script_hook_host(install.runner_exe)
+        if host is not None:
+            return {"ok": False, "error": runners_mod.script_hook_guidance(host)}
 
-        # Runners that ship PLAY.cmd / START.cmd (VIctory/Bogdy, CoinTosser,
-        # LarpSandwich_Native, Darner Native, etc.) require their launcher script
-        # to supply game_dir, PowerShell/runtime setup, and flags — launching the
-        # raw .exe bare with DETACHED_PROCESS causes it to exit silently.
-        if launcher_script is not None:
-            self._seed_bogdy_game_folder_if_needed(install.runner_dir)
-            try:
-                kwargs: dict[str, Any] = {"cwd": str(launcher_script.parent)}
-                if sys.platform == "win32":
-                    cmd = ["cmd.exe", "/c", str(launcher_script)]
-                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-                else:
-                    cmd = [str(launcher_script)]
-                proc = subprocess.Popen(cmd, **kwargs)
-                try:
-                    rc = proc.wait(timeout=0.25)
-                except subprocess.TimeoutExpired:
-                    rc = None
-                if rc is not None and rc != 0:
-                    return {
-                        "ok": False,
-                        "error": f"{launcher_script.name} exited immediately (code {rc}).",
-                    }
-                mode_note = " (Native mode)" if native_mode else ""
-                self._log(f"Launched {launcher_script.name}{mode_note}")
-                return {"ok": True, "exe": launcher_script.name}
-            except OSError as exc:
-                return {"ok": False, "error": _friendly_error(exc)}
-
-        if exe is None or not exe.is_file():
+        exe = install.runner_exe if install.runner_exe and install.runner_exe.is_file() else None
+        if exe is None:
+            exe = runners_mod.find_runner_exe(install.runner_dir)
+        target = runners_mod.find_launch_target(
+            install.runner_dir,
+            exe,
+            launcher_dir=install.launcher_dir,
+            env=self._env,
+        )
+        if target is None:
             return {"ok": False, "error": f"No runner executable found in {install.runner_dir}"}
 
-        launch_target = exe
-        if exe.name.lower() == "vodka.exe":
-            vodka_gui = self._find_vodka_gui_launcher(install.runner_dir)
-            if vodka_gui is not None:
-                launch_target = vodka_gui
+        if target.kind == "script_cmd":
+            self._seed_bogdy_game_folder_if_needed(install.runner_dir)
+            if sys.platform == "win32":
+                cmd = ["cmd.exe", "/c", str(target.path), *target.args]
+            else:
+                cmd = [str(target.path), *target.args]
+        elif target.kind == "script_ps1":
+            if sys.platform == "win32":
+                cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(target.path), *target.args]
+            else:
+                cmd = ["pwsh", "-NoProfile", "-File", str(target.path), *target.args]
+        else:
+            cmd = [str(target.path), *target.args]
 
         try:
-            kwargs = {"cwd": str(launch_target.parent)}
-            if native_mode:
-                game_dir = runners_mod.read_game_dir_txt(install.runner_dir)
-                if game_dir is not None and "LARP_GAME_DIR" not in os.environ:
-                    env = dict(os.environ)
-                    env["LARP_GAME_DIR"] = str(game_dir)
-                    kwargs["env"] = env
+            kwargs: dict[str, Any] = {"cwd": str(target.cwd)}
+            if target.env_overrides:
+                launch_env = dict(os.environ)
+                for key, value in target.env_overrides:
+                    if key not in os.environ:
+                        launch_env[key] = value
+                kwargs["env"] = launch_env
             if sys.platform == "win32":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-            proc = subprocess.Popen([str(launch_target)], **kwargs)
+            proc = subprocess.Popen(cmd, **kwargs)
             try:
                 rc = proc.wait(timeout=0.25)
             except subprocess.TimeoutExpired:
                 rc = None
             if rc is not None and rc != 0:
+                if target.kind in ("script_cmd", "script_ps1"):
+                    return {"ok": False, "error": f"{target.path.name} exited immediately (code {rc})."}
                 return {
                     "ok": False,
-                    "error": f"{launch_target.name} exited immediately (code {rc}). Check your runner settings or launch via its launcher.",
+                    "error": (
+                        f"{target.path.name} exited immediately (code {rc}). "
+                        "Check your runner settings or launch via its launcher."
+                    ),
                 }
-            self._log(f"Launched {launch_target.name}")
-            return {"ok": True, "exe": launch_target.name}
+            self._log(f"Launched {target.path.name}")
+            return {"ok": True, "exe": target.path.name}
         except OSError as exc:
             return {"ok": False, "error": _friendly_error(exc)}
 
