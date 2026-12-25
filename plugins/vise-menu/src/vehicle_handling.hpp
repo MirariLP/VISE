@@ -16,7 +16,7 @@ namespace vise_menu {
 // ---------------------------------------------------------------------------
 // Combines verified 1.0.2.1 native controls:
 //   - VEHICLE::SET_VEHICLE_REDUCE_GRIP (0x119635536CC86D8E -> CVehicleECS_C0C+0xFC bit 5)
-//   - VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE (0xAD41E5E73182066B -> CVehicleECS_C0C+0xB8)
+//   - VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE (0xAD41E5E73182066B -> CVehicleECS_C0C+0xB8, 0.0f = stock additive torque bonus)
 //   - VEHICLE::MODIFY_VEHICLE_TOP_SPEED (0x8B353295CA526C73 -> CVehicleECS_C01+0x460 [-99..100])
 //   - VEHICLE::SET_VEHICLE_BRAKE (0xA1F1DEE0AEDBD5CF -> CVehicleECS_C0C brake input modifier)
 //   - VEHICLE::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE (0x2FB102F52A8CC950)
@@ -541,6 +541,50 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Additive Torque Bonus & Reverse-Suspend Math (1.0.2.1 Binary-Verified)
+// ---------------------------------------------------------------------------
+// In game_scarlett_master.exe 1.0.2.1 (0x14004A04E):
+//   motor[+0xBC] = max(cheatPowerBonus + topSpeedPct * 0.01f, 0.0f)
+//   torqueMult   = (1.0f + motor[+0xBC]) * max(1.0f - damage, 0.0f)
+// SET_VEHICLE_CHEAT_POWER_INCREASE takes a 0.0f-based additive delta (NOT 1.0f-based),
+// and MODIFY_VEHICLE_TOP_SPEED(+pct) already contributes +pct * 0.01f engine torque.
+[[nodiscard]] inline float compute_cheat_power_bonus(
+    float target_power_mult, float top_speed_boost_pct) noexcept {
+    const float safe_mult = std::isfinite(target_power_mult)
+        ? std::clamp(target_power_mult, kMinPowerMult, kMaxPowerMult)
+        : kStockPowerMult;
+    const float safe_pct = std::isfinite(top_speed_boost_pct)
+        ? std::clamp(top_speed_boost_pct, kMinTopSpeedBoostPct, kMaxTopSpeedBoostPct)
+        : kStockTopSpeedBoost;
+    const float desired_bonus = safe_mult - 1.0f;
+    const float top_speed_bonus = std::max(0.0f, safe_pct * 0.01f);
+    if (safe_mult >= 1.0f) {
+        return std::max(0.0f, desired_bonus - top_speed_bonus);
+    }
+    return std::clamp(desired_bonus - top_speed_bonus, -0.99f, 4.0f);
+}
+
+// Hysteresis state machine that temporarily suspends top-speed / power boosts
+// while reversing so MODIFY_VEHICLE_TOP_SPEED's final-drive scaling and extra
+// torque do not cause runaway reverse gear speed or harsh reverse engagement.
+[[nodiscard]] inline bool step_reverse_handling_suspend(
+    bool currently_suspended,
+    float forward_speed_mps,
+    float throttle_input,
+    float brake_input) noexcept {
+    const float fwd = std::isfinite(forward_speed_mps) ? forward_speed_mps : 0.0f;
+    const float thr = std::isfinite(throttle_input) ? throttle_input : 0.0f;
+    const float brk = std::isfinite(brake_input) ? brake_input : 0.0f;
+    if (!currently_suspended) {
+        return fwd < -0.25f || (fwd < 0.6f && (thr < -0.05f || brk > 0.15f));
+    }
+    if (fwd > 0.75f || (fwd >= -0.15f && thr > 0.10f && brk < 0.05f)) {
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Brake Assist Math (Pure Helper for Deterministic Unit Testing)
 // ---------------------------------------------------------------------------
 struct BrakeAssistOutput {
@@ -553,7 +597,7 @@ struct BrakeAssistOutput {
 [[nodiscard]] inline BrakeAssistOutput compute_brake_assist(
     float brake_input,
     float throttle_input,
-    float speed_mps,
+    float forward_speed_mps,
     float brake_strength,
     float brake_bias,
     double dt_sec) noexcept {
@@ -564,8 +608,13 @@ struct BrakeAssistOutput {
     const float safe_bias = std::isfinite(brake_bias)
         ? std::clamp(brake_bias, kMinBrakeBias, kMaxBrakeBias)
         : kStockBrakeBias;
-    const float safe_speed = std::isfinite(speed_mps) ? std::max(0.0f, speed_mps) : 0.0f;
-    const float clamped_dt = static_cast<float>(std::clamp(dt_sec, 0.0, 0.1));
+    if (!std::isfinite(forward_speed_mps) || forward_speed_mps < 1.5f) {
+        return out;
+    }
+    const float safe_speed = forward_speed_mps;
+    const float clamped_dt = std::isfinite(dt_sec)
+        ? static_cast<float>(std::clamp(dt_sec, 0.0, 0.1))
+        : 0.0f;
 
     // On 1.0.2.1 pads, brake trigger reports either positive brake input or negative throttle.
     const float raw_brake = std::max(
@@ -573,7 +622,7 @@ struct BrakeAssistOutput {
         std::isfinite(throttle_input) ? std::max(0.0f, -throttle_input) : 0.0f);
     const float pedal = std::clamp(raw_brake, 0.0f, 1.0f);
 
-    if (pedal < 0.08f || safe_speed < 1.5f) {
+    if (pedal < 0.08f) {
         return out;
     }
 
@@ -613,6 +662,7 @@ struct EffectiveVehicleHandling {
     bool  drift_mode          = false;
     float power_mult          = kStockPowerMult;
     float top_speed_boost_pct = kStockTopSpeedBoost;
+    float cheat_power_bonus   = 0.0f;
     bool  has_brake_assist    = false;
     bool  has_stance          = false;
     VehicleHandlingTuning tuning{};
@@ -635,6 +685,7 @@ struct EffectiveVehicleHandling {
         out.power_mult = out.tuning.power_mult;
         out.top_speed_boost_pct = out.tuning.top_speed_boost_pct;
     }
+    out.cheat_power_bonus = compute_cheat_power_bonus(out.power_mult, out.top_speed_boost_pct);
     out.has_brake_assist =
         std::fabs(out.tuning.brake_strength - kStockBrakeStrength) >= 0.02f ||
         std::fabs(out.tuning.brake_bias - kStockBrakeBias) >= 0.05f;
@@ -646,10 +697,11 @@ struct VehicleHandlingTickTracker {
     static constexpr double kStanceResyncIntervalSec = 1.0;
 
     vise::NativeHandle applied_veh{};
-    bool  base_applied          = false;
-    bool  applied_drift_mode    = false;
-    float applied_power_mult    = kStockPowerMult;
-    float applied_top_speed_pct = kStockTopSpeedBoost;
+    bool  base_applied              = false;
+    bool  applied_drift_mode        = false;
+    bool  reverse_suspended         = false;
+    float applied_cheat_power_bonus = 0.0f;
+    float applied_top_speed_pct     = kStockTopSpeedBoost;
 
     vise::NativeHandle stance_veh{};
     bool  stance_synced            = false;
@@ -670,6 +722,9 @@ struct VehicleHandlingTickTracker {
         if (applied_veh.lo == veh.lo && applied_veh.hi == veh.hi) {
             applied_veh = {};
             base_applied = false;
+            reverse_suspended = false;
+            applied_cheat_power_bonus = 0.0f;
+            applied_top_speed_pct = kStockTopSpeedBoost;
         }
         if (stance_veh.lo == veh.lo && stance_veh.hi == veh.hi) {
             stance_veh = {};
@@ -681,6 +736,7 @@ struct VehicleHandlingTickTracker {
 
     void invalidate_on_vehicle_exit() noexcept {
         base_applied = false;
+        reverse_suspended = false;
         stance_synced = false;
         stance_resync_accum_sec = 0.0;
     }
@@ -694,7 +750,8 @@ struct VehicleHandlingTickTracker {
 
     [[nodiscard]] bool needs_base_apply(vise::NativeHandle veh,
                                         const EffectiveVehicleHandling& eff,
-                                        bool force_apply = false) const noexcept {
+                                        bool force_apply = false,
+                                        bool want_reverse_suspended = false) const noexcept {
         if (!veh.valid() || !eff.active) {
             return false;
         }
@@ -702,17 +759,23 @@ struct VehicleHandlingTickTracker {
             applied_veh.lo != veh.lo || applied_veh.hi != veh.hi) {
             return true;
         }
+        const float want_top_pct = want_reverse_suspended ? 0.0f : eff.top_speed_boost_pct;
+        const float want_bonus   = want_reverse_suspended ? 0.0f : eff.cheat_power_bonus;
         return applied_drift_mode != eff.drift_mode ||
-               std::fabs(applied_power_mult - eff.power_mult) > 1e-4f ||
-               std::fabs(applied_top_speed_pct - eff.top_speed_boost_pct) > 1e-3f;
+               reverse_suspended != want_reverse_suspended ||
+               std::fabs(applied_cheat_power_bonus - want_bonus) > 1e-4f ||
+               std::fabs(applied_top_speed_pct - want_top_pct) > 1e-3f;
     }
 
-    void record_base_applied(vise::NativeHandle veh, const EffectiveVehicleHandling& eff) noexcept {
+    void record_base_applied(vise::NativeHandle veh,
+                             const EffectiveVehicleHandling& eff,
+                             bool applied_reverse_suspended = false) noexcept {
         applied_veh = veh;
         base_applied = true;
         applied_drift_mode = eff.drift_mode;
-        applied_power_mult = eff.power_mult;
-        applied_top_speed_pct = eff.top_speed_boost_pct;
+        reverse_suspended = applied_reverse_suspended;
+        applied_cheat_power_bonus = applied_reverse_suspended ? 0.0f : eff.cheat_power_bonus;
+        applied_top_speed_pct = applied_reverse_suspended ? 0.0f : eff.top_speed_boost_pct;
     }
 
     [[nodiscard]] bool stance_values_changed(vise::NativeHandle veh,

@@ -281,13 +281,15 @@ void apply_vehicle_headlights_mode(const natives::Invoker& inv, vise::NativeHand
     }
 }
 
-// Binary-verified 1.0.2.1 MODIFY_VEHICLE_TOP_SPEED clamps percentage delta to [-99.0f, +100.0f];
-// pair with SET_VEHICLE_CHEAT_POWER_INCREASE for multipliers above 2.0x.
+// Binary-verified 1.0.2.1 MODIFY_VEHICLE_TOP_SPEED clamps percentage delta to [-99.0f, +100.0f]
+// and already adds +pct_delta * 0.01f engine torque; SET_VEHICLE_CHEAT_POWER_INCREASE takes a
+// 0.0f-based additive torque bonus (0.0f = stock), so subtract the top-speed contribution.
 void apply_vehicle_top_speed_mult(const natives::Invoker& inv, vise::NativeHandle veh, float mult) noexcept {
     const float safe_mult = std::isfinite(mult) ? std::clamp(mult, 1.0f, 5.0f) : 1.0f;
     const float pct_delta = std::clamp((safe_mult - 1.0f) * 100.0f, -99.0f, 100.0f);
+    const float cheat_bonus = compute_cheat_power_bonus(safe_mult, pct_delta);
     inv.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, pct_delta);
-    inv.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, safe_mult);
+    inv.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, cheat_bonus);
 }
 
 // Binary-verified 1.0.2.1 CVehicleECS_C12 powertrain nitrous + multi-tank fuel refill.
@@ -944,6 +946,8 @@ struct TrainerRuntimeExt {
     VehicleStanceController stance_ctrl{};
     VehicleHandlingTickTracker handling_tracker{};
     bool handling_handbrake_pulsed = false;
+    bool handling_reverse_suspended = false;
+    bool handling_brake_assist_active = false;
     bool stance_apply_requested = false;
     vise::NativeHandle burnout_veh{};
     vise::NativeHandle inf_fuel_veh{};
@@ -992,6 +996,8 @@ struct TrainerRuntimeExt {
         if (handles_equal(handling_veh, veh)) {
             handling_veh = {};
             handling_handbrake_pulsed = false;
+            handling_reverse_suspended = false;
+            handling_brake_assist_active = false;
         }
         if (stance_ctrl.has_binding() && handles_equal(stance_ctrl.bound_handle(), veh)) {
             stance_ctrl.clear_binding();
@@ -4464,6 +4470,162 @@ void Trainer::chaos_restore_drivers() {
     chaos_rt_.drive_armed = false;
 }
 
+void Trainer::chaos_apply_ped_weapon_flags(vise::NativeHandle ambient) {
+    inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, true);
+    inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, true);
+    inv_.call<void>(natives::hash::SET_ALLOW_ANY_WEAPON_DROP, ambient, false);
+    inv_.call<void>(natives::hash::SET_PED_DROPS_WEAPONS_WHEN_DEAD, ambient,
+                    static_cast<int32_t>(chaos_logic::kDropFlagBlockWhenDead), true);
+}
+
+void Trainer::chaos_restore_ped_weapon_drop_flags(vise::NativeHandle ambient) {
+    inv_.call<void>(natives::hash::SET_ALLOW_ANY_WEAPON_DROP, ambient, true);
+    inv_.call<void>(natives::hash::SET_PED_DROPS_WEAPONS_WHEN_DEAD, ambient,
+                    static_cast<int32_t>(chaos_logic::kDropFlagBlockWhenDead), false);
+}
+
+bool Trainer::chaos_top_up_ped_weapon(vise::NativeHandle ambient,
+                                      uint32_t weapon_key,
+                                      int fallback_ammo,
+                                      chaos_logic::TouchSlot& slot) {
+    using namespace natives::hash;
+    uint32_t current = current_weapon_key(inv_, ambient);
+    if (current != weapon_key) {
+        inv_.call<void>(SET_CURRENT_PED_WEAPON, ambient, weapon_key, true,
+                        static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
+        current = current_weapon_key(inv_, ambient);
+    }
+
+    alignas(16) vise::NativeHandle guid{};
+    const auto has_guid = [&]() noexcept { return guid.lo != 0u && guid.hi != 0u; };
+    if (current == weapon_key && !inv_.call<bool>(GET_CURRENT_PED_WEAPON_GUID, ambient, &guid)) {
+        guid = {};
+    }
+    const int32_t inventory = inv_.call<int32_t>(INVENTORY_GET_INVENTORY_ID_FROM_PED, ambient);
+    if (!has_guid() && inventory != -1) {
+        constexpr uint32_t any_slot = 0xA1212100u;
+        if (!inv_.call<bool>(INVENTORY_GUID_FROM_ITEM, inventory, uint64_t{0}, weapon_key, any_slot, &guid)) {
+            guid = {};
+        }
+    }
+
+    uint32_t ammo_type = 0u;
+    if (has_guid()) {
+        ammo_type = inv_.call<uint32_t>(GET_CURRENT_AMMO_TYPE_FROM_GUID, ambient, &guid);
+    }
+    if (ammo_type == 0u) {
+        ammo_type = inv_.call<uint32_t>(GET_PED_AMMO_TYPE_FROM_WEAPON, ambient, weapon_key);
+    }
+    if (ammo_type == 0u) {
+        ammo_type = inv_.call<uint32_t>(GET_DEFAULT_AMMO_TYPE_FOR_WEAPON, weapon_key);
+    }
+    if (ammo_type == 0u) {
+        return true; // Melee or weapon without ammo type.
+    }
+
+    int32_t target_reserve = 0;
+    if (!inv_.call<bool>(GET_MAX_AMMO_BY_TYPE, ambient, &target_reserve, ammo_type) || target_reserve <= 0) {
+        if (!inv_.call<bool>(GET_MAX_AMMO, ambient, &target_reserve, weapon_key) || target_reserve <= 0) {
+            target_reserve = (fallback_ammo > 0) ? fallback_ammo : 120;
+        }
+    }
+
+    int32_t reserve = inv_.call<int32_t>(GET_PED_AMMO_BY_TYPE, ambient, ammo_type);
+    int32_t clip_max = (has_guid() && inventory != -1)
+        ? inv_.call<int32_t>(GET_MAX_AMMO_IN_CLIP_BY_GUID, inventory, &guid)
+        : 0;
+    if (clip_max <= 0) {
+        clip_max = inv_.call<int32_t>(GET_MAX_AMMO_IN_CLIP, ambient, weapon_key);
+    }
+    int32_t clip_loaded = 0;
+    if (has_guid() && !inv_.call<bool>(GET_AMMO_IN_CLIP_BY_INVENTORY_UID, ambient, &clip_loaded, &guid)) {
+        clip_loaded = 0;
+    }
+
+    chaos_logic::AmmoTopUpStage stage = chaos_logic::decide_ammo_top_up(
+        true, ammo_type, reserve, target_reserve, slot.ammo_requested, has_guid(), clip_max, clip_loaded);
+
+    if (stage == chaos_logic::AmmoTopUpStage::RequestReserve) {
+        constexpr uint32_t acquire_reason = 0xE5191663u; // 033C6589, acquisition request +0x70
+        inv_.call<void>(SET_PED_AMMO_BY_TYPE, ambient, ammo_type, target_reserve, acquire_reason);
+        slot.ammo_requested = true;
+        reserve = inv_.call<int32_t>(GET_PED_AMMO_BY_TYPE, ambient, ammo_type);
+        stage = chaos_logic::decide_ammo_top_up(
+            true, ammo_type, reserve, target_reserve, slot.ammo_requested, has_guid(), clip_max, clip_loaded);
+    }
+
+    if (stage == chaos_logic::AmmoTopUpStage::CompleteNoAmmo ||
+        stage == chaos_logic::AmmoTopUpStage::CompleteLoaded) {
+        return true;
+    }
+    if (stage == chaos_logic::AmmoTopUpStage::WaitForReserve) {
+        return false;
+    }
+
+    const int32_t want_clip = std::min(clip_max, reserve);
+    if (has_guid() && want_clip > 0) {
+        if (!slot.clip_requested) {
+            slot.clip_requested = inv_.call<bool>(SET_AMMO_IN_CLIP, ambient, &guid, want_clip);
+        }
+        int32_t loaded_after = 0;
+        if (inv_.call<bool>(GET_AMMO_IN_CLIP_BY_INVENTORY_UID, ambient, &loaded_after, &guid) &&
+            (loaded_after >= want_clip || (slot.clip_requested && loaded_after > 0))) {
+            return true;
+        }
+        if (loaded_after <= 0) {
+            slot.clip_requested = false;
+        }
+        if (current == weapon_key && inv_.call<bool>(REFILL_CURRENT_WEAPON_AMMO, ambient)) {
+            if (inv_.call<bool>(GET_AMMO_IN_CLIP_BY_INVENTORY_UID, ambient, &loaded_after, &guid) &&
+                loaded_after > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (current == weapon_key && inv_.call<bool>(REFILL_CURRENT_WEAPON_AMMO, ambient)) {
+        return true;
+    }
+    return false;
+}
+
+void Trainer::chaos_drain_pending_ammo() {
+    chaos_retire_gives();
+    if (!chaos_rt_.any_touch(chaos_logic::TouchAmmoPending)) {
+        return;
+    }
+    for (chaos_logic::TouchSlot& slot : chaos_rt_.touches) {
+        if ((slot.flags & chaos_logic::TouchAmmoPending) == 0u) {
+            continue;
+        }
+        const vise::NativeHandle ambient{slot.lo, slot.hi};
+        if (!ambient.valid() ||
+            !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient) ||
+            inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ambient)) {
+            chaos_rt_.finish_ammo_pending(slot);
+            continue;
+        }
+        const uint32_t weapon_key =
+            (slot.weapon_key != 0u) ? slot.weapon_key : chaos_logic::pick_weapon(slot.lo).key;
+        const bool owned =
+            inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon_key,
+                            static_cast<int32_t>(0), false) ||
+            inv_.call<bool>(natives::hash::IS_PED_CARRYING_WEAPON, ambient, weapon_key);
+        if (!owned) {
+            (void)chaos_rt_.step_ammo_pending_retry(slot);
+            continue;
+        }
+        chaos_apply_ped_weapon_flags(ambient);
+        const int fallback_ammo = chaos_logic::chaos_weapon_fallback_ammo(weapon_key);
+        if (chaos_top_up_ped_weapon(ambient, weapon_key, fallback_ammo, slot)) {
+            chaos_rt_.finish_ammo_pending(slot);
+        } else {
+            (void)chaos_rt_.step_ammo_pending_retry(slot);
+        }
+    }
+}
+
 void Trainer::chaos_restore_weapons() {
     const uint8_t weapon_mask = static_cast<uint8_t>(chaos_logic::TouchCombat | chaos_logic::TouchGranted);
     if (!chaos_rt_.weapons_armed && !chaos_rt_.any_touch(weapon_mask)) {
@@ -4478,14 +4640,16 @@ void Trainer::chaos_restore_weapons() {
         if (!ambient.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
             continue;
         }
-        if ((slot.flags & chaos_logic::TouchGranted) != 0u) {
+        const bool still_armed_feature = (slot.flags & chaos_logic::TouchArmed) != 0u;
+        if (!still_armed_feature) {
             inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, false);
             inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, false);
+            chaos_restore_ped_weapon_drop_flags(ambient);
+        }
+        if ((slot.flags & chaos_logic::TouchGranted) != 0u && !still_armed_feature) {
             inv_.call<void>(natives::hash::REMOVE_PED_ALL_WEAPONS, ambient, true, true);
         }
         if ((slot.flags & chaos_logic::TouchCombat) != 0u) {
-            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, false);
-            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, false);
             inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
                             static_cast<int32_t>(chaos_logic::kCombatAbilityPoor));
             inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
@@ -4621,12 +4785,13 @@ void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
         if (!chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchCombat)) {
             continue;
         }
-        const bool owned = inv_.call<bool>(
-            natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon.key, static_cast<int32_t>(0), false);
+        const bool owned =
+            inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon.key,
+                            static_cast<int32_t>(0), false) ||
+            inv_.call<bool>(natives::hash::IS_PED_CARRYING_WEAPON, ambient, weapon.key);
         bool armed = false;
+        bool granted_async = false;
         if (owned) {
-            inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ambient, weapon.key, true,
-                            static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
             armed = true;
         } else {
             int free_slot = -1;
@@ -4652,6 +4817,7 @@ void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
                         inv_, ambient, weapon.key, chaos_logic::kChaosGiveItemCount, slot)) {
                     (void)chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchGranted);
                     armed = true;
+                    granted_async = true;
                     if (scarlett::async_entity_task_pinned(slot)) {
                         (void)scarlett::retire_async_entity_task(slot);
                     }
@@ -4659,8 +4825,15 @@ void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
             }
         }
         if (armed) {
-            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, true);
-            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, true);
+            chaos_apply_ped_weapon_flags(ambient);
+            if (chaos_logic::TouchSlot* touch = chaos_rt_.find(ambient.lo, ambient.hi)) {
+                if (granted_async) {
+                    (void)chaos_rt_.arm_ammo_pending(ambient.lo, ambient.hi, weapon.key);
+                } else if (!chaos_top_up_ped_weapon(ambient, weapon.key, weapon.ammo, *touch)) {
+                    (void)chaos_rt_.arm_ammo_pending(ambient.lo, ambient.hi, weapon.key,
+                                                     touch->ammo_requested, touch->clip_requested);
+                }
+            }
         }
         inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
                         static_cast<int32_t>(chaos_logic::kCombatAbilityProfessional));
@@ -4683,9 +4856,14 @@ void Trainer::chaos_restore_arm() {
         if (!ambient.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
             continue;
         }
-        inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, false);
-        inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, false);
-        inv_.call<void>(natives::hash::REMOVE_PED_ALL_WEAPONS, ambient, true, true);
+        const bool still_weapons_feature =
+            (slot.flags & static_cast<uint8_t>(chaos_logic::TouchCombat | chaos_logic::TouchGranted)) != 0u;
+        if (!still_weapons_feature) {
+            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, false);
+            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, false);
+            chaos_restore_ped_weapon_drop_flags(ambient);
+            inv_.call<void>(natives::hash::REMOVE_PED_ALL_WEAPONS, ambient, true, true);
+        }
     }
     chaos_rt_.clear_mask(chaos_logic::TouchArmed);
     chaos_rt_.arm_armed = false;
@@ -4734,12 +4912,13 @@ void Trainer::chaos_sweep_arm(vise::NativeHandle ped) {
         if (!inv_.call<bool>(natives::hash::IS_WEAPON_VALID, weapon.key)) {
             continue;
         }
-        const bool owned = inv_.call<bool>(
-            natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon.key, static_cast<int32_t>(0), false);
+        const bool owned =
+            inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon.key,
+                            static_cast<int32_t>(0), false) ||
+            inv_.call<bool>(natives::hash::IS_PED_CARRYING_WEAPON, ambient, weapon.key);
         bool granted = false;
+        bool granted_async = false;
         if (owned) {
-            inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ambient, weapon.key, true,
-                            static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
             granted = true;
         } else {
             int free_slot = -1;
@@ -4766,6 +4945,7 @@ void Trainer::chaos_sweep_arm(vise::NativeHandle ped) {
                 if (scarlett::submit_give_item_task(
                         inv_, ambient, weapon.key, chaos_logic::kChaosGiveItemCount, slot)) {
                     granted = true;
+                    granted_async = true;
                     if (scarlett::async_entity_task_pinned(slot)) {
                         (void)scarlett::retire_async_entity_task(slot);
                     }
@@ -4775,8 +4955,15 @@ void Trainer::chaos_sweep_arm(vise::NativeHandle ped) {
         if (!granted || !chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchArmed)) {
             continue;
         }
-        inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, true);
-        inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, true);
+        chaos_apply_ped_weapon_flags(ambient);
+        if (chaos_logic::TouchSlot* touch = chaos_rt_.find(ambient.lo, ambient.hi)) {
+            if (granted_async) {
+                (void)chaos_rt_.arm_ammo_pending(ambient.lo, ambient.hi, weapon.key);
+            } else if (!chaos_top_up_ped_weapon(ambient, weapon.key, weapon.ammo, *touch)) {
+                (void)chaos_rt_.arm_ammo_pending(ambient.lo, ambient.hi, weapon.key,
+                                                 touch->ammo_requested, touch->clip_requested);
+            }
+        }
         chaos_rt_.arm_armed = true;
         ++applied;
     }
@@ -4946,22 +5133,25 @@ void Trainer::chaos_restore_longarm(vise::NativeHandle ped) {
     if (!chaos_rt_.longarm_applied) {
         return;
     }
-    if (ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
-        inv_.call<void>(chaos_logic::kSetPedWeaponBlocking, ped, true);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagOpenDoorArmIk,
+    const vise::NativeHandle target = chaos_rt_.has_longarm_ped()
+        ? vise::NativeHandle{chaos_rt_.longarm_ped_lo, chaos_rt_.longarm_ped_hi}
+        : ped;
+    if (target.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target)) {
+        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, target, chaos_logic::kFlagOpenDoorArmIk,
                         chaos_rt_.saved_door_ik);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagAllowEntryInterrupt,
+        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, target, chaos_logic::kFlagAllowEntryInterrupt,
                         chaos_rt_.saved_entry_interrupt);
     }
-    chaos_rt_.longarm_applied = false;
-    chaos_rt_.saved_door_ik = false;
-    chaos_rt_.saved_entry_interrupt = false;
+    chaos_rt_.clear_longarm();
 }
 
 void Trainer::chaos_apply_longarm(vise::NativeHandle ped, bool enabled) {
     if (!enabled || !ped.valid()) {
         chaos_restore_longarm(ped);
         return;
+    }
+    if (chaos_rt_.longarm_needs_swap_restore(ped.lo, ped.hi)) {
+        chaos_restore_longarm(ped);
     }
     uint32_t weapon = 0u;
     const bool read = inv_.call<bool>(natives::hash::GET_CURRENT_PED_WEAPON, ped, &weapon,
@@ -4974,13 +5164,12 @@ void Trainer::chaos_apply_longarm(vise::NativeHandle ped, bool enabled) {
         return;
     }
     if (!chaos_rt_.longarm_applied) {
-        chaos_rt_.saved_door_ik = inv_.call<bool>(natives::hash::GET_PED_CONFIG_FLAG, ped,
-                                                  chaos_logic::kFlagOpenDoorArmIk);
-        chaos_rt_.saved_entry_interrupt = inv_.call<bool>(
+        const bool saved_door_ik = inv_.call<bool>(natives::hash::GET_PED_CONFIG_FLAG, ped,
+                                                   chaos_logic::kFlagOpenDoorArmIk);
+        const bool saved_entry_interrupt = inv_.call<bool>(
             natives::hash::GET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagAllowEntryInterrupt);
-        chaos_rt_.longarm_applied = true;
+        chaos_rt_.record_longarm(ped.lo, ped.hi, saved_door_ik, saved_entry_interrupt);
     }
-    inv_.call<void>(chaos_logic::kSetPedWeaponBlocking, ped, plan.weapon_blocking);
     inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagOpenDoorArmIk,
                     plan.open_door_ik);
     inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagAllowEntryInterrupt,
@@ -5070,6 +5259,9 @@ void Trainer::apply_chaos_tick(vise::NativeHandle ped, double dt) {
     }
     if (!arm && (chaos_rt_.arm_armed || chaos_rt_.any_touch(chaos_logic::TouchArmed))) {
         chaos_restore_arm();
+    }
+    if ((weapons || arm) && (chaos_rt_.any_touch(chaos_logic::TouchAmmoPending) || pins)) {
+        chaos_drain_pending_ammo();
     }
 
     const chaos_logic::AmbushPlan ambush = chaos_logic::plan_ambush(cfg.gang_ambush);
@@ -5377,6 +5569,12 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
     }
 
     if (!veh.valid()) {
+        if (ext.handling_brake_assist_active && ext.handling_veh.valid() &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.handling_veh)) {
+            inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, ext.handling_veh, 0.0f);
+        }
+        ext.handling_brake_assist_active = false;
+        ext.handling_reverse_suspended = false;
         ext.handling_tracker.invalidate_on_vehicle_exit();
         last_veh_handle_ = {};
         veh_rainbow_timer_ = 0.0;
@@ -5515,7 +5713,7 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                 if (!garage_handling_for(ext.handling_veh)) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, ext.handling_veh, false);
                     inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, ext.handling_veh, 0.0f);
-                    inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, ext.handling_veh, 1.0f);
+                    inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, ext.handling_veh, 0.0f);
                 }
             }
             if (ext.stance_ctrl.has_binding() &&
@@ -5526,38 +5724,65 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
             ext.handling_tracker.clear_vehicle(ext.handling_veh);
             ext.handling_veh = {};
             ext.handling_handbrake_pulsed = false;
+            ext.handling_reverse_suspended = false;
+            ext.handling_brake_assist_active = false;
         }
 
         if (eff.active) {
             const bool explicit_req = ext.stance_apply_requested;
             ext.stance_apply_requested = false;
 
-            if (ext.handling_tracker.needs_base_apply(veh, eff, explicit_req)) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
-                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
-                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
-                ext.handling_tracker.record_base_applied(veh, eff);
+            const float cheat_bonus = compute_cheat_power_bonus(eff.power_mult, eff.top_speed_boost_pct);
+            const bool has_speed_or_power =
+                eff.top_speed_boost_pct > 0.1f || std::fabs(cheat_bonus) > 1e-4f;
 
-                const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
-                std::lock_guard<std::mutex> lk(state_mutex_);
-                vehicle_.last_estimated_top_speed_mps = (std::isfinite(est_max) && est_max > 0.0f) ? est_max : -1.0f;
-            }
-            ext.top_speed_veh = veh;
-            ext.handling_veh = veh;
-
-            // Brake Strength & Brake Bias assist while braking.
-            if (eff.has_brake_assist) {
-                float brake_in = 0.0f;
-                float throttle_in = 0.0f;
+            float fwd_mps = 0.0f;
+            float brake_in = 0.0f;
+            float throttle_in = 0.0f;
+            if (has_speed_or_power || eff.has_brake_assist) {
+                const vise::Vec3 sv = inv_.call<vise::Vec3>(
+                    natives::hash::GET_ENTITY_SPEED_VECTOR, veh, true);
+                fwd_mps = std::isfinite(sv.y) ? sv.y : 0.0f;
                 (void)inv_.call<bool>(natives::hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE,
                                       veh, static_cast<uint64_t>(kVehicleInputBrake), &brake_in);
                 (void)inv_.call<bool>(natives::hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE,
                                       veh, static_cast<uint64_t>(kVehicleInputThrottle), &throttle_in);
-                const float speed_mps = inv_.call<float>(natives::hash::GET_ENTITY_SPEED, veh);
+                if (!std::isfinite(brake_in)) brake_in = 0.0f;
+                if (!std::isfinite(throttle_in)) throttle_in = 0.0f;
+            }
+
+            if (has_speed_or_power) {
+                ext.handling_reverse_suspended = step_reverse_handling_suspend(
+                    ext.handling_reverse_suspended, fwd_mps, throttle_in, brake_in);
+            } else {
+                ext.handling_reverse_suspended = false;
+            }
+
+            const float applied_pct = ext.handling_reverse_suspended ? 0.0f : eff.top_speed_boost_pct;
+            const float applied_bonus = ext.handling_reverse_suspended ? 0.0f : cheat_bonus;
+
+            if (ext.handling_tracker.needs_base_apply(veh, eff, explicit_req, ext.handling_reverse_suspended)) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, applied_pct);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, applied_bonus);
+                ext.handling_tracker.record_base_applied(veh, eff, ext.handling_reverse_suspended);
+
+                if (!ext.handling_reverse_suspended) {
+                    const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.last_estimated_top_speed_mps = (std::isfinite(est_max) && est_max > 0.0f) ? est_max : -1.0f;
+                }
+            }
+            ext.top_speed_veh = veh;
+            ext.handling_veh = veh;
+
+            // Brake Strength & Brake Bias assist while braking forward (never while reversing).
+            if (eff.has_brake_assist) {
                 const BrakeAssistOutput ba = compute_brake_assist(
-                    brake_in, throttle_in, speed_mps, h.brake_strength, h.brake_bias, dt);
+                    brake_in, throttle_in, fwd_mps, h.brake_strength, h.brake_bias, dt);
                 if (ba.active) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, ba.brake_native_amount);
+                    ext.handling_brake_assist_active = true;
                     if (ba.speed_scale_factor < 0.999f) {
                         auto vel = get_entity_root_velocity(inv_, veh);
                         if (finite_vec3(vel)) {
@@ -5573,13 +5798,25 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                         inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
                         ext.handling_handbrake_pulsed = false;
                     }
-                } else if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                } else {
+                    if (ext.handling_brake_assist_active) {
+                        inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
+                        ext.handling_brake_assist_active = false;
+                    }
+                    if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                        inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                        ext.handling_handbrake_pulsed = false;
+                    }
+                }
+            } else {
+                if (ext.handling_brake_assist_active) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
+                    ext.handling_brake_assist_active = false;
+                }
+                if (ext.handling_handbrake_pulsed && !vst.handbrake) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
                     ext.handling_handbrake_pulsed = false;
                 }
-            } else if (ext.handling_handbrake_pulsed && !vst.handbrake) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
-                ext.handling_handbrake_pulsed = false;
             }
 
             // Per-instance 1.0.2.1 wheel stance (suspension height, camber, track width).
@@ -5601,6 +5838,7 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
             }
         } else {
             ext.stance_apply_requested = false;
+            ext.handling_reverse_suspended = false;
             if (ext.handling_veh.valid() && handles_equal(ext.handling_veh, veh)) {
                 inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
                 inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
@@ -5608,7 +5846,11 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
                 }
                 ext.handling_handbrake_pulsed = false;
+                ext.handling_brake_assist_active = false;
                 ext.handling_veh = {};
+            } else if (ext.handling_brake_assist_active) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
+                ext.handling_brake_assist_active = false;
             }
             if (stance.has_binding()) {
                 const StanceApplyResult rres =
@@ -13907,15 +14149,27 @@ MenuPage Trainer::build_vehicle_page() {
                 }
                 const EffectiveVehicleHandling eff = compute_effective_vehicle_handling(cur, v);
                 if (eff.active) {
+                    const float cheat_bonus = compute_cheat_power_bonus(eff.power_mult, eff.top_speed_boost_pct);
+                    const bool has_speed_or_power =
+                        eff.top_speed_boost_pct > 0.1f || std::fabs(cheat_bonus) > 1e-4f;
+                    if (!has_speed_or_power) {
+                        ext.handling_reverse_suspended = false;
+                    }
+                    const bool rev_susp = ext.handling_reverse_suspended;
                     inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
-                    inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
-                    inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
-                    ext.handling_tracker.record_base_applied(veh, eff);
+                    inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, rev_susp ? 0.0f : eff.top_speed_boost_pct);
+                    inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, rev_susp ? 0.0f : cheat_bonus);
+                    ext.handling_tracker.record_base_applied(veh, eff, rev_susp);
                     ext.handling_veh = veh;
                     ext.top_speed_veh = veh;
                 } else {
                     apply_vehicle_top_speed_mult(inv_, veh, 1.0f);
                     inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
+                    if (ext.handling_brake_assist_active) {
+                        inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
+                        ext.handling_brake_assist_active = false;
+                    }
+                    ext.handling_reverse_suspended = false;
                     ext.handling_veh = {};
                     ext.top_speed_veh = {};
                     ext.handling_tracker.reset();
@@ -28724,12 +28978,14 @@ void Trainer::reset_vehicle_handling_to_stock() {
             inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, target, false);
             inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, target, 0.0f);
             inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, target, 0.0f);
-            inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, target, 1.0f);
+            inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, target, 0.0f);
             if (ext.handling_handbrake_pulsed) {
                 inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, target, false);
             }
         }
         ext.handling_handbrake_pulsed = false;
+        ext.handling_reverse_suspended = false;
+        ext.handling_brake_assist_active = false;
         ext.handling_veh = {};
         ext.top_speed_veh = {};
         ext.stance_apply_requested = false;
@@ -28782,17 +29038,26 @@ MenuPage Trainer::build_vehicle_handling_page() {
             ext.stance_apply_requested = false;
 
             if (eff.active) {
+                const float cheat_bonus = compute_cheat_power_bonus(eff.power_mult, eff.top_speed_boost_pct);
+                const bool has_speed_or_power =
+                    eff.top_speed_boost_pct > 0.1f || std::fabs(cheat_bonus) > 1e-4f;
+                if (!has_speed_or_power) {
+                    ext.handling_reverse_suspended = false;
+                }
+                const bool rev_susp = ext.handling_reverse_suspended;
                 inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
-                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
-                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
-                ext.handling_tracker.record_base_applied(veh, eff);
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, rev_susp ? 0.0f : eff.top_speed_boost_pct);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, rev_susp ? 0.0f : cheat_bonus);
+                ext.handling_tracker.record_base_applied(veh, eff, rev_susp);
                 ext.handling_veh = veh;
                 ext.top_speed_veh = veh;
             } else {
                 inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
                 inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
                 inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, 1.0f);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, 0.0f);
+                ext.handling_reverse_suspended = false;
+                ext.handling_brake_assist_active = false;
                 ext.handling_veh = {};
                 ext.top_speed_veh = {};
                 ext.handling_tracker.reset();

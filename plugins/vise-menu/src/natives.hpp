@@ -338,7 +338,7 @@ inline constexpr uint64_t SET_VEHICLE_ALARM                    = 0xAF1B44ADE11A2
 inline constexpr uint64_t SET_VEHICLE_ALARM_TIME               = 0x10F7701F2CDFDC59ULL; // (Vehicle, i32) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_GRAVITY                = 0x588ADBCC60B33179ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t MODIFY_VEHICLE_TOP_SPEED           = 0x8B353295CA526C73ULL; // (Vehicle, f32 pctDelta [-99..100]) -> void (3 -> 0)
-inline constexpr uint64_t SET_VEHICLE_CHEAT_POWER_INCREASE   = 0xAD41E5E73182066BULL; // (Vehicle, f32 powerMult) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_CHEAT_POWER_INCREASE   = 0xAD41E5E73182066BULL; // (Vehicle, f32 torqueBonusDelta; 0.0f = stock) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_REDUCE_GRIP            = 0x119635536CC86D8EULL; // (Vehicle, b) -> void (3 -> 0; CVehicleECS_C0C+0xFC bit 5)
 inline constexpr uint64_t SET_VEHICLE_BRAKE                  = 0xA1F1DEE0AEDBD5CFULL; // (Vehicle, f32 brakeAmount) -> void (3 -> 0)
 inline constexpr uint64_t GET_VEHICLE_ESTIMATED_MAX_SPEED    = 0x6EAD60F401AD0CBBULL; // (Vehicle) -> f32 m/s (2 -> 1)
@@ -421,6 +421,13 @@ inline constexpr uint64_t GET_CURRENT_PED_WEAPON             = 0x465FE2ABC5781BB
 inline constexpr uint64_t SET_CURRENT_PED_WEAPON             = 0xAB6883F352096D4DULL; // (Ped, u32, b, i32, b, b, i32) -> void (8 -> 0)
 inline constexpr uint64_t SET_PED_INFINITE_AMMO_ALL          = 0xB97496400434A90CULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_PED_INFINITE_AMMO_CLIP         = 0x494358BE0455E1F9ULL; // (Ped, b) -> void (3 -> 0)
+// Weapon drop suppression (binary-verified 1.0.2.1):
+// - SET_ALLOW_ANY_WEAPON_DROP writes CPedECS_C4B+0x1454 bit 0x20 (default 1 on ctor 0x14433A976);
+//   checked by death-drop gate 0x141A4C6C0, item-drop spawner 0x141A4C750, and _CAN_PED_DROP_WEAPON_GUID.
+// - SET_PED_DROPS_WEAPONS_WHEN_DEAD is 3-arg (Ped, i32 flagMask, bool enable) on CPedECS_C20+0x3B1
+//   (NOT GTA V 2-arg h,b->); bit 1 = block drops when dead (inverted: enable=true suppresses drops).
+inline constexpr uint64_t SET_ALLOW_ANY_WEAPON_DROP          = 0x9827464987FCF387ULL; // (Ped, b allow) -> void (3 -> 0)
+inline constexpr uint64_t SET_PED_DROPS_WEAPONS_WHEN_DEAD    = 0xE2E62E57B89518D3ULL; // (Ped, i32 mask, b enable) -> void (4 -> 0)
 inline constexpr uint64_t REMOVE_ALL_PED_WEAPONS_OF_CATEGORY = 0xB6BD7F776A5B4AECULL; // (Ped, i32 carryClass 1..3) -> void (3 -> 0)
 inline constexpr uint64_t REMOVE_PED_WEAPONS_OF_TYPE         = 0xEA2BB98924C11E6CULL; // (Ped, i32 carryClass 1..3, u64 unused0) -> void (4 -> 0)
 // Script GUIDs are four packed u32s (01079700 / 010FF7B0), passed by pointer.
@@ -850,7 +857,9 @@ public:
     // changes nothing, so they leave the memo as it is (they are not kept).
     [[nodiscard]] static constexpr bool keeps_memo(uint64_t native_hash) noexcept {
         return native_hash == hash::GET_ENTITY_COORDS || native_hash == hash::GET_ENTITY_HEADING ||
-               native_hash == hash::GET_ENTITY_SPEED || native_hash == hash::GET_VEHICLE_ENVEFF_SCALE ||
+               native_hash == hash::GET_ENTITY_SPEED || native_hash == hash::GET_ENTITY_SPEED_VECTOR ||
+               native_hash == hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE ||
+               native_hash == hash::GET_VEHICLE_ENVEFF_SCALE ||
                native_hash == hash::IS_PED_SHOOTING || native_hash == hash::GET_ENTITY_MODEL ||
                native_hash == hash::GET_FRAME_TIME || native_hash == hash::GET_FRAME_COUNT;
     }

@@ -257,19 +257,105 @@ void test_rage_arm_and_ambush_plans() {
     CHECK(!holstered.apply);
     const LongArmPlan held = plan_longarm(true, true);
     CHECK(held.apply);
-    CHECK(!held.weapon_blocking);
     CHECK(held.open_door_ik);
     CHECK(held.allow_entry_interrupt);
 
     CHECK(kGetBestPedWeapon == 0x7477751D7B7C1671ULL);
     CHECK(kIsWeaponLongarm == 0xDCA728E5A6798C28ULL);
-    CHECK(kSetPedWeaponBlocking == 0x74A4D9418BADF123ULL);
     CHECK(kIsPedHuman == 0x566D8862467FF9E2ULL);
     CHECK(kIsPedInCombat == 0x9959D871B7A60E03ULL);
     CHECK(kTaskCombatPed == 0xF8453B7B0E991B7BULL);
     CHECK(kSetDispatchCops == 0x7042B9CCAD69C9ECULL);
     CHECK(kFlagOpenDoorArmIk == 13);
     CHECK(kFlagAllowEntryInterrupt == 44);
+    CHECK(kDropFlagBlockWhenDead == 1);
+    CHECK(kMaxAmmoPendingTicks == 90u);
+}
+
+void test_longarm_ped_swap_and_ammo_pending_state() {
+    Runtime rt{};
+    CHECK(!rt.longarm_applied);
+    CHECK(!rt.has_longarm_ped());
+    CHECK(!rt.longarm_needs_swap_restore(0xAAA1u, 1u));
+
+    // Apply long-arm flags on Jason (ped A)
+    rt.record_longarm(0xAAA1u, 1u, false, true);
+    CHECK(rt.longarm_applied);
+    CHECK(rt.has_longarm_ped());
+    CHECK(rt.longarm_ped_lo == 0xAAA1u && rt.longarm_ped_hi == 1u);
+    CHECK(!rt.saved_door_ik && rt.saved_entry_interrupt);
+    CHECK(rt.busy());
+    CHECK(!rt.longarm_needs_swap_restore(0xAAA1u, 1u));
+    // Character swap Jason -> Lucia (ped B) must trigger restore on Jason first
+    CHECK(rt.longarm_needs_swap_restore(0xBBB2u, 2u));
+    rt.clear_longarm();
+    CHECK(!rt.longarm_applied);
+    CHECK(!rt.has_longarm_ped());
+    CHECK(!rt.busy());
+
+    // Ammo top-up stage state machine
+    const uint32_t pistol_key = kChaosWeapons[0].key;
+    const uint32_t ammo_hash = 0x12345678u;
+    CHECK(chaos_weapon_fallback_ammo(pistol_key) == 120);
+    CHECK(chaos_weapon_fallback_ammo(0xDEADBEEFu) == 120);
+    CHECK(decide_ammo_top_up(false, ammo_hash, 0, 120, false, false, 15, 0) ==
+          AmmoTopUpStage::WaitForWeapon);
+    CHECK(decide_ammo_top_up(true, 0u, 0, 1, false, false, 0, 0) ==
+          AmmoTopUpStage::CompleteNoAmmo);
+    CHECK(decide_ammo_top_up(true, ammo_hash, 0, 120, false, true, 15, 0) ==
+          AmmoTopUpStage::RequestReserve);
+    CHECK(decide_ammo_top_up(true, ammo_hash, 0, 120, true, true, 15, 0) ==
+          AmmoTopUpStage::WaitForReserve);
+    CHECK(decide_ammo_top_up(true, ammo_hash, 30, 120, false, true, 15, 0) ==
+          AmmoTopUpStage::RequestReserve);
+    CHECK(decide_ammo_top_up(true, ammo_hash, 120, 120, true, true, 15, 0) ==
+          AmmoTopUpStage::SetClip);
+    CHECK(decide_ammo_top_up(true, ammo_hash, 120, 120, true, false, 15, 0) ==
+          AmmoTopUpStage::SetClip);
+    CHECK(decide_ammo_top_up(true, ammo_hash, 120, 120, true, true, 15, 15) ==
+          AmmoTopUpStage::CompleteLoaded);
+    CHECK(decide_ammo_top_up(true, ammo_hash, 10, 120, true, true, 15, 10) ==
+          AmmoTopUpStage::CompleteLoaded);
+    CHECK(decide_ammo_top_up(true, ammo_hash, 120, 120, true, true, 0, 0) ==
+          AmmoTopUpStage::CompleteLoaded);
+
+    // TouchAmmoPending lifecycle & mask interactions
+    CHECK(rt.note(0x55u, 0x1u, static_cast<uint8_t>(TouchCombat | TouchGranted)));
+    CHECK(rt.arm_ammo_pending(0x55u, 0x1u, pistol_key));
+    CHECK(rt.any_touch(TouchAmmoPending));
+    TouchSlot* slot = rt.find(0x55u, 0x1u);
+    CHECK(slot != nullptr && slot->weapon_key == pistol_key);
+    CHECK(slot->ammo_retries == kMaxAmmoPendingTicks);
+    CHECK(!slot->ammo_requested && !slot->clip_requested);
+
+    // Clearing an unrelated driver mask must preserve TouchAmmoPending
+    CHECK(rt.note(0x55u, 0x1u, TouchDriver));
+    rt.clear_mask(TouchDriver);
+    CHECK(rt.any_touch(TouchAmmoPending));
+
+    // When both Random Weapons and Arm Nearby own a ped, clearing weapons preserves TouchAmmoPending
+    CHECK(rt.note(0x55u, 0x1u, TouchArmed));
+    rt.clear_mask(static_cast<uint8_t>(TouchCombat | TouchGranted));
+    CHECK(rt.any_touch(TouchArmed));
+    CHECK(rt.any_touch(TouchAmmoPending));
+
+    // Clearing TouchArmed when no weapon flags remain also clears TouchAmmoPending
+    rt.clear_mask(TouchArmed);
+    CHECK(!rt.any_touch(TouchAmmoPending));
+    CHECK(rt.find(0x55u, 0x1u) == nullptr);
+
+    // Retry countdown clears TouchAmmoPending when exhausted while keeping TouchGranted
+    CHECK(rt.note(0x66u, 0x2u, TouchGranted));
+    CHECK(rt.arm_ammo_pending(0x66u, 0x2u, pistol_key));
+    slot = rt.find(0x66u, 0x2u);
+    CHECK(slot != nullptr);
+    for (uint8_t i = 1u; i < kMaxAmmoPendingTicks; ++i) {
+        CHECK(rt.step_ammo_pending_retry(*slot));
+    }
+    CHECK(!rt.step_ammo_pending_retry(*slot));
+    CHECK(!rt.any_touch(TouchAmmoPending));
+    CHECK(rt.any_touch(TouchGranted));
+    CHECK(slot->weapon_key == 0u && slot->ammo_retries == 0u);
 }
 
 } // namespace
@@ -280,6 +366,7 @@ int main() {
     test_presets_and_clamps();
     test_starting_wanted_transitions();
     test_rage_arm_and_ambush_plans();
+    test_longarm_ped_swap_and_ammo_pending_state();
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_unit_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;

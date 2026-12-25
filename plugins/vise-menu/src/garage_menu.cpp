@@ -28,10 +28,12 @@ VehicleHandlingTuning effective_handling(VehicleHandlingTuning tuning, float top
     return sanitize_vehicle_handling_tuning(tuning);
 }
 
-void apply_base_handling(const natives::Invoker& inv, vise::NativeHandle vehicle, const VehicleHandlingTuning& t) {
+void apply_base_handling(const natives::Invoker& inv, vise::NativeHandle vehicle, const VehicleHandlingTuning& raw) {
+    const VehicleHandlingTuning t = sanitize_vehicle_handling_tuning(raw);
+    const float cheat_bonus = compute_cheat_power_bonus(t.power_mult, t.top_speed_boost_pct);
     inv.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, vehicle, t.drift_mode);
-    inv.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, vehicle, t.power_mult);
     inv.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, vehicle, t.top_speed_boost_pct);
+    inv.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, vehicle, cheat_bonus);
 }
 
 bool is_cosmetic_light(uint32_t group) {

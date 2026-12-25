@@ -419,7 +419,7 @@ Full structured evidence (including `embedded_hash_va`, per-slot `[arg+off]` dec
 | `0x7EBB327E03C24663` | `0x03CD80E0` | `PED::SET_PED_DEFENSIVE_AREA_VOLUME` | `h,i32,b,b,b->` | `0x143CDD3A0` | `corroborated` |
 | `0xD557018F55A58131` | `0x04BD89B0` | `PED::SET_PED_DESIRED_HEADING` | `h,f32->` | `0x144BE1470` | `corroborated` |
 | `0x3AF3ADE13DC2D490` | `0x04BD8AC0` | `PED::SET_PED_DIES_WHEN_INJURED` | `h,b->` | `0x144BE13E0` | `rage.tools model-verified` |
-| `0x74A4D9418BADF123` | `0x04A90AF0` | `PED::SET_PED_ENABLE_WEAPON_BLOCKING` | `h,b->` | `0x144AA0A60` | `rage.tools model-verified-medium` |
+| `0x74A4D9418BADF123` | `0x04A90AF0` | `PED::SET_PED_ENABLE_WEAPON_BLOCKING` *(MISIDENTIFIED — DO NOT CALL)* | `h,b->` | `0x144AA0A60` | `binary-disproved (1.0.2.1): 0x144AA0A76 writes byte [CPedECS_C4B + 0x15fc] = arg1 (default 0); sole reader 0x1412F82E0 (called at 0x1412F80CB) forces bullet flag bit 0x1 (0x1412F8273: or dword [rsi+0xd8], 1) turning all shots into blanks — NOT safe wall-blocking toggle` |
 | `0x5ED52756653A880A` | `0x03CD82C0` | `PED::SET_PED_FIRING_PATTERN` | `h,u32->` | `0x143CDD150` | `corroborated` |
 | `0x837128368F5D2EEC` | `0x04BD8D60` | `PED::SET_PED_FLEE_ATTRIBUTES` | `h,i32,b->` | `0x142144740` | `rage.tools hash-proven` |
 | `0x139430C3F4224726` | `0x04BF8E20` | `PED::SET_PED_GROUP_MEMBER_PASSENGER_INDEX` | `h,i32->` | `0x144C033A0` | `corroborated` |

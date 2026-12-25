@@ -54,7 +54,13 @@ enum TouchFlag : uint8_t {
     TouchArmed = 8u,
     TouchAmbush = 16u,
     TouchChase = 32u,
+    TouchAmmoPending = 64u,
 };
+
+// Max ticks to wait for async weapon delivery + reserve/clip ammo top-up per chaos-armed ped.
+inline constexpr uint8_t kMaxAmmoPendingTicks = 90u;
+// CPedECS_C20+0x3B1 bit 0 for WEAPON::SET_PED_DROPS_WEAPONS_WHEN_DEAD(ped, 1, blockWhenDead).
+inline constexpr int32_t kDropFlagBlockWhenDead = 1;
 
 // Verified 1.0.2.1 relationship groups and the empty-hands weapon key.
 inline constexpr uint32_t kRelPlayer = 0x6F0783F5u;
@@ -78,11 +84,13 @@ inline constexpr int kDispatchMax = 4;
 inline constexpr int kAmbushCombatMs = 12000;
 
 // WEAPON::GET_BEST_PED_WEAPON, WEAPON::_IS_WEAPON_A_LONGARM,
-// PED::SET_PED_ENABLE_WEAPON_BLOCKING, PED::IS_PED_HUMAN, PED::IS_PED_IN_COMBAT,
+// PED::IS_PED_HUMAN, PED::IS_PED_IN_COMBAT,
 // TASK::TASK_COMBAT_PED, PLAYER::SET_DISPATCH_COPS_FOR_PLAYER.
+// NOTE: 0x74A4D9418BADF123 (misidentified upstream as PED::SET_PED_ENABLE_WEAPON_BLOCKING)
+// writes byte [CPedECS_C4B + 0x15FC] which forces bullet flag bit 0x1 (blank shots) when true;
+// NEVER call it.
 inline constexpr uint64_t kGetBestPedWeapon = 0x7477751D7B7C1671ULL;
 inline constexpr uint64_t kIsWeaponLongarm = 0xDCA728E5A6798C28ULL;
-inline constexpr uint64_t kSetPedWeaponBlocking = 0x74A4D9418BADF123ULL;
 inline constexpr uint64_t kIsPedHuman = 0x566D8862467FF9E2ULL;
 inline constexpr uint64_t kIsPedInCombat = 0x9959D871B7A60E03ULL;
 inline constexpr uint64_t kTaskCombatPed = 0xF8453B7B0E991B7BULL;
@@ -106,6 +114,10 @@ struct TouchSlot {
     uint64_t lo = 0u;
     uint64_t hi = 0u;
     uint8_t flags = 0u;
+    uint32_t weapon_key = 0u;
+    uint8_t ammo_retries = 0u;
+    bool ammo_requested = false;
+    bool clip_requested = false;
 };
 
 struct WantedMemory {
@@ -156,9 +168,17 @@ struct DispatchPlan {
 
 struct LongArmPlan {
     bool apply = false;
-    bool weapon_blocking = true;
     bool open_door_ik = false;
     bool allow_entry_interrupt = false;
+};
+
+enum class AmmoTopUpStage : uint8_t {
+    WaitForWeapon,
+    CompleteNoAmmo,
+    RequestReserve,
+    WaitForReserve,
+    SetClip,
+    CompleteLoaded,
 };
 
 struct AmbushPlan {
@@ -309,12 +329,39 @@ struct Runtime {
     bool arm_armed = false;
     bool ambush_armed = false;
     bool longarm_applied = false;
+    uint64_t longarm_ped_lo = 0u;
+    uint64_t longarm_ped_hi = 0u;
     bool saved_door_ik = false;
     bool saved_entry_interrupt = false;
     WantedMemory wanted{};
     SweepTimer dispatch_sweep{};
     IntervalTimer ambush_timer{};
     std::array<TouchSlot, kMaxTracked> touches{};
+
+    [[nodiscard]] bool has_longarm_ped() const noexcept {
+        return longarm_ped_lo != 0u || longarm_ped_hi != 0u;
+    }
+
+    [[nodiscard]] bool longarm_needs_swap_restore(uint64_t lo, uint64_t hi) const noexcept {
+        return longarm_applied && has_longarm_ped() &&
+               (longarm_ped_lo != lo || longarm_ped_hi != hi);
+    }
+
+    void record_longarm(uint64_t lo, uint64_t hi, bool door_ik, bool entry_interrupt) noexcept {
+        longarm_applied = true;
+        longarm_ped_lo = lo;
+        longarm_ped_hi = hi;
+        saved_door_ik = door_ik;
+        saved_entry_interrupt = entry_interrupt;
+    }
+
+    void clear_longarm() noexcept {
+        longarm_applied = false;
+        longarm_ped_lo = 0u;
+        longarm_ped_hi = 0u;
+        saved_door_ik = false;
+        saved_entry_interrupt = false;
+    }
 
     [[nodiscard]] bool any_touch(uint8_t mask) const noexcept {
         for (const TouchSlot& slot : touches) {
@@ -344,6 +391,7 @@ struct Runtime {
         }
         for (TouchSlot& slot : touches) {
             if (slot.flags == 0u) {
+                slot = {};
                 slot.lo = lo;
                 slot.hi = hi;
                 slot.flags = flag;
@@ -353,12 +401,61 @@ struct Runtime {
         return false;
     }
 
+    [[nodiscard]] bool arm_ammo_pending(uint64_t lo, uint64_t hi, uint32_t weapon_key,
+                                        bool ammo_requested = false,
+                                        bool clip_requested = false) noexcept {
+        if (weapon_key == 0u || !note(lo, hi, TouchAmmoPending)) {
+            return false;
+        }
+        if (TouchSlot* slot = find(lo, hi)) {
+            slot->weapon_key = weapon_key;
+            slot->ammo_retries = kMaxAmmoPendingTicks;
+            slot->ammo_requested = ammo_requested;
+            slot->clip_requested = clip_requested;
+            return true;
+        }
+        return false;
+    }
+
+    void finish_ammo_pending(TouchSlot& slot) noexcept {
+        slot.flags = static_cast<uint8_t>(slot.flags & static_cast<uint8_t>(~TouchAmmoPending));
+        slot.weapon_key = 0u;
+        slot.ammo_retries = 0u;
+        slot.ammo_requested = false;
+        slot.clip_requested = false;
+        if (slot.flags == 0u) {
+            slot = {};
+        }
+    }
+
+    [[nodiscard]] bool step_ammo_pending_retry(TouchSlot& slot) noexcept {
+        if ((slot.flags & TouchAmmoPending) == 0u) {
+            return false;
+        }
+        if (slot.ammo_retries > 1u) {
+            --slot.ammo_retries;
+            return true;
+        }
+        finish_ammo_pending(slot);
+        return false;
+    }
+
     void clear_mask(uint8_t mask) noexcept {
+        constexpr uint8_t kWeaponTouchMask =
+            static_cast<uint8_t>(TouchCombat | TouchGranted | TouchArmed);
+        const bool clears_weapon = (mask & kWeaponTouchMask) != 0u;
         for (TouchSlot& slot : touches) {
             slot.flags = static_cast<uint8_t>(slot.flags & static_cast<uint8_t>(~mask));
+            if (clears_weapon && (slot.flags & kWeaponTouchMask) == 0u) {
+                slot.flags = static_cast<uint8_t>(
+                    slot.flags & static_cast<uint8_t>(~TouchAmmoPending));
+                slot.weapon_key = 0u;
+                slot.ammo_retries = 0u;
+                slot.ammo_requested = false;
+                slot.clip_requested = false;
+            }
             if (slot.flags == 0u) {
-                slot.lo = 0u;
-                slot.hi = 0u;
+                slot = {};
             }
         }
     }
@@ -667,6 +764,37 @@ struct Runtime {
     return kChaosWeapons[index];
 }
 
+[[nodiscard]] inline int chaos_weapon_fallback_ammo(uint32_t weapon_key) noexcept {
+    for (const ChaosWeapon& weapon : kChaosWeapons) {
+        if (weapon.key == weapon_key) {
+            return weapon.ammo;
+        }
+    }
+    return 120;
+}
+
+[[nodiscard]] inline AmmoTopUpStage decide_ammo_top_up(
+    bool owned, uint32_t ammo_type, int32_t reserve, int32_t target_reserve,
+    bool ammo_requested, bool has_guid, int32_t clip_max, int32_t clip_loaded) noexcept {
+    if (!owned) {
+        return AmmoTopUpStage::WaitForWeapon;
+    }
+    if (ammo_type == 0u) {
+        return AmmoTopUpStage::CompleteNoAmmo;
+    }
+    if (reserve <= 0 || (reserve < target_reserve && !ammo_requested)) {
+        return ammo_requested ? AmmoTopUpStage::WaitForReserve : AmmoTopUpStage::RequestReserve;
+    }
+    if (clip_max <= 0) {
+        return AmmoTopUpStage::CompleteLoaded;
+    }
+    const int32_t want_clip = std::min(clip_max, reserve);
+    if (has_guid && clip_loaded >= want_clip) {
+        return AmmoTopUpStage::CompleteLoaded;
+    }
+    return AmmoTopUpStage::SetClip;
+}
+
 [[nodiscard]] inline bool damaged_vehicle(int health, int max_health) noexcept {
     return max_health > 0 && health < max_health;
 }
@@ -783,7 +911,6 @@ struct Runtime {
         return plan;
     }
     plan.apply = true;
-    plan.weapon_blocking = false;
     plan.open_door_ik = true;
     plan.allow_entry_interrupt = true;
     return plan;
@@ -796,13 +923,14 @@ static_assert((kAggressiveDriveStyle & 0x200u) == 0x200u);
 static_assert((kAggressiveDriveStyle & 0x80000u) == 0x80000u);
 static_assert(kChaosWeapons.size() == 24u);
 static_assert(kChaosGiveItemCount == 1);
+static_assert(kMaxAmmoPendingTicks == 90u);
+static_assert(kDropFlagBlockWhenDead == 1);
 static_assert(kSpeedPresets.size() == 4u);
 static_assert(kAmbushBatch[1] == 1 && kAmbushBatch[3] == 4);
 static_assert(kFlagOpenDoorArmIk == 13 && kFlagAllowEntryInterrupt == 44);
 static_assert(kUnarmedWeapon == 0xA2719263u);
 static_assert(kGetBestPedWeapon == 0x7477751D7B7C1671ULL);
 static_assert(kIsWeaponLongarm == 0xDCA728E5A6798C28ULL);
-static_assert(kSetPedWeaponBlocking == 0x74A4D9418BADF123ULL);
 static_assert(kTaskCombatPed == 0xF8453B7B0E991B7BULL);
 static_assert(kSetDispatchCops == 0x7042B9CCAD69C9ECULL);
 

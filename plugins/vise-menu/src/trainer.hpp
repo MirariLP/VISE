@@ -1375,6 +1375,13 @@ private:
     void chaos_sweep_arm(vise::NativeHandle ped);
     void chaos_sweep_ambush(vise::NativeHandle ped, int rate);
     void chaos_calm_driver(const chaos_logic::TouchSlot& slot);
+    void chaos_apply_ped_weapon_flags(vise::NativeHandle ambient);
+    void chaos_restore_ped_weapon_drop_flags(vise::NativeHandle ambient);
+    [[nodiscard]] bool chaos_top_up_ped_weapon(vise::NativeHandle ambient,
+                                               uint32_t weapon_key,
+                                               int fallback_ammo,
+                                               chaos_logic::TouchSlot& slot);
+    void chaos_drain_pending_ammo();
     void chaos_retire_gives() noexcept;
     ClearAreaResult clear_area_entities(ClearAreaMode mode, float radius, bool silent = false);
     void apply_world_tick(double dt);

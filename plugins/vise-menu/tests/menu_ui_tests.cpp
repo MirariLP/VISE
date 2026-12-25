@@ -2952,6 +2952,7 @@ void test_1021_native_abi_fixes() {
         const auto* c_get_fuel = find_last_call(natives::hash::GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL);
         const auto* c_burnout = find_last_call(natives::hash::SET_VEHICLE_BURNOUT);
         const auto* c_top_spd = find_last_call(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
+        const auto* c_cheat_pow = find_last_call(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
         const auto* c_ndoors = find_last_call(natives::hash::GET_NUMBER_OF_VEHICLE_DOORS);
 
         CHECK(c_ov_nos != nullptr && c_ov_nos->arg_count == 3u && approx_eq(unpack_f32(c_ov_nos->args[2]), 100.0f));
@@ -2961,6 +2962,7 @@ void test_1021_native_abi_fixes() {
         CHECK(c_get_fuel != nullptr && c_get_fuel->arg_count == 4u && c_get_fuel->args[2] != 0u && c_get_fuel->args[3] != 0u);
         CHECK(c_burnout != nullptr && c_burnout->arg_count == 3u && c_burnout->args[2] == 1u);
         CHECK(c_top_spd != nullptr && c_top_spd->arg_count == 3u && approx_eq(unpack_f32(c_top_spd->args[2]), 50.0f));
+        CHECK(c_cheat_pow != nullptr && c_cheat_pow->arg_count == 3u && approx_eq(unpack_f32(c_cheat_pow->args[2]), 0.0f));
         CHECK(c_ndoors != nullptr && c_ndoors->arg_count == 2u);
 
         // Forbidden misnamed / stubbed VEHICLE:: hashes must NEVER be called.
@@ -2984,6 +2986,8 @@ void test_1021_native_abi_fixes() {
         CHECK(c_min_fuel_off != nullptr && approx_eq(unpack_f32(c_min_fuel_off->args[2]), 0.0f));
         const auto* c_top_spd_off = find_last_call(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
         CHECK(c_top_spd_off != nullptr && approx_eq(unpack_f32(c_top_spd_off->args[2]), 0.0f));
+        const auto* c_cheat_pow_off = find_last_call(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+        CHECK(c_cheat_pow_off != nullptr && approx_eq(unpack_f32(c_cheat_pow_off->args[2]), 0.0f));
     }
 
     // 5. Waypoint teleport (MAP::IS_WAYPOINT_ACTIVE + MAP::_GET_WAYPOINT_COORDS),
@@ -9290,6 +9294,10 @@ struct TrainerTestAccess {
         trainer.apply_self_tick(ped, 0.016);
     }
 
+    static chaos_logic::Runtime& chaos_runtime(Trainer& trainer) noexcept {
+        return trainer.chaos_rt_;
+    }
+
     static void poll_quick_hotkeys(Trainer& trainer,
                                    bool foreground,
                                    bool suppressed,
@@ -15383,6 +15391,9 @@ void test_vehicle_handling_and_spawn_options() {
         vise::NativeHandle veh_a{0x2222u, 2u};
         vise::NativeHandle veh_b{0x3333u, 3u};
         uint64_t model = natives::model_hash64("tempesta");
+        vise::Vec3 speed_vec{0.0f, 0.0f, 0.0f};
+        float brake_in = 0.0f;
+        float throttle_in = 0.0f;
         std::vector<CallRec> calls;
 
         static void VISE_CALL log_fn(void*, vise_log_level_t, vise_str_view_t) noexcept {}
@@ -15440,6 +15451,34 @@ void test_vehicle_handling_and_spawn_options() {
                 nc->return_count = 1u;
             } else if (hash == natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED) {
                 ret_f32(55.0f);
+            } else if (hash == natives::hash::GET_ENTITY_SPEED_VECTOR) {
+                uint32_t bx = 0u, by = 0u, bz = 0u;
+                std::memcpy(&bx, &st->speed_vec.x, sizeof(bx));
+                std::memcpy(&by, &st->speed_vec.y, sizeof(by));
+                std::memcpy(&bz, &st->speed_vec.z, sizeof(bz));
+                nc->returns[0] = static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u);
+                nc->returns[1] = static_cast<uint64_t>(bz);
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::GET_ENTITY_VELOCITY) {
+                uint32_t bx = 0u, by = 0u, bz = 0u;
+                std::memcpy(&bx, &st->speed_vec.x, sizeof(bx));
+                std::memcpy(&by, &st->speed_vec.y, sizeof(by));
+                std::memcpy(&bz, &st->speed_vec.z, sizeof(bz));
+                nc->returns[0] = static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u);
+                nc->returns[1] = static_cast<uint64_t>(bz);
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE && nc->arg_count >= 4u) {
+                auto* out_ptr = reinterpret_cast<float*>(static_cast<uintptr_t>(nc->args[3]));
+                if (out_ptr) {
+                    if (nc->args[2] == static_cast<uint64_t>(kVehicleInputBrake)) {
+                        *out_ptr = st->brake_in;
+                    } else if (nc->args[2] == static_cast<uint64_t>(kVehicleInputThrottle)) {
+                        *out_ptr = st->throttle_in;
+                    } else {
+                        *out_ptr = 0.0f;
+                    }
+                }
+                ret_bool(true);
             }
             return VISE_OK;
         }
@@ -15517,7 +15556,8 @@ void test_vehicle_handling_and_spawn_options() {
         const auto* c_top = find_last(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
         const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
         CHECK(c_top != nullptr && c_top->args[0] == mock.veh_a.lo && approx_eq(unpack_f32(c_top->args[2]), 100.0f));
-        CHECK(c_pow != nullptr && c_pow->args[0] == mock.veh_a.lo && approx_eq(unpack_f32(c_pow->args[2]), 2.5f));
+        // 2.5x target with +100% top speed already gives 2.0x -> additive bonus is 0.5f.
+        CHECK(c_pow != nullptr && c_pow->args[0] == mock.veh_a.lo && approx_eq(unpack_f32(c_pow->args[2]), 0.5f));
     }
 
     // 2. Changing Top Speed Multiplier to 3.5x applies once, then stays silent across 60 frames.
@@ -15530,10 +15570,11 @@ void test_vehicle_handling_and_spawn_options() {
     CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 1);
     {
         const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
-        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 3.5f));
+        // 3.5x target with +100% top speed -> additive bonus is 1.5f.
+        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 1.5f));
     }
 
-    // 3. Switching from Car A to Car B restores Car A once and applies Car B once across 60 frames.
+    // 3. Switching from Car A to Car B restores Car A once (with 0.0f bonus!) and applies Car B once across 60 frames.
     mock.calls.clear();
     mock.active_veh = mock.veh_b;
     for (int i = 0; i < 60; ++i) {
@@ -15543,8 +15584,16 @@ void test_vehicle_handling_and_spawn_options() {
     CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 2);
     CHECK(count_calls(natives::hash::SET_VEHICLE_REDUCE_GRIP) == 2);
     {
+        bool found_car_a_restore_zero = false;
+        for (const auto& c : mock.calls) {
+            if (c.hash == natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE &&
+                c.args[0] == mock.veh_a.lo && approx_eq(unpack_f32(c.args[2]), 0.0f)) {
+                found_car_a_restore_zero = true;
+            }
+        }
+        CHECK(found_car_a_restore_zero);
         const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
-        CHECK(c_pow != nullptr && c_pow->args[0] == mock.veh_b.lo && approx_eq(unpack_f32(c_pow->args[2]), 3.5f));
+        CHECK(c_pow != nullptr && c_pow->args[0] == mock.veh_b.lo && approx_eq(unpack_f32(c_pow->args[2]), 1.5f));
     }
 
     // 4. Exiting Car B (on foot) and re-entering Car B re-applies cleanly once, then stays silent.
@@ -15559,7 +15608,7 @@ void test_vehicle_handling_and_spawn_options() {
     CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 1);
     CHECK(count_calls(natives::hash::SET_VEHICLE_REDUCE_GRIP) == 1);
 
-    // 5. Resetting Top Speed Multiplier back to 1.0x restores Car B to stock once, then stays silent.
+    // 5. Resetting Top Speed Multiplier back to 1.0x restores Car B to stock (0.0f bonus!) once, then stays silent.
     mock.calls.clear();
     top_spd->on_float(1.0f);
     for (int i = 0; i < 60; ++i) {
@@ -15571,15 +15620,19 @@ void test_vehicle_handling_and_spawn_options() {
         const auto* c_top = find_last(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
         const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
         CHECK(c_top != nullptr && approx_eq(unpack_f32(c_top->args[2]), 0.0f));
-        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 1.0f));
+        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 0.0f));
     }
 
     // 6. Handling submenu Drift Mode + Power Multiplier also avoids per-frame spam.
     const MenuPage h_page = trainer.build_page("veh_handling");
     const MenuRow* drift_row = find_row(h_page, "Drift Mode (Low Grip)");
     const MenuRow* power_row = find_row(h_page, "Power / Torque Multiplier");
+    const MenuRow* brake_str_row = find_row(h_page, "Brake Strength");
+    const MenuRow* brake_bias_row = find_row(h_page, "Brake Bias (Rear <-> Front)");
     CHECK(drift_row != nullptr && drift_row->on_toggle);
     CHECK(power_row != nullptr && power_row->on_float);
+    CHECK(brake_str_row != nullptr && brake_str_row->on_float);
+    CHECK(brake_bias_row != nullptr && brake_bias_row->on_float);
     mock.calls.clear();
     drift_row->on_toggle(true);
     power_row->on_float(2.0f);
@@ -15594,11 +15647,107 @@ void test_vehicle_handling_and_spawn_options() {
         const auto* c_drift = find_last(natives::hash::SET_VEHICLE_REDUCE_GRIP);
         const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
         CHECK(c_drift != nullptr && c_drift->args[2] == 1u);
-        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 2.0f));
+        // 2.0x power with 0% top speed boost -> additive bonus is 1.0f.
+        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 1.0f));
+    }
+
+    // 7. Reverse-suspend & signed-speed brake assist end-to-end:
+    //    forward braking engages brake assist without suspending boost; shifting into reverse
+    //    clears residual brake force once, suspends top-speed/power once, stays silent across
+    //    60 reverse frames, and re-applies once on forward acceleration.
+    {
+        top_spd->on_float(3.0f);
+        brake_str_row->on_float(2.5f);
+        brake_bias_row->on_float(-0.6f);
+        mock.speed_vec = {0.0f, 15.0f, 0.0f};
+        mock.throttle_in = 0.8f;
+        mock.brake_in = 0.0f;
+        trainer.on_script_tick(0.016);
+
+        // Hard braking at high forward speed: brake assist engages, no reverse suspend!
+        mock.calls.clear();
+        mock.speed_vec = {0.0f, 14.0f, 0.0f};
+        mock.throttle_in = 0.0f;
+        mock.brake_in = 0.9f;
+        trainer.on_script_tick(0.016);
+        CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 0);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 0);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_BRAKE) == 1);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_HANDBRAKE) == 1);
+        {
+            const auto* c_brk = find_last(natives::hash::SET_VEHICLE_BRAKE);
+            CHECK(c_brk != nullptr && unpack_f32(c_brk->args[2]) > 1.0f);
+        }
+
+        // Come to stop while holding reverse/brake: suspend once & clear residual brake once!
+        mock.calls.clear();
+        mock.speed_vec = {0.0f, 0.2f, 0.0f};
+        mock.throttle_in = 0.0f;
+        mock.brake_in = 0.8f;
+        trainer.on_script_tick(0.016);
+        CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 1);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 1);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_BRAKE) == 1);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_HANDBRAKE) == 1);
+        {
+            const auto* c_top = find_last(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
+            const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+            const auto* c_brk = find_last(natives::hash::SET_VEHICLE_BRAKE);
+            const auto* c_hb = find_last(natives::hash::SET_VEHICLE_HANDBRAKE);
+            CHECK(c_top != nullptr && approx_eq(unpack_f32(c_top->args[2]), 0.0f));
+            CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 0.0f));
+            CHECK(c_brk != nullptr && approx_eq(unpack_f32(c_brk->args[2]), 0.0f));
+            CHECK(c_hb != nullptr && c_hb->args[2] == 0u);
+        }
+
+        // Actively reversing at -8 m/s for 60 frames: ZERO boost calls & ZERO brake assist!
+        mock.calls.clear();
+        mock.speed_vec = {0.0f, -8.0f, 0.0f};
+        mock.throttle_in = -1.0f;
+        mock.brake_in = 1.0f;
+        for (int i = 0; i < 60; ++i) {
+            trainer.on_script_tick(0.016);
+        }
+        CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 0);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 0);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_BRAKE) == 0);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_HANDBRAKE) == 0);
+
+        // Accelerate forward again -> resumes boost ONCE, then stays silent for 60 steady frames.
+        mock.calls.clear();
+        mock.speed_vec = {0.0f, 0.2f, 0.0f};
+        mock.throttle_in = 0.6f;
+        mock.brake_in = 0.0f;
+        trainer.on_script_tick(0.016);
+        mock.speed_vec = {0.0f, 16.0f, 0.0f};
+        for (int i = 0; i < 60; ++i) {
+            trainer.on_script_tick(0.016);
+        }
+        CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 1);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 1);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_BRAKE) == 0);
+        {
+            const auto* c_top = find_last(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
+            const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+            CHECK(c_top != nullptr && approx_eq(unpack_f32(c_top->args[2]), 100.0f));
+            CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 1.0f));
+        }
+
+        // Reset to stock resets cheat power bonus to 0.0f (not 1.0f!).
+        mock.calls.clear();
+        mock.speed_vec = {0.0f, 0.0f, 0.0f};
+        mock.throttle_in = 0.0f;
+        mock.brake_in = 0.0f;
     }
 
     trainer.reset_vehicle_handling_to_stock();
     trainer.on_script_tick(0.016);
+    {
+        const auto* c_top = find_last(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
+        const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+        CHECK(c_top != nullptr && approx_eq(unpack_f32(c_top->args[2]), 0.0f));
+        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 0.0f));
+    }
 
     // Use the add-on candidate path to exercise nearest-vehicle selection without a live pool.
     mock.active_veh = {};
@@ -16619,6 +16768,403 @@ void test_world_chaos_menu() {
     CHECK(cleared_speed && cleared_speed->float_val == 1.0f);
     CHECK(cleared_floor && cleared_floor->int_val == 0);
     CHECK(cleared_cops && cleared_cops->choice_index == 0);
+}
+
+void test_world_chaos_longarm_and_ammo_fixes() {
+    using namespace vise_menu;
+
+    struct RecordedCall {
+        uint64_t hash = 0u;
+        uint32_t arg_count = 0u;
+        std::array<uint64_t, VISE_NATIVE_MAX_ARGS> args{};
+    };
+    struct NearbyBlob {
+        alignas(16) uint8_t raw[128]{};
+        void set_one(uint64_t lo, uint64_t hi) {
+            std::memset(raw, 0, sizeof(raw));
+            auto* words = reinterpret_cast<uint64_t*>(raw);
+            words[2] = 1u;
+            auto* handle = reinterpret_cast<uint64_t*>(raw + 0x28);
+            handle[0] = lo;
+            handle[1] = hi;
+        }
+    };
+    struct MockHostState {
+        vise::NativeHandle jason{0x1111ULL, 0x4ULL};
+        vise::NativeHandle lucia{0x2222ULL, 0x5ULL};
+        vise::NativeHandle active_ped{0x1111ULL, 0x4ULL};
+        vise::NativeHandle ambient{0xA11BULL, 0x3ULL};
+        vise::NativeHandle weapon_guid{0x7777ULL, 0x8888ULL};
+
+        // Longarm mock state
+        uint32_t player_weapon = 0x298D4E30u; // Duke 556 longarm
+        bool player_weapon_is_longarm = true;
+        bool jason_door_ik = false;
+        bool jason_entry_interrupt = true;
+        bool lucia_door_ik = true;
+        bool lucia_entry_interrupt = false;
+
+        // Ambient weapon/ammo mock state
+        bool ambient_has_weapon = true;
+        uint32_t ambient_current_weapon = 0u;
+        uint32_t ammo_type = 0x55667788u;
+        int32_t max_reserve = 250;
+        int32_t reserve_ammo = 0;
+        int32_t pending_reserve_ammo = 0;
+        int32_t max_clip = 30;
+        int32_t clip_ammo = 0;
+        bool allow_drop = true;
+        bool block_drop_when_dead = false;
+        NearbyBlob peds{};
+        std::vector<RecordedCall> calls;
+
+        void commit_pending_reserve() {
+            if (pending_reserve_ammo > 0) {
+                reserve_ammo = pending_reserve_ammo;
+                pending_reserve_ammo = 0;
+            }
+        }
+
+        static void VISE_CALL log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t VISE_CALL query_cap_fn(void*, vise_str_view_t name, int32_t* out_present) {
+            if (!out_present) return VISE_ERR_INVALID_ARG;
+            const std::string_view sv(name.data, name.len);
+            *out_present = (sv == "natives") ? 1 : 0;
+            return VISE_OK;
+        }
+        static vise_status_t VISE_CALL invoke_fn(void* ctx, uint64_t h, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<MockHostState*>(ctx);
+            if (!st || !nc) return VISE_ERR_INVALID_ARG;
+            RecordedCall rec{};
+            rec.hash = h;
+            rec.arg_count = nc->arg_count;
+            for (uint32_t i = 0; i < nc->arg_count && i < VISE_NATIVE_MAX_ARGS; ++i) rec.args[i] = nc->args[i];
+            st->calls.push_back(rec);
+            nc->return_count = 0u;
+            auto ret_bool = [&](bool v) { nc->returns[0] = v ? 1u : 0u; nc->return_count = 1u; };
+            auto ret_i32 = [&](int32_t v) {
+                nc->returns[0] = static_cast<uint64_t>(static_cast<uint32_t>(v));
+                nc->return_count = 1u;
+            };
+            auto ret_u32 = [&](uint32_t v) { nc->returns[0] = v; nc->return_count = 1u; };
+            auto ret_handle = [&](vise::NativeHandle hd) {
+                nc->returns[0] = hd.lo;
+                nc->returns[1] = hd.hi;
+                nc->return_count = 2u;
+            };
+            switch (h) {
+                case natives::hash::GET_PLAYER_PED:
+                case natives::hash::PLAYER_PED_ID:
+                    ret_handle(st->active_ped);
+                    break;
+                case natives::hash::DOES_ENTITY_EXIST:
+                case natives::hash::IS_WEAPON_VALID:
+                case chaos_logic::kIsPedHuman:
+                    ret_bool(true);
+                    break;
+                case natives::hash::IS_ENTITY_DEAD:
+                case natives::hash::IS_PED_A_PLAYER:
+                case natives::hash::IS_PED_IN_ANY_VEHICLE:
+                    ret_bool(false);
+                    break;
+                case natives::hash::GET_ENTITY_POPULATION_TYPE:
+                    ret_i32(0);
+                    break;
+                case natives::hash::GET_PED_NEARBY_PEDS:
+                    if (nc->arg_count >= 3u && nc->args[2] != 0u) {
+                        *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(nc->args[2])) =
+                            reinterpret_cast<uintptr_t>(st->peds.raw);
+                    }
+                    break;
+                case chaos_logic::kGetBestPedWeapon:
+                    ret_u32(0u);
+                    break;
+                case chaos_logic::kIsWeaponLongarm:
+                    ret_bool(st->player_weapon_is_longarm);
+                    break;
+                case natives::hash::GET_CURRENT_PED_WEAPON: {
+                    const bool is_amb = (nc->arg_count >= 1u && nc->args[0] == st->ambient.lo);
+                    const uint32_t w = is_amb ? st->ambient_current_weapon : st->player_weapon;
+                    if (nc->arg_count >= 3u && nc->args[2] != 0u) {
+                        *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(nc->args[2])) = w;
+                    }
+                    ret_bool(w != 0u);
+                    break;
+                }
+                case natives::hash::SET_CURRENT_PED_WEAPON:
+                    if (nc->arg_count >= 3u && nc->args[0] == st->ambient.lo) {
+                        st->ambient_current_weapon = static_cast<uint32_t>(nc->args[2]);
+                    }
+                    break;
+                case natives::hash::GET_PED_CONFIG_FLAG: {
+                    const uint64_t ped_lo = nc->arg_count >= 1u ? nc->args[0] : 0u;
+                    const int32_t flag = nc->arg_count >= 3u ? static_cast<int32_t>(nc->args[2]) : -1;
+                    bool val = false;
+                    if (ped_lo == st->jason.lo) {
+                        if (flag == chaos_logic::kFlagOpenDoorArmIk) val = st->jason_door_ik;
+                        if (flag == chaos_logic::kFlagAllowEntryInterrupt) val = st->jason_entry_interrupt;
+                    } else if (ped_lo == st->lucia.lo) {
+                        if (flag == chaos_logic::kFlagOpenDoorArmIk) val = st->lucia_door_ik;
+                        if (flag == chaos_logic::kFlagAllowEntryInterrupt) val = st->lucia_entry_interrupt;
+                    }
+                    ret_bool(val);
+                    break;
+                }
+                case natives::hash::SET_PED_CONFIG_FLAG: {
+                    const uint64_t ped_lo = nc->arg_count >= 1u ? nc->args[0] : 0u;
+                    const int32_t flag = nc->arg_count >= 3u ? static_cast<int32_t>(nc->args[2]) : -1;
+                    const bool val = nc->arg_count >= 4u && nc->args[3] != 0u;
+                    if (ped_lo == st->jason.lo) {
+                        if (flag == chaos_logic::kFlagOpenDoorArmIk) st->jason_door_ik = val;
+                        if (flag == chaos_logic::kFlagAllowEntryInterrupt) st->jason_entry_interrupt = val;
+                    } else if (ped_lo == st->lucia.lo) {
+                        if (flag == chaos_logic::kFlagOpenDoorArmIk) st->lucia_door_ik = val;
+                        if (flag == chaos_logic::kFlagAllowEntryInterrupt) st->lucia_entry_interrupt = val;
+                    }
+                    break;
+                }
+                case natives::hash::HAS_PED_GOT_WEAPON:
+                case natives::hash::IS_PED_CARRYING_WEAPON:
+                    ret_bool(st->ambient_has_weapon);
+                    break;
+                case natives::hash::GET_CURRENT_PED_WEAPON_GUID:
+                    if (st->ambient_current_weapon != 0u && nc->arg_count >= 3u && nc->args[2] != 0u) {
+                        *reinterpret_cast<vise::NativeHandle*>(static_cast<uintptr_t>(nc->args[2])) =
+                            st->weapon_guid;
+                        ret_bool(true);
+                    } else {
+                        ret_bool(false);
+                    }
+                    break;
+                case natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED:
+                    ret_i32(7);
+                    break;
+                case natives::hash::INVENTORY_GUID_FROM_ITEM:
+                    if (st->ambient_has_weapon && nc->arg_count >= 5u && nc->args[4] != 0u) {
+                        *reinterpret_cast<vise::NativeHandle*>(static_cast<uintptr_t>(nc->args[4])) =
+                            st->weapon_guid;
+                        ret_bool(true);
+                    } else {
+                        ret_bool(false);
+                    }
+                    break;
+                case natives::hash::GET_CURRENT_AMMO_TYPE_FROM_GUID:
+                case natives::hash::GET_PED_AMMO_TYPE_FROM_WEAPON:
+                case natives::hash::GET_DEFAULT_AMMO_TYPE_FOR_WEAPON:
+                    ret_u32(st->ammo_type);
+                    break;
+                case natives::hash::GET_MAX_AMMO_BY_TYPE:
+                case natives::hash::GET_MAX_AMMO:
+                    if (nc->arg_count >= 3u && nc->args[2] != 0u) {
+                        *reinterpret_cast<int32_t*>(static_cast<uintptr_t>(nc->args[2])) = st->max_reserve;
+                    }
+                    ret_bool(true);
+                    break;
+                case natives::hash::GET_PED_AMMO_BY_TYPE:
+                    ret_i32(st->reserve_ammo);
+                    break;
+                case natives::hash::SET_PED_AMMO_BY_TYPE:
+                    // Async inventory transaction: commits on next tick via commit_pending_reserve().
+                    if (nc->arg_count >= 4u) {
+                        st->pending_reserve_ammo = static_cast<int32_t>(nc->args[3]);
+                    }
+                    break;
+                case natives::hash::GET_MAX_AMMO_IN_CLIP_BY_GUID:
+                case natives::hash::GET_MAX_AMMO_IN_CLIP:
+                    ret_i32(st->max_clip);
+                    break;
+                case natives::hash::GET_AMMO_IN_CLIP_BY_INVENTORY_UID:
+                    if (nc->arg_count >= 3u && nc->args[2] != 0u) {
+                        *reinterpret_cast<int32_t*>(static_cast<uintptr_t>(nc->args[2])) = st->clip_ammo;
+                    }
+                    ret_bool(true);
+                    break;
+                case natives::hash::SET_AMMO_IN_CLIP:
+                    if (nc->arg_count >= 4u) {
+                        const int32_t req = static_cast<int32_t>(nc->args[3]);
+                        st->clip_ammo = (st->reserve_ammo > 0) ? std::min(req, st->reserve_ammo) : 0;
+                    }
+                    ret_bool(true);
+                    break;
+                case natives::hash::SET_ALLOW_ANY_WEAPON_DROP:
+                    if (nc->arg_count >= 3u) st->allow_drop = (nc->args[2] != 0u);
+                    break;
+                case natives::hash::SET_PED_DROPS_WEAPONS_WHEN_DEAD:
+                    if (nc->arg_count >= 4u && static_cast<int32_t>(nc->args[2]) == 1) {
+                        st->block_drop_when_dead = (nc->args[3] != 0u);
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return VISE_OK;
+        }
+    };
+
+    MockHostState mock{};
+    mock.peds.set_one(mock.ambient.lo, mock.ambient.hi);
+
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &MockHostState::log_fn;
+    host.query_capability = &MockHostState::query_cap_fn;
+    host.invoke_native = &MockHostState::invoke_fn;
+
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto favs = tmp / L"vise_menu_chaos_fix_favs.json";
+    const auto cfg = tmp / L"vise_menu_chaos_fix_settings.json";
+    {
+        std::error_code ec;
+        std::filesystem::remove(favs, ec);
+        std::filesystem::remove(cfg, ec);
+    }
+    Trainer trainer{};
+    trainer.set_favorites_file_path(favs);
+    trainer.set_settings_file_path(cfg);
+    trainer.attach_host(&host);
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& row : page.rows) {
+            if (row.label == label) return &row;
+        }
+        return nullptr;
+    };
+    auto count_hash = [&](uint64_t hash) {
+        int n = 0;
+        for (const auto& call : mock.calls) n += (call.hash == hash) ? 1 : 0;
+        return n;
+    };
+    auto last_call = [&](uint64_t hash) -> const RecordedCall* {
+        for (auto it = mock.calls.rbegin(); it != mock.calls.rend(); ++it) {
+            if (it->hash == hash) return &(*it);
+        }
+        return nullptr;
+    };
+
+    constexpr uint64_t kBlankBulletsHash = 0x74A4D9418BADF123ULL;
+
+    const MenuPage page = trainer.build_page("world_chaos");
+    const MenuRow* longarm = find_row(page, "Long-Arm Interaction Bypass");
+    const MenuRow* weapons = find_row(page, "Random Ped Weapons");
+    const MenuRow* arm_nearby = find_row(page, "Arm All Nearby Peds");
+    CHECK(longarm && weapons && arm_nearby);
+
+    // 1. Bug 1: Long-Arm Interaction Bypass never calls 0x74A4D9418BADF123 and restores on Jason <-> Lucia swap.
+    longarm->on_toggle(true);
+    trainer.on_script_tick(0.016);
+    CHECK(count_hash(kBlankBulletsHash) == 0);
+    CHECK(mock.jason_door_ik == true);
+    CHECK(mock.jason_entry_interrupt == true);
+
+    // Swap character Jason -> Lucia while still holding a longarm: Jason must restore saved flags, Lucia gets bypass.
+    mock.active_ped = mock.lucia;
+    trainer.on_script_tick(0.016);
+    CHECK(count_hash(kBlankBulletsHash) == 0);
+    CHECK(mock.jason_door_ik == false);
+    CHECK(mock.jason_entry_interrupt == true);
+    CHECK(mock.lucia_door_ik == true);
+    CHECK(mock.lucia_entry_interrupt == true);
+
+    // Turn toggle OFF while on Lucia: Lucia restores her own original flags (true, false), still zero blank-bullet calls.
+    longarm->on_toggle(false);
+    trainer.on_script_tick(0.016);
+    CHECK(count_hash(kBlankBulletsHash) == 0);
+    CHECK(mock.lucia_door_ik == true);
+    CHECK(mock.lucia_entry_interrupt == false);
+
+    // 2. Bug 2A: Random Ped Weapons tops up 0-ammo ped across async reserve tx -> clip fill + suppresses drops.
+    mock.calls.clear();
+    mock.active_ped = mock.jason;
+    mock.ambient_has_weapon = true;
+    mock.ambient_current_weapon = 0u;
+    mock.reserve_ammo = 0;
+    mock.pending_reserve_ammo = 0;
+    mock.clip_ammo = 0;
+    mock.allow_drop = true;
+    mock.block_drop_when_dead = false;
+
+    weapons->on_toggle(true);
+    trainer.on_script_tick(0.016);
+    // Tick 1: weapon equipped, drop suppressed (both verified natives), reserve ammo requested (reason 0xE5191663).
+    CHECK(mock.ambient_current_weapon == chaos_logic::pick_weapon(mock.ambient.lo).key);
+    CHECK(!mock.allow_drop);
+    CHECK(mock.block_drop_when_dead);
+    const RecordedCall* drop_any = last_call(natives::hash::SET_ALLOW_ANY_WEAPON_DROP);
+    const RecordedCall* drop_dead = last_call(natives::hash::SET_PED_DROPS_WEAPONS_WHEN_DEAD);
+    const RecordedCall* set_ammo = last_call(natives::hash::SET_PED_AMMO_BY_TYPE);
+    CHECK(drop_any && drop_any->arg_count == 3u && drop_any->args[2] == 0u);
+    CHECK(drop_dead && drop_dead->arg_count == 4u && drop_dead->args[2] == 1u && drop_dead->args[3] == 1u);
+    CHECK(set_ammo && set_ammo->arg_count == 5u && set_ammo->args[2] == mock.ammo_type &&
+          static_cast<int32_t>(set_ammo->args[3]) == mock.max_reserve &&
+          static_cast<uint32_t>(set_ammo->args[4]) == 0xE5191663u);
+    // Reserve has not committed yet, so TouchAmmoPending remains active and clip isn't loaded yet.
+    CHECK(mock.clip_ammo == 0);
+    CHECK(TrainerTestAccess::chaos_runtime(trainer).any_touch(chaos_logic::TouchAmmoPending));
+
+    // Tick 2: async reserve transaction commits -> drain loads clip via SET_AMMO_IN_CLIP and clears TouchAmmoPending.
+    mock.commit_pending_reserve();
+    trainer.on_script_tick(0.016);
+    CHECK(mock.reserve_ammo == mock.max_reserve);
+    CHECK(mock.clip_ammo == mock.max_clip);
+    CHECK(!TrainerTestAccess::chaos_runtime(trainer).any_touch(chaos_logic::TouchAmmoPending));
+    CHECK(count_hash(natives::hash::SET_PED_AMMO_BY_TYPE) == 1);
+    CHECK(count_hash(natives::hash::SET_AMMO_IN_CLIP) == 1);
+    CHECK(count_hash(natives::hash::GET_PED_NEARBY_PEDS) == 1);
+
+    // Toggle OFF: restores drop flags (allow_drop=true, block_drop_when_dead=false).
+    weapons->on_toggle(false);
+    trainer.on_script_tick(0.016);
+    CHECK(mock.allow_drop);
+    CHECK(!mock.block_drop_when_dead);
+
+    // 3. Bug 2B: Delayed async weapon delivery (TouchAmmoPending waits until HAS_PED_GOT_WEAPON flips true).
+    mock.calls.clear();
+    mock.ambient_has_weapon = false;
+    mock.ambient_current_weapon = 0u;
+    mock.reserve_ammo = 0;
+    mock.pending_reserve_ammo = 0;
+    mock.clip_ammo = 0;
+    mock.allow_drop = true;
+    mock.block_drop_when_dead = false;
+
+    const uint32_t expected_weapon = chaos_logic::pick_weapon(mock.ambient.lo).key;
+    arm_nearby->on_toggle(true);
+    trainer.on_script_tick(0.016); // Offline submit_give_item_task returns false; seed pending async grant directly.
+    {
+        auto& rt = TrainerTestAccess::chaos_runtime(trainer);
+        CHECK(rt.note(mock.ambient.lo, mock.ambient.hi, chaos_logic::TouchArmed));
+        CHECK(rt.arm_ammo_pending(mock.ambient.lo, mock.ambient.hi, expected_weapon));
+        rt.arm_armed = true;
+    }
+    // Tick while weapon has not arrived yet: must NOT equip or request ammo prematurely.
+    trainer.on_script_tick(0.016);
+    CHECK(mock.ambient_current_weapon == 0u);
+    CHECK(count_hash(natives::hash::SET_PED_AMMO_BY_TYPE) == 0);
+    CHECK(TrainerTestAccess::chaos_runtime(trainer).any_touch(chaos_logic::TouchAmmoPending));
+
+    // Async weapon arrives: next tick equips, suppresses drops, and requests reserve ammo.
+    mock.ambient_has_weapon = true;
+    trainer.on_script_tick(0.016);
+    CHECK(mock.ambient_current_weapon == expected_weapon);
+    CHECK(!mock.allow_drop && mock.block_drop_when_dead);
+    CHECK(count_hash(natives::hash::SET_PED_AMMO_BY_TYPE) == 1);
+    CHECK(TrainerTestAccess::chaos_runtime(trainer).any_touch(chaos_logic::TouchAmmoPending));
+
+    // Reserve commits: next tick fills clip and finishes TouchAmmoPending.
+    mock.commit_pending_reserve();
+    trainer.on_script_tick(0.016);
+    CHECK(mock.clip_ammo == mock.max_clip);
+    CHECK(!TrainerTestAccess::chaos_runtime(trainer).any_touch(chaos_logic::TouchAmmoPending));
+
+    // Toggle Arm All Nearby Peds OFF: restores drop flags and removes granted weapon.
+    arm_nearby->on_toggle(false);
+    trainer.on_script_tick(0.016);
+    CHECK(mock.allow_drop && !mock.block_drop_when_dead);
+    CHECK(count_hash(natives::hash::REMOVE_PED_ALL_WEAPONS) == 1);
+    CHECK(count_hash(kBlankBulletsHash) == 0);
 }
 
 void test_npc_spawner_lifecycle_and_safety() {
@@ -17680,6 +18226,7 @@ int main() {
     test_pause_without_script_ticks();
     test_pause_quit_row_registration_and_toggle();
     test_world_chaos_menu();
+    test_world_chaos_longarm_and_ammo_fixes();
     test_npc_spawner_lifecycle_and_safety();
     test_vehicle_standout_and_live_presets_454();
     test_dynamic_ext_binds_and_control_pipe_e2e();

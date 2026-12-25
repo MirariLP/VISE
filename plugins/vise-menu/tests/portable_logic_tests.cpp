@@ -3114,13 +3114,80 @@ void test_vehicle_handling_and_stance() {
     CHECK(std::fabs(left_c.m[2] + right_c.m[2]) < 1e-5f); // mirrored X-Z cross terms
     CHECK(wheel_basis_approx_equal(compute_camber_basis(stock_b, true, 0.0f), stock_b));
 
-    // 3. Brake assist math.
+    // 3. Additive cheat power bonus, reverse-suspend hysteresis, and signed-speed brake assist math.
+    {
+        // Stock and non-double-stacking top-speed/power combinations.
+        CHECK(std::fabs(compute_cheat_power_bonus(1.00f, 0.0f) - 0.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(1.50f, 50.0f) - 0.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(2.00f, 100.0f) - 0.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(2.50f, 100.0f) - 0.5f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(3.00f, 100.0f) - 1.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(3.50f, 100.0f) - 1.5f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(5.00f, 100.0f) - 3.0f) < 1e-5f);
+        // Pure power multiplier without top-speed boost.
+        CHECK(std::fabs(compute_cheat_power_bonus(2.00f, 0.0f) - 1.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(5.00f, 0.0f) - 4.0f) < 1e-5f);
+        // Stock power with positive top-speed boost does not undercut gearing compensation.
+        CHECK(std::fabs(compute_cheat_power_bonus(1.00f, 50.0f) - 0.0f) < 1e-5f);
+        // Sub-1.0x power reduction can offset positive top-speed torque bonus.
+        CHECK(std::fabs(compute_cheat_power_bonus(0.50f, 0.0f) - (-0.50f)) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(0.50f, 100.0f) - (-0.99f)) < 1e-5f);
+        // Non-finite and out-of-range inputs are sanitized cleanly.
+        const float nan_f = std::numeric_limits<float>::quiet_NaN();
+        const float inf_f = std::numeric_limits<float>::infinity();
+        CHECK(std::fabs(compute_cheat_power_bonus(nan_f, nan_f) - 0.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(inf_f, inf_f) - 0.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(-inf_f, -inf_f) - 0.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(99.0f, 500.0f) - 3.0f) < 1e-5f);
+        CHECK(std::fabs(compute_cheat_power_bonus(0.10f, -200.0f) - (-0.50f)) < 1e-5f);
+
+        // Reverse-handling suspend hysteresis.
+        bool susp = false;
+        susp = step_reverse_handling_suspend(susp, 0.0f, 0.0f, 0.0f);   // parked idle
+        CHECK(!susp);
+        susp = step_reverse_handling_suspend(susp, 18.0f, 0.8f, 0.0f);  // forward driving
+        CHECK(!susp);
+        susp = step_reverse_handling_suspend(susp, 15.0f, 0.0f, 1.0f);  // hard braking at high forward speed
+        CHECK(!susp);
+        susp = step_reverse_handling_suspend(susp, 15.0f, -1.0f, 0.0f); // pad negative throttle while fast forward
+        CHECK(!susp);
+        susp = step_reverse_handling_suspend(susp, 0.2f, 0.0f, 0.8f);   // stopped & holding brake/reverse -> suspend
+        CHECK(susp);
+        susp = step_reverse_handling_suspend(susp, -5.0f, -1.0f, 1.0f); // actively reversing -> stay suspended
+        CHECK(susp);
+        susp = step_reverse_handling_suspend(susp, -2.5f, 0.0f, 0.0f);  // coasting backward, brake released -> stay suspended
+        CHECK(susp);
+        susp = step_reverse_handling_suspend(susp, 0.0f, 0.0f, 0.0f);   // dead stop hysteresis -> stay suspended
+        CHECK(susp);
+        susp = step_reverse_handling_suspend(susp, 0.1f, 0.5f, 0.0f);   // accelerating forward -> resume
+        CHECK(!susp);
+        // Rolling backward without pedal also suspends; rolling forward > 0.75 m/s resumes.
+        CHECK(step_reverse_handling_suspend(false, -0.4f, 0.0f, 0.0f));
+        CHECK(!step_reverse_handling_suspend(true, 1.0f, 0.0f, 0.0f));
+        // Non-finite inputs are sanitized to 0.0f cleanly.
+        CHECK(!step_reverse_handling_suspend(false, nan_f, inf_f, -inf_f));
+        CHECK(step_reverse_handling_suspend(true, nan_f, nan_f, nan_f));
+    }
+
+    // 3b. Brake assist math (signed forward speed; never engages while stationary or reversing).
     const BrakeAssistOutput idle_b = compute_brake_assist(0.0f, 0.0f, 20.0f, 2.0f, 0.0f, 0.016);
     CHECK(!idle_b.active && idle_b.speed_scale_factor == 1.0f);
+    const BrakeAssistOutput fwd_b = compute_brake_assist(0.8f, 0.0f, 12.0f, 2.0f, 0.0f, 0.016);
+    CHECK(fwd_b.active && !fwd_b.pulse_handbrake && fwd_b.brake_native_amount > 1.0f && fwd_b.speed_scale_factor < 1.0f);
     const BrakeAssistOutput rear_drift_b = compute_brake_assist(0.0f, -0.8f, 22.0f, 1.8f, -0.6f, 0.016);
     CHECK(rear_drift_b.active && rear_drift_b.pulse_handbrake && rear_drift_b.speed_scale_factor < 1.0f);
     const BrakeAssistOutput front_stop_b = compute_brake_assist(1.0f, 0.0f, 25.0f, 2.5f, 0.5f, 0.016);
     CHECK(front_stop_b.active && !front_stop_b.pulse_handbrake && front_stop_b.brake_native_amount > 2.0f);
+    // Zero and negative (reversing) speeds must NEVER engage brake assist even with max strength & rear bias.
+    const BrakeAssistOutput zero_spd_b = compute_brake_assist(1.0f, -1.0f, 0.0f, 3.0f, -1.0f, 0.016);
+    CHECK(!zero_spd_b.active && !zero_spd_b.pulse_handbrake && zero_spd_b.speed_scale_factor == 1.0f);
+    const BrakeAssistOutput rev_slow_b = compute_brake_assist(1.0f, -1.0f, -3.0f, 3.0f, -1.0f, 0.016);
+    CHECK(!rev_slow_b.active && !rev_slow_b.pulse_handbrake && rev_slow_b.speed_scale_factor == 1.0f);
+    const BrakeAssistOutput rev_fast_b = compute_brake_assist(1.0f, -1.0f, -15.0f, 3.0f, -1.0f, 0.016);
+    CHECK(!rev_fast_b.active && !rev_fast_b.pulse_handbrake && rev_fast_b.speed_scale_factor == 1.0f);
+    const BrakeAssistOutput nan_spd_b = compute_brake_assist(
+        1.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(), 3.0f, -1.0f, 0.016);
+    CHECK(!nan_spd_b.active);
 
     // 4. Full VehicleStanceController bind -> apply -> no-op -> update -> external refusal -> restore-to-stock.
     FakeStanceHarness harness{};
@@ -3193,6 +3260,7 @@ void test_vehicle_handling_and_stance() {
         CHECK(eff_25x.active && !eff_25x.has_stance && !eff_25x.has_brake_assist);
         CHECK(std::fabs(eff_25x.power_mult - 2.5f) < 1e-4f);
         CHECK(std::fabs(eff_25x.top_speed_boost_pct - 100.0f) < 1e-3f);
+        CHECK(std::fabs(eff_25x.cheat_power_bonus - 0.5f) < 1e-4f);
         CHECK(tracker.needs_base_apply(veh_a, eff_25x));
         tracker.record_base_applied(veh_a, eff_25x);
 
@@ -3204,6 +3272,32 @@ void test_vehicle_handling_and_stance() {
         }
         CHECK(steady_base_applies == 0);
         CHECK(steady_stance_applies == 0);
+
+        // Reverse-suspend transition fires ONCE on enter, 0 in steady reverse,
+        // ONCE on exit, and 0 in steady forward.
+        CHECK(tracker.needs_base_apply(veh_a, eff_25x, false, true));
+        tracker.record_base_applied(veh_a, eff_25x, true);
+        CHECK(tracker.reverse_suspended);
+        CHECK(std::fabs(tracker.applied_cheat_power_bonus - 0.0f) < 1e-5f);
+        CHECK(std::fabs(tracker.applied_top_speed_pct - 0.0f) < 1e-5f);
+
+        int steady_reverse_applies = 0;
+        for (int i = 0; i < 120; ++i) {
+            if (tracker.needs_base_apply(veh_a, eff_25x, false, true)) ++steady_reverse_applies;
+        }
+        CHECK(steady_reverse_applies == 0);
+
+        CHECK(tracker.needs_base_apply(veh_a, eff_25x, false, false));
+        tracker.record_base_applied(veh_a, eff_25x, false);
+        CHECK(!tracker.reverse_suspended);
+        CHECK(std::fabs(tracker.applied_cheat_power_bonus - 0.5f) < 1e-4f);
+        CHECK(std::fabs(tracker.applied_top_speed_pct - 100.0f) < 1e-3f);
+
+        int steady_forward_after_rev = 0;
+        for (int i = 0; i < 120; ++i) {
+            if (tracker.needs_base_apply(veh_a, eff_25x, false, false)) ++steady_forward_after_rev;
+        }
+        CHECK(steady_forward_after_rev == 0);
 
         // Changing multiplier or drift mode re-triggers base apply once.
         const EffectiveVehicleHandling eff_35x =
