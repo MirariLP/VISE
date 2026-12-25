@@ -1,5 +1,5 @@
 -- VISE Luau Standard Library Type Definitions (`sdk/luau/vise_stdlib.d.luau`)
--- Typed interfaces for VISE's 22 flagship `scripts/lib/` modules (luau-lsp definition file).
+-- Typed interfaces for VISE's 24 flagship `scripts/lib/` modules (luau-lsp definition file).
 --
 -- VS Code setup (.vscode/settings.json):
 --   "luau-lsp.types.definitionFiles": [
@@ -1006,6 +1006,65 @@ type ViseTestModule = {
     test: (name: string, fn: () -> ()) -> (),
 }
 
+-- ============================================================================
+-- 23. scripts/lib/pose_helpers.luau
+-- ============================================================================
+
+type PoseVec3 = {
+    x: number?,
+    y: number?,
+    z: number?,
+    [number]: number,
+}
+
+type PoseBoneSpec = {
+    rot: PoseVec3?,
+    offset: PoseVec3?,
+    scale: PoseVec3?,
+    blend: number?,
+}
+
+type PoseHelpersModule = {
+    hooks: { [string]: any },
+    available: () -> boolean,
+    set_rotation: (ped: string, bone_index: number, rx_deg: number, ry_deg: number, rz_deg: number, blend: number?) -> boolean,
+    set_offset: (ped: string, bone_index: number, ox: number, oy: number, oz: number, blend: number?) -> boolean,
+    set_scale: (ped: string, bone_index: number, sx: number, sy: number, sz: number, blend: number?) -> boolean,
+    clear: (ped: string, bone_index: number) -> boolean,
+    clear_all: (ped: string) -> boolean,
+    override_count: (ped: string) -> number,
+    bone_count: (ped: string) -> number,
+    apply_table: (ped: string, overrides: { [number]: PoseBoneSpec }) -> (boolean, number),
+}
+
+-- ============================================================================
+-- 24. scripts/lib/weapon_helpers.luau
+-- ============================================================================
+
+type WeaponFieldHashes = {
+    GROUP_HASH: number,
+    CARRY_CLASS: number,
+    INFINITE_AMMO_FLAG: number,
+    WEAPON_FLAGS: number,
+    SUBLETHAL: number,
+    DEFAULT_AMMO: number,
+    AMMO_SLOT_COUNT: number,
+}
+
+type WeaponHelpersModule = {
+    FIELDS: WeaponFieldHashes,
+    CARRY_CLASS: { CLASS_1: number, SHORTARM: number, LONGARM: number },
+    hooks: { [string]: any },
+    available: () -> boolean,
+    count: () -> number,
+    hash_at: (index: number) -> number,
+    list: () -> { number },
+    get_u32: (weapon_or_hash: string | number, field_or_hash: string | number) -> number?,
+    set_u32: (weapon_or_hash: string | number, field_or_hash: string | number, value: number) -> boolean,
+    reset: (weapon_or_hash: string | number, field_or_hash: string | number) -> boolean,
+    reset_all: (weapon_or_hash: (string | number)?) -> boolean,
+}
+
 -- Registry mapping canonical `require("<name>")` module names to their typed interfaces.
 type ViseStdlibModules = {
     vise_helpers: ViseHelpersModule,
@@ -1030,4 +1089,6 @@ type ViseStdlibModules = {
     entity_meta: EntityMetaModule,
     anim_graph: AnimGraphModule,
     vise_test: ViseTestModule,
+    pose_helpers: PoseHelpersModule,
+    weapon_helpers: WeaponHelpersModule,
 }

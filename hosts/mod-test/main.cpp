@@ -21,6 +21,7 @@
 #include <vise/outfit_collections.hpp>
 #include <vise/outfit_items.hpp>
 #include <vise/ped_spawn.hpp>
+#include <vise/pose_weapon_natives.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
 #include <vise/timecycle_vars.hpp>
@@ -517,6 +518,19 @@ constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
     {vise::core::pool_snapshot_at_hash, vise::core::pool_snapshot_at_name},
     {vise::core::pool_find_nearest_hash, vise::core::pool_find_nearest_name},
     {vise::core::pool_count_in_radius_hash, vise::core::pool_count_in_radius_name},
+    {vise::core::ped_bone_set_rotation_hash, vise::core::ped_bone_set_rotation_name},
+    {vise::core::ped_bone_set_offset_hash, vise::core::ped_bone_set_offset_name},
+    {vise::core::ped_bone_set_scale_hash, vise::core::ped_bone_set_scale_name},
+    {vise::core::ped_bone_clear_hash, vise::core::ped_bone_clear_name},
+    {vise::core::ped_bone_clear_all_hash, vise::core::ped_bone_clear_all_name},
+    {vise::core::ped_bone_override_count_hash, vise::core::ped_bone_override_count_name},
+    {vise::core::ped_bone_count_hash, vise::core::ped_bone_count_name},
+    {vise::core::weapon_info_count_hash, vise::core::weapon_info_count_name},
+    {vise::core::weapon_info_hash_at_hash, vise::core::weapon_info_hash_at_name},
+    {vise::core::weapon_info_get_u32_hash, vise::core::weapon_info_get_u32_name},
+    {vise::core::weapon_info_set_u32_hash, vise::core::weapon_info_set_u32_name},
+    {vise::core::weapon_info_reset_hash, vise::core::weapon_info_reset_name},
+    {vise::core::weapon_info_reset_all_hash, vise::core::weapon_info_reset_all_name},
     {vise::story::flow_run_hash, "VISE::_FLOW_RUN"},
     {vise::story::mission_active_hash, "VISE::_IS_MISSION_ACTIVE"},
     {vise::story::flow_status_hash, "VISE::_FLOW_STATUS"},
