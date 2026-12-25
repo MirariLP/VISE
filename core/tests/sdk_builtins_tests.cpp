@@ -2,6 +2,7 @@
 
 #include <vise/cash.hpp>
 #include <vise/clothing_inventory.hpp>
+#include <vise/entity_pools.hpp>
 #include <vise/frag_breaking.hpp>
 #include <vise/gps_route.hpp>
 #include <vise/hud_hint.hpp>
@@ -185,12 +186,19 @@ static_assert(vise::weapon::info_set_u32_hash == vise::core::weapon_info_set_u32
 static_assert(vise::weapon::info_reset_hash == vise::core::weapon_info_reset_hash);
 static_assert(vise::weapon::info_reset_all_hash == vise::core::weapon_info_reset_all_hash);
 
+static_assert(vise::pools::get_capacity_hash == vise::core::pool_get_capacity_hash);
+static_assert(vise::pools::get_count_hash == vise::core::pool_get_count_hash);
+static_assert(vise::pools::snapshot_hash == vise::core::pool_snapshot_hash);
+static_assert(vise::pools::snapshot_at_hash == vise::core::pool_snapshot_at_hash);
+static_assert(vise::pools::find_nearest_hash == vise::core::pool_find_nearest_hash);
+static_assert(vise::pools::count_in_radius_hash == vise::core::pool_count_in_radius_hash);
+
 struct BuiltinSpec {
     const char* name;
     uint64_t hash;
 };
 
-constexpr std::array<BuiltinSpec, 126> kAllBuiltins{{
+constexpr std::array<BuiltinSpec, 132> kAllBuiltins{{
     // vise::subtitle (2)
     {"VISE::_SHOW_SUBTITLE", vise::subtitle::show_native_hash},
     {"VISE::_CLEAR_SUBTITLE", vise::subtitle::clear_native_hash},
@@ -334,6 +342,13 @@ constexpr std::array<BuiltinSpec, 126> kAllBuiltins{{
     {"VISE::_WEAPON_INFO_SET_U32", vise::weapon::info_set_u32_hash},
     {"VISE::_WEAPON_INFO_RESET", vise::weapon::info_reset_hash},
     {"VISE::_WEAPON_INFO_RESET_ALL", vise::weapon::info_reset_all_hash},
+    // vise::pools (6)
+    {"VISE::_POOL_GET_CAPACITY", vise::pools::get_capacity_hash},
+    {"VISE::_POOL_GET_COUNT", vise::pools::get_count_hash},
+    {"VISE::_POOL_SNAPSHOT", vise::pools::snapshot_hash},
+    {"VISE::_POOL_SNAPSHOT_AT", vise::pools::snapshot_at_hash},
+    {"VISE::_POOL_FIND_NEAREST", vise::pools::find_nearest_hash},
+    {"VISE::_POOL_COUNT_IN_RADIUS", vise::pools::count_in_radius_hash},
 }};
 
 struct MockState {
@@ -808,6 +823,26 @@ vise_status_t mock_dispatch(void* user, vise::core::NativeCallContext& ctx) noex
         CHECK(ctx.arg_count == 3u && ctx.arg_u64(0) == 0xAABBCCDDu && ctx.arg_i32(1) == 1 &&
               ctx.arg_i32(2) == 2);
         ctx.set_return_u64(0x55667788u);
+    } else if constexpr (Hash == vise::pools::get_capacity_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 0);
+        ctx.set_return_i32(512);
+    } else if constexpr (Hash == vise::pools::get_count_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 1);
+        ctx.set_return_i32(27);
+    } else if constexpr (Hash == vise::pools::snapshot_hash) {
+        CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 2);
+        ctx.set_return_i32(14);
+    } else if constexpr (Hash == vise::pools::snapshot_at_hash) {
+        CHECK(ctx.arg_count == 2u && ctx.arg_i32(0) == 2 && ctx.arg_i32(1) == 3);
+        ctx.set_return_u64(0xFACEB00C00000001ull, 0u);
+        ctx.set_return_u64(0x0000000000000007ull, 1u);
+    } else if constexpr (Hash == vise::pools::find_nearest_hash) {
+        CHECK(ctx.arg_count == 7u && ctx.arg_i32(0) == 0 && approx_eq(ctx.arg_f32(4), 50.0f));
+        ctx.set_return_u64(0xFACEB00C00000002ull, 0u);
+        ctx.set_return_u64(0x0000000000000008ull, 1u);
+    } else if constexpr (Hash == vise::pools::count_in_radius_hash) {
+        CHECK(ctx.arg_count == 5u && ctx.arg_i32(0) == 1 && approx_eq(ctx.arg_f32(4), 25.0f));
+        ctx.set_return_i32(4);
     }
 
     return VISE_OK;
@@ -1093,6 +1128,20 @@ void run_wrapper_checks(vise::Host host)
           true);
     CHECK(vise::weapon::info_reset(host, 0x1B06D571u, vise::core::weapon_field_carry_class) == true);
     CHECK(vise::weapon::info_reset_all(host, 0u) == true);
+
+    // 18. vise::pools (6)
+    CHECK(vise::pools::get_capacity(host, vise::pools::Kind::ped) == 512);
+    CHECK(vise::pools::get_count(host, vise::pools::Kind::vehicle) == 27);
+    CHECK(vise::pools::snapshot(host, vise::pools::Kind::object) == 14);
+    {
+        const auto h = vise::pools::snapshot_at(host, vise::pools::Kind::object, 3);
+        CHECK(h.has_value() && h->lo == 0xFACEB00C00000001ull && h->hi == 0x7ull);
+    }
+    {
+        const auto h = vise::pools::find_nearest(host, vise::pools::Kind::ped, pos, 50.0f, ped);
+        CHECK(h.has_value() && h->lo == 0xFACEB00C00000002ull && h->hi == 0x8ull);
+    }
+    CHECK(vise::pools::count_in_radius(host, vise::pools::Kind::vehicle, pos, 25.0f) == 4);
 }
 
 struct TestPluginContext {

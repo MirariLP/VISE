@@ -1999,3 +1999,128 @@ inline constexpr uint64_t info_reset_all_hash = 0x5649534557495241ull; // "VISEW
 }
 
 } // namespace vise::weapon
+
+namespace vise::pools {
+
+inline constexpr uint64_t get_capacity_hash = 0x56495345504C4350ull;    // "VISEPLCP"
+inline constexpr uint64_t get_count_hash = 0x56495345504C4354ull;       // "VISEPLCT"
+inline constexpr uint64_t snapshot_hash = 0x56495345504C534Eull;        // "VISEPLSN"
+inline constexpr uint64_t snapshot_at_hash = 0x56495345504C5341ull;     // "VISEPLSA"
+inline constexpr uint64_t find_nearest_hash = 0x56495345504C464Eull;    // "VISEPLFN"
+inline constexpr uint64_t count_in_radius_hash = 0x56495345504C4352ull; // "VISEPLCR"
+
+enum class Kind : int32_t {
+    ped = 0,
+    vehicle = 1,
+    object = 2,
+};
+
+// VISE::_POOL_GET_CAPACITY(kind) -> i32 slot capacity (0 on invalid/unready pool).
+[[nodiscard]] inline std::optional<int32_t> get_capacity(vise::Host host, int32_t kind) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(kind))
+        return std::nullopt;
+    if (host.invoke_native(get_capacity_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+[[nodiscard]] inline std::optional<int32_t> get_capacity(vise::Host host, Kind kind) noexcept
+{
+    return get_capacity(host, static_cast<int32_t>(kind));
+}
+
+// VISE::_POOL_GET_COUNT(kind) -> i32 count of live valid entities in pool.
+[[nodiscard]] inline std::optional<int32_t> get_count(vise::Host host, int32_t kind) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(kind))
+        return std::nullopt;
+    if (host.invoke_native(get_count_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+[[nodiscard]] inline std::optional<int32_t> get_count(vise::Host host, Kind kind) noexcept
+{
+    return get_count(host, static_cast<int32_t>(kind));
+}
+
+// VISE::_POOL_SNAPSHOT(kind) -> i32 count captured in the thread-local snapshot.
+[[nodiscard]] inline std::optional<int32_t> snapshot(vise::Host host, int32_t kind) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(kind))
+        return std::nullopt;
+    if (host.invoke_native(snapshot_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+[[nodiscard]] inline std::optional<int32_t> snapshot(vise::Host host, Kind kind) noexcept
+{
+    return snapshot(host, static_cast<int32_t>(kind));
+}
+
+// VISE::_POOL_SNAPSHOT_AT(kind, index) -> 16-byte entity handle (invalid/zero if out of range).
+[[nodiscard]] inline std::optional<vise::NativeHandle>
+snapshot_at(vise::Host host, int32_t kind, int32_t index) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(kind) || !call.push_i32(index))
+        return std::nullopt;
+    if (host.invoke_native(snapshot_at_hash, call) != VISE_OK || call.ctx.return_count < 2u)
+        return std::nullopt;
+    return call.return_handle(0u);
+}
+
+[[nodiscard]] inline std::optional<vise::NativeHandle>
+snapshot_at(vise::Host host, Kind kind, int32_t index) noexcept
+{
+    return snapshot_at(host, static_cast<int32_t>(kind), index);
+}
+
+// VISE::_POOL_FIND_NEAREST(kind, x, y, z, max_radius, exclude) -> 16-byte entity handle.
+[[nodiscard]] inline std::optional<vise::NativeHandle>
+find_nearest(vise::Host host, int32_t kind, vise::Vec3 position, float max_radius,
+             vise::NativeHandle exclude = {}) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(kind) || !call.push_f32(position.x) || !call.push_f32(position.y) ||
+        !call.push_f32(position.z) || !call.push_f32(max_radius) || !call.push_handle(exclude)) {
+        return std::nullopt;
+    }
+    if (host.invoke_native(find_nearest_hash, call) != VISE_OK || call.ctx.return_count < 2u)
+        return std::nullopt;
+    return call.return_handle(0u);
+}
+
+[[nodiscard]] inline std::optional<vise::NativeHandle>
+find_nearest(vise::Host host, Kind kind, vise::Vec3 position, float max_radius,
+             vise::NativeHandle exclude = {}) noexcept
+{
+    return find_nearest(host, static_cast<int32_t>(kind), position, max_radius, exclude);
+}
+
+// VISE::_POOL_COUNT_IN_RADIUS(kind, x, y, z, radius) -> i32 count of live valid entities in sphere.
+[[nodiscard]] inline std::optional<int32_t>
+count_in_radius(vise::Host host, int32_t kind, vise::Vec3 position, float radius) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_i32(kind) || !call.push_f32(position.x) || !call.push_f32(position.y) ||
+        !call.push_f32(position.z) || !call.push_f32(radius)) {
+        return std::nullopt;
+    }
+    if (host.invoke_native(count_in_radius_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_i32();
+}
+
+[[nodiscard]] inline std::optional<int32_t>
+count_in_radius(vise::Host host, Kind kind, vise::Vec3 position, float radius) noexcept
+{
+    return count_in_radius(host, static_cast<int32_t>(kind), position, radius);
+}
+
+} // namespace vise::pools

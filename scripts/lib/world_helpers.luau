@@ -11,7 +11,12 @@
 --   * Native-calling helpers (`get_clock`, `set_clock`, `pause_clock`,
 --     `is_clock_paused`, `set_weather`, `transition_weather`, `reset_weather`,
 --     `trigger_lightning`, `set_ocean_beaufort`, `reset_ocean_beaufort`,
---     `set_time_scale`, `reset_time_scale`) MUST only be called inside `vise.on_tick`.
+--     `set_time_scale`, `reset_time_scale`, `pool_available`,
+--     `get_pool_entities`, `get_all_peds`, `get_all_vehicles`, `get_all_objects`,
+--     `get_nearest_entity`, `get_nearest_ped`, `get_nearest_vehicle`,
+--     `get_nearest_object`, `count_entities_in_radius`, `count_peds_in_radius`,
+--     `count_vehicles_in_radius`, `count_objects_in_radius`, `pool_stats`) MUST
+--     only be called inside `vise.on_tick`.
 
 local WorldHelpers = {}
 
@@ -44,6 +49,24 @@ WorldHelpers.MAX_BEAUFORT = 12
 WorldHelpers.MIN_TIME_SCALE = 0.05
 WorldHelpers.MAX_TIME_SCALE = 1.0
 WorldHelpers.DEFAULT_TIME_SCALE = 1.0
+
+WorldHelpers.POOL_PED = 0
+WorldHelpers.POOL_VEHICLE = 1
+WorldHelpers.POOL_OBJECT = 2
+
+local ZERO_HANDLE = string.rep("\0", 16)
+
+export type PoolStat = {
+    capacity: number,
+    count: number,
+}
+
+export type PoolStats = {
+    available: boolean,
+    peds: PoolStat,
+    vehicles: PoolStat,
+    objects: PoolStat,
+}
 
 export type WeatherPreset = {
     key: string,
@@ -469,7 +492,234 @@ function WorldHelpers.reset_time_scale(): boolean
 end
 
 -- ---------------------------------------------------------------------------
--- 6. Cleanup & unload restoration helpers
+-- 6. Entity pool introspection & nearby enumeration (call ONLY inside vise.on_tick)
+-- ---------------------------------------------------------------------------
+
+local function is_valid_handle(h: any): boolean
+    if type(h) ~= "string" or #h ~= 16 or h == ZERO_HANDLE then
+        return false
+    end
+    if type(vise) == "table" and type(vise.native) == "table" and type(vise.native.handle_valid) == "function" then
+        local ok, valid = pcall(vise.native.handle_valid, h)
+        if ok then
+            return valid == true
+        end
+    end
+    return true
+end
+
+local function extract_vec3(pos: any): (boolean, number, number, number)
+    if type(pos) ~= "table" then
+        return false, 0, 0, 0
+    end
+    local x = pos.x
+    if x == nil then
+        x = pos[1]
+    end
+    local y = pos.y
+    if y == nil then
+        y = pos[2]
+    end
+    local z = pos.z
+    if z == nil then
+        z = pos[3]
+    end
+    if type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then
+        return false, 0, 0, 0
+    end
+    if x ~= x or y ~= y or z ~= z then
+        return false, 0, 0, 0
+    end
+    return true, x, y, z
+end
+
+local function has_pool_native(name: string): boolean
+    if type(vise) ~= "table" or type(vise.native) ~= "table" then
+        return false
+    end
+    if type(vise.native.available) ~= "function" or not vise.native.available() then
+        return false
+    end
+    if type(vise.native.resolve) == "function" then
+        local ok, resolved = pcall(vise.native.resolve, name)
+        if not ok or resolved == nil then
+            return false
+        end
+    end
+    return true
+end
+
+-- Returns true when the host exposes VISE's guarded 1.0.2.1 entity pool natives.
+function WorldHelpers.pool_available(): boolean
+    return has_pool_native("VISE::_POOL_SNAPSHOT")
+end
+
+-- Captures a thread-local snapshot of live entity handles for `kind` (POOL_PED=0,
+-- POOL_VEHICLE=1, POOL_OBJECT=2) and returns them as an array of 16-byte handles.
+-- Returns an empty table gracefully when pool natives are unavailable.
+function WorldHelpers.get_pool_entities(kind: number, max_count: number?): { string }
+    local out: { string } = {}
+    if not has_pool_native("VISE::_POOL_SNAPSHOT") or not has_pool_native("VISE::_POOL_SNAPSHOT_AT") then
+        return out
+    end
+    local ok_snap, count = pcall(vise.native.call, "VISE::_POOL_SNAPSHOT", "i32->i32", kind)
+    if not ok_snap or type(count) ~= "number" or count <= 0 then
+        return out
+    end
+    local limit = math.floor(count)
+    if type(max_count) == "number" and max_count == max_count and max_count >= 0 then
+        limit = math.min(limit, math.floor(max_count))
+    end
+    for i = 0, limit - 1 do
+        local ok_at, handle = pcall(vise.native.call, "VISE::_POOL_SNAPSHOT_AT", "i32,i32->h", kind, i)
+        if ok_at and is_valid_handle(handle) then
+            table.insert(out, handle :: string)
+        end
+    end
+    return out
+end
+
+-- Returns all live valid ped handles from the 1.0.2.1 ped pool.
+function WorldHelpers.get_all_peds(max_count: number?): { string }
+    return WorldHelpers.get_pool_entities(WorldHelpers.POOL_PED, max_count)
+end
+
+-- Returns all live valid vehicle handles from the 1.0.2.1 vehicle pool.
+function WorldHelpers.get_all_vehicles(max_count: number?): { string }
+    return WorldHelpers.get_pool_entities(WorldHelpers.POOL_VEHICLE, max_count)
+end
+
+-- Returns all live valid object handles from the 1.0.2.1 object pool.
+function WorldHelpers.get_all_objects(max_count: number?): { string }
+    return WorldHelpers.get_pool_entities(WorldHelpers.POOL_OBJECT, max_count)
+end
+
+-- Finds the nearest valid entity of `kind` within `radius` meters of `pos`,
+-- optionally skipping `exclude`. Returns nil when none is found or natives are unavailable.
+function WorldHelpers.get_nearest_entity(
+    kind: number,
+    pos: any,
+    radius: number?,
+    exclude: string?
+): string?
+    if not has_pool_native("VISE::_POOL_FIND_NEAREST") then
+        return nil
+    end
+    local ok_pos, x, y, z = extract_vec3(pos)
+    if not ok_pos then
+        return nil
+    end
+    local max_r = if type(radius) == "number" and radius == radius then radius else 100.0
+    if max_r <= 0.0 then
+        return nil
+    end
+    local excl = if is_valid_handle(exclude) then (exclude :: string) else ZERO_HANDLE
+    local ok, handle = pcall(
+        vise.native.call,
+        "VISE::_POOL_FIND_NEAREST",
+        "i32,f32,f32,f32,f32,h->h",
+        kind,
+        x,
+        y,
+        z,
+        max_r,
+        excl
+    )
+    if ok and is_valid_handle(handle) then
+        return handle :: string
+    end
+    return nil
+end
+
+-- Finds the nearest valid ped within `radius` meters of `pos`, optionally skipping `exclude`.
+function WorldHelpers.get_nearest_ped(pos: any, radius: number?, exclude: string?): string?
+    return WorldHelpers.get_nearest_entity(WorldHelpers.POOL_PED, pos, radius, exclude)
+end
+
+-- Finds the nearest valid vehicle within `radius` meters of `pos`, optionally skipping `exclude`.
+function WorldHelpers.get_nearest_vehicle(pos: any, radius: number?, exclude: string?): string?
+    return WorldHelpers.get_nearest_entity(WorldHelpers.POOL_VEHICLE, pos, radius, exclude)
+end
+
+-- Finds the nearest valid object within `radius` meters of `pos`, optionally skipping `exclude`.
+function WorldHelpers.get_nearest_object(pos: any, radius: number?, exclude: string?): string?
+    return WorldHelpers.get_nearest_entity(WorldHelpers.POOL_OBJECT, pos, radius, exclude)
+end
+
+-- Counts live valid entities of `kind` within `radius` meters of `pos`.
+function WorldHelpers.count_entities_in_radius(kind: number, pos: any, radius: number?): number
+    if not has_pool_native("VISE::_POOL_COUNT_IN_RADIUS") then
+        return 0
+    end
+    local ok_pos, x, y, z = extract_vec3(pos)
+    if not ok_pos then
+        return 0
+    end
+    local r = if type(radius) == "number" and radius == radius then radius else 100.0
+    if r <= 0.0 then
+        return 0
+    end
+    local ok, count = pcall(
+        vise.native.call,
+        "VISE::_POOL_COUNT_IN_RADIUS",
+        "i32,f32,f32,f32,f32->i32",
+        kind,
+        x,
+        y,
+        z,
+        r
+    )
+    if ok and type(count) == "number" and count > 0 then
+        return math.floor(count)
+    end
+    return 0
+end
+
+-- Counts live valid peds within `radius` meters of `pos`.
+function WorldHelpers.count_peds_in_radius(pos: any, radius: number?): number
+    return WorldHelpers.count_entities_in_radius(WorldHelpers.POOL_PED, pos, radius)
+end
+
+-- Counts live valid vehicles within `radius` meters of `pos`.
+function WorldHelpers.count_vehicles_in_radius(pos: any, radius: number?): number
+    return WorldHelpers.count_entities_in_radius(WorldHelpers.POOL_VEHICLE, pos, radius)
+end
+
+-- Counts live valid objects within `radius` meters of `pos`.
+function WorldHelpers.count_objects_in_radius(pos: any, radius: number?): number
+    return WorldHelpers.count_entities_in_radius(WorldHelpers.POOL_OBJECT, pos, radius)
+end
+
+-- Reads capacity and live count for the ped, vehicle, and object pools.
+function WorldHelpers.pool_stats(): PoolStats
+    local stats: PoolStats = {
+        available = false,
+        peds = { capacity = 0, count = 0 },
+        vehicles = { capacity = 0, count = 0 },
+        objects = { capacity = 0, count = 0 },
+    }
+    if not has_pool_native("VISE::_POOL_GET_CAPACITY") or not has_pool_native("VISE::_POOL_GET_COUNT") then
+        return stats
+    end
+    local function read_one(kind: number): (boolean, PoolStat)
+        local ok_cap, cap = pcall(vise.native.call, "VISE::_POOL_GET_CAPACITY", "i32->i32", kind)
+        local ok_cnt, cnt = pcall(vise.native.call, "VISE::_POOL_GET_COUNT", "i32->i32", kind)
+        local safe_cap = if ok_cap and type(cap) == "number" and cap > 0 then math.floor(cap) else 0
+        local safe_cnt = if ok_cnt and type(cnt) == "number" and cnt > 0 then math.floor(cnt) else 0
+        return (ok_cap and ok_cnt), { capacity = safe_cap, count = safe_cnt }
+    end
+    local ok_p, p_stat = read_one(WorldHelpers.POOL_PED)
+    local ok_v, v_stat = read_one(WorldHelpers.POOL_VEHICLE)
+    local ok_o, o_stat = read_one(WorldHelpers.POOL_OBJECT)
+    stats.available = ok_p or ok_v or ok_o
+    stats.peds = p_stat
+    stats.vehicles = v_stat
+    stats.objects = o_stat
+    return stats
+end
+
+-- ---------------------------------------------------------------------------
+-- 7. Cleanup & unload restoration helpers
 -- ---------------------------------------------------------------------------
 
 -- Idempotently restores only the world overrides mutated via this module instance.

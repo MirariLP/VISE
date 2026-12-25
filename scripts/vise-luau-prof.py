@@ -324,6 +324,36 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345564D4948",
         "signature": "u32,i32,i32->u32",
     },
+    "VISE::_POOL_GET_CAPACITY": {
+        "name": "VISE::_POOL_GET_CAPACITY",
+        "hash": "0x56495345504C4350",
+        "signature": "i32->i32",
+    },
+    "VISE::_POOL_GET_COUNT": {
+        "name": "VISE::_POOL_GET_COUNT",
+        "hash": "0x56495345504C4354",
+        "signature": "i32->i32",
+    },
+    "VISE::_POOL_SNAPSHOT": {
+        "name": "VISE::_POOL_SNAPSHOT",
+        "hash": "0x56495345504C534E",
+        "signature": "i32->i32",
+    },
+    "VISE::_POOL_SNAPSHOT_AT": {
+        "name": "VISE::_POOL_SNAPSHOT_AT",
+        "hash": "0x56495345504C5341",
+        "signature": "i32,i32->h",
+    },
+    "VISE::_POOL_FIND_NEAREST": {
+        "name": "VISE::_POOL_FIND_NEAREST",
+        "hash": "0x56495345504C464E",
+        "signature": "i32,f32,f32,f32,f32,h->h",
+    },
+    "VISE::_POOL_COUNT_IN_RADIUS": {
+        "name": "VISE::_POOL_COUNT_IN_RADIUS",
+        "hash": "0x56495345504C4352",
+        "signature": "i32,f32,f32,f32,f32->i32",
+    },
     "VISE::_GIVE_ITEM_TO_PED": {
         "name": "VISE::_GIVE_ITEM_TO_PED",
         "hash": "0x5649534547495631",

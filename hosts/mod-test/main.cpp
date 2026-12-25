@@ -6,6 +6,7 @@
 // The exit code is 0 when every test passed, 1 when one failed, 2 when the run could not start.
 
 #include <vise/cash.hpp>
+#include <vise/entity_pools.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/gps_route.hpp>
 #include <vise/hud_hint.hpp>
@@ -486,6 +487,12 @@ constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
     {vise::core::timecycle_var_clear_native_hash, vise::core::timecycle_var_clear_native_name},
     {vise::core::timecycle_var_get_native_hash, vise::core::timecycle_var_get_native_name},
     {vise::core::vehicle_create_native_hash, vise::core::vehicle_create_native_name},
+    {vise::core::pool_get_capacity_hash, vise::core::pool_get_capacity_name},
+    {vise::core::pool_get_count_hash, vise::core::pool_get_count_name},
+    {vise::core::pool_snapshot_hash, vise::core::pool_snapshot_name},
+    {vise::core::pool_snapshot_at_hash, vise::core::pool_snapshot_at_name},
+    {vise::core::pool_find_nearest_hash, vise::core::pool_find_nearest_name},
+    {vise::core::pool_count_in_radius_hash, vise::core::pool_count_in_radius_name},
     {vise::story::flow_run_hash, "VISE::_FLOW_RUN"},
     {vise::story::mission_active_hash, "VISE::_IS_MISSION_ACTIVE"},
     {vise::story::flow_status_hash, "VISE::_FLOW_STATUS"},

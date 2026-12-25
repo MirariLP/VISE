@@ -139,6 +139,21 @@ endif()
 add_test(NAME vise.core.vehicle_handling_natives COMMAND vise_vehicle_handling_natives_tests)
 set_tests_properties(vise.core.vehicle_handling_natives PROPERTIES TIMEOUT 15)
 
+add_executable(vise_entity_pools_tests
+    entity_pools_tests.cpp
+)
+target_link_libraries(vise_entity_pools_tests PRIVATE vise::offline_core)
+target_compile_features(vise_entity_pools_tests PRIVATE cxx_std_20)
+
+if(MSVC)
+    target_compile_options(vise_entity_pools_tests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(vise_entity_pools_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+add_test(NAME vise.core.entity_pools COMMAND vise_entity_pools_tests)
+set_tests_properties(vise.core.entity_pools PROPERTIES TIMEOUT 15)
+
 add_executable(vise_item_give_tests
     item_give_tests.cpp
 )
@@ -432,6 +447,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_vehicle_part_params_tests
     vise_pose_weapon_natives_tests
     vise_vehicle_handling_natives_tests
+    vise_entity_pools_tests
     vise_overlay_hdr_tests
     vise_sdk_builtins_tests
     vise_mod_package_tests

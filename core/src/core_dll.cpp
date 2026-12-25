@@ -47,6 +47,7 @@
 #include <vise/tracked_spawn.hpp>
 #include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
+#include <vise/entity_pools.hpp>
 #include <vise/process_scanner.hpp>
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
@@ -1824,6 +1825,28 @@ void log_vehicle_handling_natives_fault(const char* step,
     }
 }
 
+// VISE::_POOL_* turns itself off after a fault in game GUID helpers; this says where.
+void log_entity_pools_fault(const char* step,
+                            const void* target,
+                            const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string("VISE::_POOL_*: game ") + step +
+                              " faulted; entity pool introspection is off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
+std::atomic<uint64_t> g_entity_pools_image_base{0u};
+std::atomic<uint32_t> g_entity_pools_image_size{0u};
+
+bool entity_pools_is_exec(uintptr_t addr) noexcept
+{
+    const uint64_t base = g_entity_pools_image_base.load(std::memory_order_acquire);
+    const uint32_t size = g_entity_pools_image_size.load(std::memory_order_acquire);
+    return base != 0u && size != 0u && is_exec_in_image_bounds(addr, base, size);
+}
 // VISE::_GIVE_ITEM_TO_PED turns itself off after a fault; this says where.
 void log_item_give_fault(const char* step,
                          const void* target,
@@ -2929,6 +2952,43 @@ std::string offer_vehicle_handling_natives(uint64_t image_base,
 
     if (vise::core::register_vehicle_handling_natives(registry, state) != VISE_OK) {
         state.natives = nullptr;
+        return "it could not be registered";
+    }
+    return {};
+}
+
+std::string offer_entity_pools(uint64_t image_base,
+                               uint32_t image_size,
+                               vise::core::EntityPoolsNative& state,
+                               vise::core::NativeRegistry& registry)
+{
+    vise::core::EntityPoolsGame game{};
+    if (!vise::core::resolve_entity_pools(image_base, image_size, game))
+        return "image bounds do not cover 1.0.2.1 entity pools";
+
+    const auto to_guid_addr = reinterpret_cast<uintptr_t>(game.entity_to_guid);
+    const auto resolve_guid_addr = reinterpret_cast<uintptr_t>(game.resolve_guid);
+    if (!is_exec_in_image_bounds(to_guid_addr, image_base, image_size) ||
+        !is_exec_in_image_bounds(resolve_guid_addr, image_base, image_size)) {
+        return "entity GUID helper is not executable game code";
+    }
+    if (!is_readable_addr(game.ped_pool_ptr_addr, sizeof(uintptr_t)) ||
+        !is_readable_addr(game.vehicle_pool_ptr_addr, sizeof(uintptr_t)) ||
+        !is_readable_addr(game.object_pool_ptr_addr, sizeof(uintptr_t))) {
+        return "entity pool pointer globals are not readable";
+    }
+
+    g_entity_pools_image_base.store(image_base, std::memory_order_release);
+    g_entity_pools_image_size.store(image_size, std::memory_order_release);
+    state.game = game;
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.read_bytes = nullptr;
+    state.is_exec = &entity_pools_is_exec;
+    state.on_fault = &log_entity_pools_fault;
+    state.disabled.store(false, std::memory_order_release);
+
+    if (vise::core::register_entity_pool_natives(registry, state) != VISE_OK) {
+        state.game = {};
         return "it could not be registered";
     }
     return {};
@@ -8400,6 +8460,7 @@ private:
             vise::core::VehiclePartParamsNative vehicle_part_params_state{};
             vise::core::PoseWeaponNativesState pose_weapon_natives_state{};
             vise::core::VehicleHandlingNativesState vehicle_handling_natives_state{};
+            vise::core::EntityPoolsNative entity_pools_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::SubtitleNative subtitle_state{};
             vise::core::SocialFeed social_feed;
@@ -9226,6 +9287,23 @@ private:
             } else {
                 log(VISE_LOG_INFO,
                     "VISE::_*_VEHICLE_HANDLING* / _GET_VEHICLE_MOD_KIT_* not offered: only verified for build 1.0.2.1");
+            }
+
+            // Guarded RAGE9 entity pool introspection & nearby entity enumeration.
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused =
+                    offer_entity_pools(matched_base, match->identity.image_size,
+                                       entity_pools_state, native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO,
+                        "VISE::_POOL_GET_CAPACITY / _POOL_GET_COUNT / _POOL_SNAPSHOT* / _POOL_FIND_NEAREST / _POOL_COUNT_IN_RADIUS ready");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "VISE::_POOL_* not offered: " + refused);
+                }
+            } else {
+                log(VISE_LOG_INFO,
+                    "VISE::_POOL_* not offered: only verified for build 1.0.2.1");
             }
 
             // Record the 1.0.2.1 handlers now. The first enabled spawn filter or rule
