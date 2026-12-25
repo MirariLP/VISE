@@ -819,7 +819,8 @@ void MenuControlPipeServer::serve_client() {
                 } else if (req.cmd == ControlPipeCmd::Ping) {
                     reply = format_control_pipe_ping();
                 } else {
-                    reply = dispatcher_.submit_and_wait(std::move(req), std::chrono::milliseconds(1500));
+                    const auto wait_timeout = control_pipe_dispatch_timeout(req);
+                    reply = dispatcher_.submit_and_wait(std::move(req), wait_timeout);
                 }
             }
 

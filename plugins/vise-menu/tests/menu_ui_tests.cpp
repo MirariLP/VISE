@@ -17512,9 +17512,17 @@ void test_dynamic_ext_binds_and_control_pipe_e2e() {
             CHECK(send_line(client, "{\"cmd\":\"list_rows\",\"page\":\"no_such_page\"}\n", reply));
             CHECK(reply.find("\"error\":\"page_not_found\"") != std::string::npos);
 
+            // Default list_rows (omitted page) scans core + extension pages with offset/bindable filtering.
+            CHECK(send_line(client, "{\"cmd\":\"list_rows\",\"bindable_only\":true,\"limit\":10,\"offset\":2}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos &&
+                  reply.find("\"offset\":2") != std::string::npos &&
+                  reply.find("\"bindable\":false") == std::string::npos &&
+                  reply.size() <= kMaxPipeResponseBytes);
+
             // page == "all" builds every discovered page at most once and stays bounded.
             CHECK(send_line(client, "{\"cmd\":\"list_rows\",\"page\":\"all\",\"limit\":50}\n", reply));
             CHECK(reply.find("\"ok\":true") != std::string::npos &&
+                  reply.find("\"truncated\":true") != std::string::npos &&
                   reply.size() <= kMaxPipeResponseBytes);
 
             // Oversized request (> 6000 bytes with trailing '\n') emits ONE request_too_large and disconnects.

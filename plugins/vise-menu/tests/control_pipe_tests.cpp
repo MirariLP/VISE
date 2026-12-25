@@ -215,6 +215,39 @@ void test_dispatcher_queue_bounds_and_handoff() {
     producer.join();
     CHECK(reply.find("\"ok\":true") != std::string::npos);
 
+    // Dispatch timeout policy: multi-page list_rows gets extended headroom while interactive commands stay snappy.
+    {
+        ControlPipeRequest r_all{};
+        r_all.cmd = ControlPipeCmd::ListRows;
+        r_all.page = "all";
+        CHECK(control_pipe_dispatch_timeout(r_all) == kControlPipeMultiPageDispatchTimeout);
+
+        ControlPipeRequest r_default_pages{};
+        r_default_pages.cmd = ControlPipeCmd::ListRows;
+        CHECK(control_pipe_dispatch_timeout(r_default_pages) == kControlPipeMultiPageDispatchTimeout);
+
+        ControlPipeRequest r_single_page{};
+        r_single_page.cmd = ControlPipeCmd::ListRows;
+        r_single_page.page = "self";
+        CHECK(control_pipe_dispatch_timeout(r_single_page) == kControlPipeDefaultDispatchTimeout);
+
+        ControlPipeRequest r_invoke{};
+        r_invoke.cmd = ControlPipeCmd::Invoke;
+        r_invoke.row_id = "self/god_mode";
+        CHECK(control_pipe_dispatch_timeout(r_invoke) == kControlPipeDefaultDispatchTimeout);
+    }
+
+    // Timeout pruning: an undrained request returns "timeout" and frees its pending queue slot immediately.
+    {
+        ControlPipeRequest slow_req{};
+        slow_req.cmd = ControlPipeCmd::Status;
+        const std::string timeout_reply =
+            dispatcher.submit_and_wait(std::move(slow_req), std::chrono::milliseconds(15));
+        CHECK(timeout_reply.find("\"ok\":false") != std::string::npos &&
+              timeout_reply.find("\"error\":\"timeout\"") != std::string::npos);
+        CHECK(dispatcher.pending_count() == 0u);
+    }
+
     // Capacity bound: fill all kMaxPipePendingRequests slots, then verify overflow returns "busy",
     // and cancel_all() wakes every waiter cleanly with "shutting_down".
     std::vector<std::thread> waiters;

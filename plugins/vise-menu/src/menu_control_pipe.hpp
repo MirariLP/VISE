@@ -869,6 +869,18 @@ inline void append_row_entry_json(std::string& out, const ControlPipeRowEntry& r
 // Portable non-blocking tick handoff queue (pipe worker <-> menu/overlay tick)
 // ---------------------------------------------------------------------------
 
+inline constexpr std::chrono::milliseconds kControlPipeDefaultDispatchTimeout{1500};
+inline constexpr std::chrono::milliseconds kControlPipeMultiPageDispatchTimeout{10000};
+
+[[nodiscard]] inline std::chrono::milliseconds control_pipe_dispatch_timeout(
+    const ControlPipeRequest& req) noexcept {
+    if (req.cmd == ControlPipeCmd::ListRows &&
+        (req.page.empty() || req.page == "all")) {
+        return kControlPipeMultiPageDispatchTimeout;
+    }
+    return kControlPipeDefaultDispatchTimeout;
+}
+
 class ControlPipeDispatcher {
 public:
     void reset() {
@@ -905,6 +917,16 @@ public:
         if (!completed) {
             slot->cancelled = true;
             op_lk.unlock();
+            // Prune timed-out op if the tick has not popped it yet so it cannot
+            // hold a queue slot against kMaxPipePendingRequests while paused.
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                const auto it = std::find(pending_.begin(), pending_.end(), slot);
+                if (it != pending_.end()) {
+                    pending_.erase(it);
+                }
+                has_pending_.store(!pending_.empty(), std::memory_order_release);
+            }
             return format_control_pipe_error("timeout", cmd_name, row_id_copy);
         }
         return std::move(slot->response);
