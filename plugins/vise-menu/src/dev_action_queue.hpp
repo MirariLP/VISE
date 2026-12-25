@@ -29,7 +29,7 @@ enum class DevActionKind : uint8_t {
 };
 
 struct DevAction {
-    static constexpr std::size_t kMaxKeyLength = 95u;
+    static constexpr std::size_t kMaxKeyLength = 160u;
 
     DevActionKind kind = DevActionKind::None;
     uint64_t seq = 0u;

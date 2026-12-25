@@ -584,6 +584,12 @@ public:
     void cycle_row_key_binding_condition(const std::string& row_id);
     void clear_all_row_key_bindings();
     [[nodiscard]] bool is_game_foreground() const noexcept;
+    // Thread-safe query for menu_ext ABI 1.3 (`get_row_toggle_state`).
+    [[nodiscard]] vise_status_t get_row_toggle_state(std::string_view row_id, bool& out_enabled);
+    // Live local control pipe status published by plugin_entry for Settings -> Key Bindings.
+    void set_control_pipe_status(bool active, std::string error = {});
+    [[nodiscard]] bool control_pipe_active() const noexcept;
+    [[nodiscard]] std::string control_pipe_error() const;
 
     // Thread-safe overlay UI input state (used to suppress Freecam hotkeys during menu search).
     void set_menu_input_state(bool menu_open, bool search_active) noexcept;
@@ -1903,6 +1909,9 @@ private:
     double hud_clock_timer_ = 15.0;
     double ext_json_sync_timer_ = 0.0;
     std::atomic<PluginMenuRegistry*> ext_registry_{nullptr};
+    std::atomic<bool> control_pipe_active_{false};
+    mutable std::mutex control_pipe_status_mutex_;
+    std::string control_pipe_error_;
 
     vise::NativeHandle noclip_target_{};
     vise::Vec3 noclip_pos_{};

@@ -2628,9 +2628,13 @@ bool MenuUi::begin_key_capture() {
         push_toast("Rows on this page follow a changing list and cannot be bound to a key");
         return false;
     }
-    const std::string row_id = row->id;
+    const bool has_rebind_target =
+        !row->bind_target_row_id.empty() && is_valid_row_id(row->bind_target_row_id);
+    const std::string row_id = has_rebind_target ? row->bind_target_row_id : row->id;
     const std::string display = row->label;
-    std::string english = display;
+    std::string english = (has_rebind_target && !row->bind_target_label.empty())
+                              ? row->bind_target_label
+                              : display;
     if (auto fresh = find_row_by_id(row_id)) {
         english = fresh->label;
     }
@@ -2694,22 +2698,38 @@ std::optional<MenuRow> MenuUi::find_row_by_id(std::string_view row_id) {
     return find_row_by_id_impl(row_id, nullptr);
 }
 
+std::optional<MenuPage> MenuUi::build_page_snapshot(std::string_view page_id) const {
+    if (!page_builder_ || !is_valid_row_page_id(page_id)) {
+        return std::nullopt;
+    }
+    const std::string pid(page_id);
+    MenuPage page{};
+    try {
+        page = page_builder_(pid);
+        if (!page.id.empty() && page.id != pid &&
+            !(pid == "tp_bookmarks" && page.id == "tp_saved")) {
+            return std::nullopt;
+        }
+        assign_menu_row_ids(page, pid);
+    } catch (...) {
+        return std::nullopt;
+    }
+    return page;
+}
+
 std::optional<MenuRow> MenuUi::find_row_by_id_impl(std::string_view row_id, bool* page_bindable) {
     if (!page_builder_ || !is_valid_row_id(row_id)) {
         return std::nullopt;
     }
-    const std::string page_id(row_id_page(row_id));
-    MenuPage page{};
-    try {
-        page = page_builder_(page_id);
-        assign_menu_row_ids(page, page_id);
-    } catch (...) {
+    const std::string_view page_id = row_id_page(row_id);
+    std::optional<MenuPage> page = build_page_snapshot(page_id);
+    if (!page) {
         return std::nullopt;
     }
     if (page_bindable != nullptr) {
-        *page_bindable = page.bindable;
+        *page_bindable = page->bindable;
     }
-    for (auto& row : page.rows) {
+    for (auto& row : page->rows) {
         if (row.id == row_id) {
             return std::move(row);
         }
@@ -2777,6 +2797,44 @@ RowRunOutcome MenuUi::run_row_by_id(std::string_view row_id) {
     }
     out.status = RowRunOutcome::Status::Ran;
     page_dirty_.store(true, std::memory_order_release);
+    return out;
+}
+
+RowRunOutcome MenuUi::set_toggle_row_by_id(std::string_view row_id,
+                                           std::optional<bool> desired_state,
+                                           bool* out_changed) {
+    if (out_changed != nullptr) {
+        *out_changed = false;
+    }
+    RowRunOutcome out{};
+    if (!page_builder_) {
+        out.status = RowRunOutcome::Status::NoBuilder;
+        return out;
+    }
+    bool page_bindable = true;
+    std::optional<MenuRow> found = find_row_by_id_impl(row_id, &page_bindable);
+    if (!found) {
+        out.status = RowRunOutcome::Status::NotFound;
+        return out;
+    }
+    const MenuRow& row = *found;
+    out.kind = row.kind;
+    out.label = row.label;
+    out.toggle_state = row.bool_val;
+    if (!page_bindable || row.kind != RowKind::Toggle) {
+        out.status = RowRunOutcome::Status::NotBindable;
+        return out;
+    }
+    const bool target = desired_state.has_value() ? *desired_state : !row.bool_val;
+    out.toggle_state = target;
+    if (target != row.bool_val) {
+        invoke_row_callback(row.on_toggle, target);
+        if (out_changed != nullptr) {
+            *out_changed = true;
+        }
+        page_dirty_.store(true, std::memory_order_release);
+    }
+    out.status = RowRunOutcome::Status::Ran;
     return out;
 }
 

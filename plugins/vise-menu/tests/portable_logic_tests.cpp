@@ -3595,7 +3595,7 @@ void test_community_locale_packs() {
         {"zh-TW", "zh-TW.json", "繁體中文",       false, true},
     }};
 
-    static constexpr std::array<const char*, 16> kRequiredKeys = {{
+    static constexpr std::array<const char*, 19> kRequiredKeys = {{
         "MAIN MENU",
         "ON",
         "OFF",
@@ -3612,6 +3612,9 @@ void test_community_locale_packs() {
         "Reset Peak Stats",
         "Hide HUD",
         "Teleport Player to Camera",
+        "Key Bindings",
+        "Local Control Pipe (Stream Deck)",
+        "Control Pipe Status",
     }};
 
     for (const auto& pack : kPacks) {

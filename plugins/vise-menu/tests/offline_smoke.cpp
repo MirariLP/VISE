@@ -10,6 +10,7 @@
 #include <vise.hpp>
 
 #include "../src/natives.hpp"
+#include "../src/plugin_menu_registry.hpp"
 
 #include <cstdio>
 #include <cstdint>
@@ -335,6 +336,30 @@ int main(int argc, char** argv) {
         return fail("missing vise_plugin_shutdown export");
     }
 
+    // Verify vise-menu.asi keeps zero static import of advapi32.dll (control pipe DACL
+    // must resolve advapi32 dynamically at runtime via LoadLibraryW/GetProcAddress).
+    {
+        const auto* base = reinterpret_cast<const std::uint8_t*>(mod);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                const auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+                if (imp_dir.VirtualAddress != 0u && imp_dir.Size != 0u) {
+                    const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
+                        base + imp_dir.VirtualAddress);
+                    for (; desc->Name != 0u; ++desc) {
+                        const char* dll = reinterpret_cast<const char*>(base + desc->Name);
+                        if (_stricmp(dll, "advapi32.dll") == 0) {
+                            FreeLibrary(mod);
+                            return fail("unexpected static advapi32.dll import in vise-menu.asi");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     SmokeLogState logs{};
     if (argc == 3 && std::string_view(argv[2]) == "--implicit-detach") {
         // Reproduce #455. Retire host callbacks but leave the plugin runtime
@@ -394,6 +419,29 @@ int main(int argc, char** argv) {
             session.stop();
             FreeLibrary(mod);
             return fail("overlay window popped in offline mode");
+        }
+
+        // Verify menu_ext ABI 1.3 export: run_row must report UNAVAILABLE in offline mode
+        // (no overlay draining dev_actions_).
+        using GetExtFn = const vise_menu_ext_v1*(VISE_CALL*)(void);
+        const auto get_ext = reinterpret_cast<GetExtFn>(GetProcAddress(mod, "vise_menu_get_ext_v1"));
+        if (get_ext == nullptr) {
+            session.stop();
+            FreeLibrary(mod);
+            return fail("missing vise_menu_get_ext_v1 export");
+        }
+        const vise_menu_ext_v1* ext = get_ext();
+        if (ext == nullptr || ext->abi_minor < 3 ||
+            ext->size < sizeof(vise_menu_ext_v1) ||
+            ext->run_row == nullptr || ext->get_row_toggle_state == nullptr) {
+            session.stop();
+            FreeLibrary(mod);
+            return fail("vise_menu_ext_v1 ABI 1.3 fields missing");
+        }
+        if (ext->run_row("self/god_mode") != VISE_ERR_UNAVAILABLE) {
+            session.stop();
+            FreeLibrary(mod);
+            return fail("expected ext->run_row to return VISE_ERR_UNAVAILABLE in offline mode");
         }
 
         session.stop();

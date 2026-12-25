@@ -8853,6 +8853,56 @@ void Trainer::clear_all_row_key_bindings() {
     on_row_key_bindings_changed();
 }
 
+vise_status_t Trainer::get_row_toggle_state(std::string_view row_id, bool& out_enabled) {
+    out_enabled = false;
+    if (!is_valid_row_id(row_id)) {
+        return VISE_ERR_INVALID_ARG;
+    }
+    const std::string page_id(row_id_page(row_id));
+    if (page_id.size() > 4u && page_id.rfind("ext_", 0u) == 0u &&
+        !extension_registry().find_submenu(page_id.substr(4u)).has_value()) {
+        return VISE_ERR_NOT_FOUND;
+    }
+    try {
+        MenuPage page = build_page(page_id);
+        if (!page.id.empty() && page.id != page_id &&
+            !(page_id == "tp_bookmarks" && page.id == "tp_saved")) {
+            return VISE_ERR_NOT_FOUND;
+        }
+        assign_menu_row_ids(page, page_id);
+        if (!page.bindable) {
+            return VISE_ERR_NOT_FOUND;
+        }
+        for (const auto& row : page.rows) {
+            if (row.id == row_id) {
+                if (row.kind != RowKind::Toggle) {
+                    return VISE_ERR_NOT_FOUND;
+                }
+                out_enabled = row.bool_val;
+                return VISE_OK;
+            }
+        }
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
+void Trainer::set_control_pipe_status(bool active, std::string error) {
+    control_pipe_active_.store(active, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(control_pipe_status_mutex_);
+    control_pipe_error_ = std::move(error);
+}
+
+bool Trainer::control_pipe_active() const noexcept {
+    return control_pipe_active_.load(std::memory_order_acquire);
+}
+
+std::string Trainer::control_pipe_error() const {
+    std::lock_guard<std::mutex> lk(control_pipe_status_mutex_);
+    return control_pipe_error_;
+}
+
 std::vector<bool> Trainer::row_bindings_availability(const std::vector<RowKeyBinding>& items) {
     constexpr auto kMaxAge = std::chrono::seconds(3);
     constexpr std::size_t kStalePagesPerCall = 1u;
@@ -8941,70 +8991,104 @@ MenuPage Trainer::build_settings_key_bindings_page() {
     if (set.items.empty()) {
         p.rows.push_back(make_action("No Key Bindings Yet",
             "Highlight a row anywhere in the menu and press Ctrl+K to bind it.", {}));
-        return p;
+    } else {
+        const std::vector<bool> availability = row_bindings_availability(set.items);
+        for (std::size_t bi = 0u; bi < set.items.size(); ++bi) {
+            const RowKeyBinding& b = set.items[bi];
+            const bool available = bi < availability.size() && availability[bi];
+            const bool clashes =
+                std::find(toggle_keys.begin(), toggle_keys.end(), b.chord.vk) != toggle_keys.end() ||
+                b.chord.vk == hk.noclip_vk || b.chord.vk == hk.freecam_vk || b.chord.vk == hk.waypoint_tp_vk ||
+                b.chord.vk == hk.heal_vk || b.chord.vk == hk.firstperson_vk;
+
+            std::string right = format_key_chord(b.chord);
+            if (b.condition == BindCondition::OnFoot) {
+                right += " | Foot";
+            } else if (b.condition == BindCondition::InVehicle) {
+                right += " | Vehicle";
+            }
+            if (!available) {
+                right += " | N/A";
+            }
+
+            std::string desc;
+            if (!available) {
+                desc += "Unavailable: this row is not on its page right now. The binding is kept and works again "
+                        "if the row comes back. ";
+            }
+            if (clashes) {
+                desc += "Conflict: this key is now also the menu key or a Quick Hotkey. ";
+            }
+            desc += std::string("When: ") + bind_condition_label(b.condition) +
+                    ". Enter cycles Always / On foot only / In a vehicle only. "
+                    "Ctrl+K rebinds. Secondary (F7, X / Square) removes this binding. Row id: " + b.row_id;
+
+            MenuRow row = make_action(b.label.empty() ? b.row_id : b.label, std::move(desc),
+                [this, id = b.row_id]() { cycle_row_key_binding_condition(id); },
+                std::move(right));
+            row.bind_target_row_id = b.row_id;
+            row.bind_target_label = b.label.empty() ? b.row_id : b.label;
+            row.on_secondary = [this, id = b.row_id, label = b.label]() {
+                if (clear_row_key_binding(id)) {
+                    notify("Key binding removed: " + tr(label.empty() ? id : label));
+                }
+            };
+            p.rows.push_back(std::move(row));
+        }
+
+        p.rows.push_back(make_section("MANAGE"));
+        p.rows.push_back(make_action("Remove All Key Bindings",
+            "Removes every row key binding. Press twice within 3 seconds to confirm.",
+            [this]() {
+                const auto now = std::chrono::steady_clock::now();
+                bool confirmed = false;
+                {
+                    std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+                    confirmed = now < row_bindings_clear_armed_until_;
+                    row_bindings_clear_armed_until_ = confirmed ? std::chrono::steady_clock::time_point{}
+                                                                : now + std::chrono::seconds(3);
+                }
+                if (confirmed) {
+                    clear_all_row_key_bindings();
+                    notify("All key bindings removed");
+                } else {
+                    notify("Press again to remove all key bindings");
+                }
+            }));
     }
 
-    const std::vector<bool> availability = row_bindings_availability(set.items);
-    for (std::size_t bi = 0u; bi < set.items.size(); ++bi) {
-        const RowKeyBinding& b = set.items[bi];
-        const bool available = bi < availability.size() && availability[bi];
-        const bool clashes =
-            std::find(toggle_keys.begin(), toggle_keys.end(), b.chord.vk) != toggle_keys.end() ||
-            b.chord.vk == hk.noclip_vk || b.chord.vk == hk.freecam_vk || b.chord.vk == hk.waypoint_tp_vk ||
-            b.chord.vk == hk.heal_vk || b.chord.vk == hk.firstperson_vk;
-
-        std::string right = format_key_chord(b.chord);
-        if (b.condition == BindCondition::OnFoot) {
-            right += " | Foot";
-        } else if (b.condition == BindCondition::InVehicle) {
-            right += " | Vehicle";
-        }
-        if (!available) {
-            right += " | N/A";
-        }
-
-        std::string desc;
-        if (!available) {
-            desc += "Unavailable: this row is not on its page right now. The binding is kept and works again "
-                    "if the row comes back. ";
-        }
-        if (clashes) {
-            desc += "Conflict: this key is now also the menu key or a Quick Hotkey. ";
-        }
-        desc += std::string("When: ") + bind_condition_label(b.condition) +
-                ". Enter cycles Always / On foot only / In a vehicle only. "
-                "Secondary (F7, X / Square) removes this binding. Row id: " + b.row_id;
-
-        MenuRow row = make_action(b.label.empty() ? b.row_id : b.label, std::move(desc),
-            [this, id = b.row_id]() { cycle_row_key_binding_condition(id); },
-            std::move(right));
-        row.on_secondary = [this, id = b.row_id, label = b.label]() {
-            if (clear_row_key_binding(id)) {
-                notify("Key binding removed: " + tr(label.empty() ? id : label));
-            }
-        };
-        p.rows.push_back(std::move(row));
-    }
-
-    p.rows.push_back(make_section("MANAGE"));
-    p.rows.push_back(make_action("Remove All Key Bindings",
-        "Removes every row key binding. Press twice within 3 seconds to confirm.",
-        [this]() {
-            const auto now = std::chrono::steady_clock::now();
-            bool confirmed = false;
-            {
-                std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
-                confirmed = now < row_bindings_clear_armed_until_;
-                row_bindings_clear_armed_until_ = confirmed ? std::chrono::steady_clock::time_point{}
-                                                            : now + std::chrono::seconds(3);
-            }
-            if (confirmed) {
-                clear_all_row_key_bindings();
-                notify("All key bindings removed");
-            } else {
-                notify("Press again to remove all key bindings");
-            }
+    const MenuSettings cfg = menu_settings();
+    const bool pipe_live = control_pipe_active();
+    const std::string pipe_err = control_pipe_error();
+    p.rows.push_back(make_section("LOCAL CONTROL PIPE"));
+    p.rows.push_back(make_toggle("Local Control Pipe (Stream Deck)",
+        "Opt-in local Windows Named Pipe (\\\\.\\pipe\\VISE-Menu-Control) for Stream Deck, macro pads, and local scripts. "
+        "Disabled by default. Uses a current-user-only DACL with zero open TCP ports.",
+        cfg.control_pipe_enabled,
+        [this](bool v) {
+            auto s = menu_settings();
+            s.control_pipe_enabled = v;
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+            notify(v ? "Local Control Pipe ON" : "Local Control Pipe OFF");
         }));
+
+    std::string pipe_status_right = "Disabled";
+    if (cfg.control_pipe_enabled) {
+        if (pipe_live) {
+            pipe_status_right = "Active";
+        } else if (!pipe_err.empty()) {
+            pipe_status_right = "Error";
+        } else {
+            pipe_status_right = "Standby";
+        }
+    }
+    std::string pipe_status_desc =
+        "Line-delimited JSON commands (ping, status, list_rows, list_binds, invoke, toggle) on \\\\.\\pipe\\VISE-Menu-Control.";
+    if (!pipe_err.empty() && cfg.control_pipe_enabled && !pipe_live) {
+        pipe_status_desc = "Local Control Pipe could not start: " + pipe_err;
+    }
+    p.rows.push_back(make_action("Control Pipe Status", std::move(pipe_status_desc), {}, std::move(pipe_status_right)));
     return p;
 }
 
@@ -19113,6 +19197,8 @@ PluginMenuRegistry& Trainer::extension_registry() const noexcept {
 MenuRow Trainer::make_extension_row(const ExtItemSnapshot& item, std::string description) {
     const vise_menu_ext_handle_t h = item.handle;
     const std::string label = item.label;
+    const std::string ext_page_id =
+        item.page_id.empty() ? std::string("extensions") : ("ext_" + item.page_id);
     // Callbacks run on the script tick when natives are ready, like toggles.
     const auto run = [this](auto call) {
         if (inv_.ready()) {
@@ -19122,45 +19208,52 @@ MenuRow Trainer::make_extension_row(const ExtItemSnapshot& item, std::string des
         }
     };
 
+    auto attach_stable_id = [&](MenuRow r) -> MenuRow {
+        if (item.kind != ExtItemKind::Header && !item.command_id.empty()) {
+            r.id = make_row_id(ext_page_id, item.command_id);
+        }
+        return r;
+    };
+
     switch (item.kind) {
     case ExtItemKind::Toggle:
-        return make_toggle(label, std::move(description), item.toggle_state,
-            [this, h, label](bool enabled) { invoke_extension_item(h, label, enabled); });
+        return attach_stable_id(make_toggle(label, std::move(description), item.toggle_state,
+            [this, h, label](bool enabled) { invoke_extension_item(h, label, enabled); }));
     case ExtItemKind::Int:
         // The value is stored at once, so a page refresh shows it; only the callback waits.
-        return make_int_slider(label, std::move(description), item.int_value, item.int_min, item.int_max,
+        return attach_stable_id(make_int_slider(label, std::move(description), item.int_value, item.int_min, item.int_max,
             item.int_step, [this, h, run](int value) {
                 auto* reg = &extension_registry();
                 (void)reg->set_int(h, value);
                 run([reg, h, value]() { (void)reg->notify_int(h, value); });
-            });
+            }));
     case ExtItemKind::Float: {
         // As many decimals as the step needs, up to 6.
         const char* fmt = float_step_format(float_step_decimals(item.float_step));
-        return make_float_slider(label, std::move(description), item.float_value, item.float_min,
+        return attach_stable_id(make_float_slider(label, std::move(description), item.float_value, item.float_min,
             item.float_max, item.float_step, fmt, [this, h, run](float value) {
                 auto* reg = &extension_registry();
                 (void)reg->set_float(h, value);
                 run([reg, h, value]() { (void)reg->notify_float(h, value); });
-            });
+            }));
     }
     case ExtItemKind::List:
-        return make_choice(label, std::move(description), item.options, item.int_value,
+        return attach_stable_id(make_choice(label, std::move(description), item.options, item.int_value,
             [this, h, run](int index) {
                 auto* reg = &extension_registry();
                 (void)reg->set_list_index(h, index);
                 run([reg, h, index]() { (void)reg->notify_int(h, index); });
-            });
+            }));
     case ExtItemKind::Header:
         return make_section(label);
     case ExtItemKind::Info:
         // Read-only: the text sits on the right and selecting the row does nothing.
-        return make_action(label, std::move(description), []() {}, item.info_text);
+        return attach_stable_id(make_action(label, std::move(description), []() {}, item.info_text));
     case ExtItemKind::Action:
         break;
     }
-    return make_action(label, std::move(description),
-        [this, h, label]() { invoke_extension_item(h, label); });
+    return attach_stable_id(make_action(label, std::move(description),
+        [this, h, label]() { invoke_extension_item(h, label); }));
 }
 
 MenuPage Trainer::build_extensions_page() {
@@ -19253,6 +19346,7 @@ MenuPage Trainer::build_extension_submenu_page(const std::string& page_id) {
     p.searchable = items.size() >= 10u;
 
     if (!sub_opt.has_value()) {
+        p.bindable = false;
         p.rows.push_back(make_action(
             "Submenu no longer registered",
             "The plugin or script that registered this submenu has unloaded it.",
@@ -19261,6 +19355,7 @@ MenuPage Trainer::build_extension_submenu_page(const std::string& page_id) {
     }
 
     if (items.empty()) {
+        p.bindable = false;
         p.rows.push_back(make_action(
             "No items in this submenu",
             "This extension submenu has no visible items.",

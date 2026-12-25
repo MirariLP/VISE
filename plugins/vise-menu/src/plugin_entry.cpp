@@ -1,3 +1,4 @@
+#include "menu_control_pipe.hpp"
 #include "menu_ui.hpp"
 #include "menu_settings.hpp"
 #include "menu_overlay.hpp"
@@ -62,8 +63,49 @@ struct PluginRuntime {
     vise_menu::RowKeyBindingSet row_bindings_cache;
     std::uint64_t row_bindings_seen_rev = 0u;
 
+    // Opt-in local control pipe (disabled by default; managed strictly on the overlay thread
+    // once the overlay starts, and stopped after overlay.stop() on shutdown).
+    vise_menu::MenuControlPipeServer control_pipe;
+    bool control_pipe_synced_once = false;
+    bool control_pipe_attempted = false;
+
     vise_menu::MenuOverlay overlay;
 };
+
+void sync_control_pipe_state(PluginRuntime& rt, bool live_runtime) {
+    const bool want = live_runtime && rt.ui.settings().control_pipe_enabled;
+    if (want) {
+        if (!rt.control_pipe.is_running() && !rt.control_pipe_attempted) {
+            rt.control_pipe_attempted = true;
+            if (rt.control_pipe.start()) {
+                rt.trainer.set_control_pipe_status(true);
+                if (rt.host != nullptr) {
+                    vise::Host(rt.host).log(
+                        VISE_LOG_INFO,
+                        std::string("vise-menu: local control pipe active on ") +
+                            rt.control_pipe.pipe_name_utf8());
+                }
+            } else {
+                const std::string err = rt.control_pipe.last_error();
+                rt.trainer.set_control_pipe_status(false, err);
+                if (rt.host != nullptr) {
+                    vise::Host(rt.host).log(
+                        VISE_LOG_WARN,
+                        "vise-menu: local control pipe failed to start: " + err);
+                }
+            }
+        }
+    } else {
+        rt.control_pipe_attempted = false;
+        if (rt.control_pipe.is_running()) {
+            rt.control_pipe.stop();
+            if (rt.host != nullptr) {
+                vise::Host(rt.host).log(VISE_LOG_INFO, "vise-menu: local control pipe stopped");
+            }
+        }
+        rt.trainer.set_control_pipe_status(false);
+    }
+}
 
 #ifdef _WIN32
 bool async_key_down(int vk) noexcept {
@@ -235,8 +277,17 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                     toasts.swap(raw->pending_toasts);
                     new_settings.swap(raw->pending_settings);
                 }
+                if (!raw->control_pipe_synced_once) {
+                    raw->control_pipe_synced_once = true;
+                    sync_control_pipe_state(*raw, true);
+                }
                 if (new_settings.has_value()) {
+                    const bool prev_pipe = raw->ui.settings().control_pipe_enabled;
                     raw->ui.set_settings(*new_settings);
+                    if (new_settings->control_pipe_enabled != prev_pipe) {
+                        raw->control_pipe_attempted = false;
+                    }
+                    sync_control_pipe_state(*raw, true);
                 }
                 for (auto& t : toasts) {
                     raw->ui.push_toast(std::move(t));
@@ -261,6 +312,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 #ifdef _WIN32
                 fire_row_key_bindings(*raw, hud);
 #endif
+                const bool pipe_running = raw->control_pipe.is_running();
+                const std::string pipe_name = pipe_running
+                    ? raw->control_pipe.pipe_name_utf8()
+                    : std::string(vise_menu::kControlPipeNameUtf8);
+                (void)raw->control_pipe.dispatcher().drain_pending(
+                    [&](const vise_menu::ControlPipeRequest& req) {
+                        return vise_menu::execute_control_pipe_request(
+                            req, raw->ui, raw->trainer, hud, pipe_running, pipe_name);
+                    });
                 return hud;
             };
 
@@ -271,6 +331,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             // When the overlay worker ends for any reason (stop() or its window closed
             // from outside), nothing reports the menu as open any more.
             auto on_overlay_exit = [raw = rt.get()]() {
+                raw->control_pipe.dispatcher().cancel_all();
                 raw->trainer.set_menu_input_state(false, false);
                 raw->trainer.resume_game();
                 raw->trainer.set_hover_preview_selection({});
@@ -298,6 +359,25 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             api.log(VISE_LOG_INFO, "vise-menu loaded (offline mode; overlay suppressed)");
         }
 
+        // Wire menu_ext ABI 1.3 row control hooks before publishing g_runtime.
+        vise_menu::global_plugin_menu_registry().set_row_control_hooks(
+            [raw = rt.get()](std::string_view row_id) -> vise_status_t {
+                if (!raw->overlay_started) {
+                    return VISE_ERR_UNAVAILABLE;
+                }
+                const auto res = raw->ui.enqueue_dev_action("run", row_id);
+                if (res == vise::menu::DevActionEnqueueResult::Accepted) {
+                    return VISE_OK;
+                }
+                if (res == vise::menu::DevActionEnqueueResult::DroppedFull) {
+                    return VISE_ERR_OUT_OF_MEMORY;
+                }
+                return VISE_ERR_INVALID_ARG;
+            },
+            [raw = rt.get()](std::string_view row_id, bool& out_enabled) -> vise_status_t {
+                return raw->trainer.get_row_toggle_state(row_id, out_enabled);
+            });
+
         g_runtime = std::move(rt);
         return VISE_OK;
     } catch (...) {
@@ -313,9 +393,19 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
 
         auto rt = std::move(g_runtime);
 
+        // Teardown order prevents UAF and start/stop races:
+        //   1. Detach menu_ext 1.3 hooks (unique_lock drains in-flight external calls).
+        //   2. Cancel pending control pipe dispatcher ops so any pipe waiter unblocks.
+        //   3. Stop overlay (joins overlay thread so hud_provider never runs again).
+        //   4. Stop control pipe worker and close pipe handles.
+        vise_menu::global_plugin_menu_registry().clear_row_control_hooks();
+        rt->control_pipe.dispatcher().cancel_all();
+
         // Stop the overlay unconditionally so no render callback accesses MenuUi or Trainer during teardown.
         rt->overlay.stop();
         rt->overlay_started = false;
+        rt->control_pipe.stop();
+        rt->trainer.set_control_pipe_status(false);
         vise_menu::global_plugin_menu_registry().set_menu_open(false);
         notify_core_menu_open(false);
         vise_menu::global_plugin_menu_registry().clear();

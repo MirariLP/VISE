@@ -2653,5 +2653,16 @@
   "Strength Workouts": "Güç Antrenmanları",
   "Cardio Workouts": "Kardiyo Antrenmanları",
   "TRAINING: JASON": "ANTRENMAN: JASON",
-  "TRAINING: LUCIA": "ANTRENMAN: LUCIA"
+  "TRAINING: LUCIA": "ANTRENMAN: LUCIA",
+  "LOCAL CONTROL PIPE": "YEREL KONTROL BORUSU",
+  "Local Control Pipe (Stream Deck)": "Yerel Kontrol Borusu (Stream Deck)",
+  "Opt-in local Windows Named Pipe (\\\\.\\pipe\\VISE-Menu-Control) for Stream Deck, macro pads, and local scripts. Disabled by default. Uses a current-user-only DACL with zero open TCP ports.": "Stream Deck, makro pedleri ve yerel betikler için isteğe bağlı yerel Windows Adlandırılmış Borusu (\\\\.\\pipe\\VISE-Menu-Control). Varsayılan olarak kapalıdır; yalnızca geçerli kullanıcı DACL'i kullanır ve açık TCP portu yoktur.",
+  "Local Control Pipe ON": "Yerel Kontrol Borusu AÇIK",
+  "Local Control Pipe OFF": "Yerel Kontrol Borusu KAPALI",
+  "Control Pipe Status": "Kontrol Borusu Durumu",
+  "Line-delimited JSON commands (ping, status, list_rows, list_binds, invoke, toggle) on \\\\.\\pipe\\VISE-Menu-Control.": "\\\\.\\pipe\\VISE-Menu-Control üzerinde satırla ayrılmış JSON komutları (ping, status, list_rows, list_binds, invoke, toggle).",
+  "Active": "Etkin",
+  "Standby": "Beklemede",
+  "Disabled": "Devre Dışı",
+  "Error": "Hata"
 }

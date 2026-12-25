@@ -3,6 +3,7 @@
 #include "../src/leonida_landmarks.hpp"
 #include "../src/loadout_presets.hpp"
 #include "../src/luau_script_manager.hpp"
+#include "../src/menu_control_pipe.hpp"
 #include "../src/menu_settings.hpp"
 #include "../src/menu_banner.hpp"
 #include "../src/menu_ui.hpp"
@@ -17165,6 +17166,423 @@ void test_vehicle_standout_and_live_presets_454() {
     }
 }
 
+void test_dynamic_ext_binds_and_control_pipe_e2e() {
+    using namespace vise_menu;
+
+    // 1. Dynamic C++ plugin & Luau JSON extension rows: stable IDs, rebind in Settings -> Key Bindings,
+    //    closed-menu hotkey dispatch, and menu_ext 1.3 toggle-state lookup.
+    std::error_code ec;
+    const auto temp_dir = std::filesystem::temp_directory_path(ec) / "vise_menu_219_e2e_test";
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const auto cfg_path = temp_dir / "vise-menu-settings.json";
+    const auto menu_json = temp_dir / "custom_menu.json";
+    const auto cmd_json = temp_dir / "custom_menu_cmd.json";
+
+    PluginMenuRegistry reg{};
+    reg.set_json_bridge_paths(menu_json, cmd_json);
+
+    vise_menu_ext_handle_t sub_h = 0u, act_h = 0u, tog_h = 0u;
+    int cpp_action_runs = 0;
+    bool cpp_toggle_state = false;
+    CHECK(reg.register_submenu("drift_mod", "Drift Physics", "Custom drift tuning", &sub_h) == VISE_OK);
+    CHECK(reg.register_action("drift_mod", "Kick Tail", "Lateral impulse",
+                              [&]() { ++cpp_action_runs; }, &act_h) == VISE_OK);
+    CHECK(reg.register_toggle("drift_mod", "Drift Smoke", "Tire smoke toggle", false,
+                              [&](bool v) { cpp_toggle_state = v; }, &tog_h) == VISE_OK);
+
+    {
+        std::ofstream ofs(menu_json, std::ios::binary | std::ios::trunc);
+        ofs << "{\n"
+            << "  \"menus\": [\n"
+            << "    {\n"
+            << "      \"id\": \"luau_chaos\",\n"
+            << "      \"title\": \"Luau Chaos\",\n"
+            << "      \"items\": [\n"
+            << "        {\"type\": \"action\", \"id\": \"meteor_rain\", \"label\": \"Meteor Rain\"},\n"
+            << "        {\"type\": \"toggle\", \"id\": \"rainbow_sky\", \"label\": \"Rainbow Sky\", \"value\": false}\n"
+            << "      ]\n"
+            << "    }\n"
+            << "  ]\n"
+            << "}\n";
+    }
+    CHECK(reg.sync_json_bridge(true));
+
+    Trainer trainer{};
+    trainer.set_extension_registry(&reg);
+    trainer.set_settings_file_path(cfg_path);
+    (void)trainer.load_settings();
+    // Opt-in local control pipe is strictly disabled by default.
+    CHECK(!trainer.menu_settings().control_pipe_enabled);
+
+    MenuUi ui{};
+    ui.set_page_builder([&](const std::string& pid) { return trainer.build_page(pid); });
+
+    // Stable IDs on dynamic extension rows survive C++ set_label() renames.
+    const auto drift_smoke_before = ui.find_row_by_id("ext_drift_mod/drift_smoke");
+    CHECK(drift_smoke_before.has_value() && drift_smoke_before->kind == RowKind::Toggle);
+    CHECK(reg.set_label(tog_h, "Drift Smoke [ACTIVE]") == VISE_OK);
+    const auto drift_smoke_after = ui.find_row_by_id("ext_drift_mod/drift_smoke");
+    CHECK(drift_smoke_after.has_value() && drift_smoke_after->label == "Drift Smoke [ACTIVE]");
+    CHECK(ui.find_row_by_id("ext_luau_chaos/meteor_rain").has_value());
+    CHECK(ui.find_row_by_id("ext_luau_chaos/rainbow_sky").has_value());
+    // Unknown page fallback must NOT match rows from "main".
+    CHECK(!ui.find_row_by_id("nonexistent_page/self_menu").has_value());
+    CHECK(!ui.build_page_snapshot("nonexistent_page").has_value());
+
+    // Bind dynamic C++ and Luau rows, persist, and rebind from Settings -> Key Bindings via Ctrl+K.
+    CHECK(trainer.bind_row_key("ext_drift_mod/drift_smoke", "Drift Smoke",
+                               *parse_key_chord("Ctrl+Shift+F10")).verdict == RowBindVerdict::Ok);
+    CHECK(trainer.bind_row_key("ext_luau_chaos/meteor_rain", "Meteor Rain",
+                               *parse_key_chord("Alt+F11")).verdict == RowBindVerdict::Ok);
+    trainer.set_row_key_bindings_enabled(true);
+
+    ui.set_open(true);
+    ui.set_page_builder([&](const std::string& pid) {
+        if (pid == "main") {
+            return trainer.build_page("settings_key_bindings");
+        }
+        return trainer.build_page(pid);
+    });
+    ui.reset_to_root();
+    bool found_drift_bind = false;
+    for (int step = 0; step < 12; ++step) {
+        if (ui.selected_row() != nullptr &&
+            ui.selected_row()->bind_target_row_id == "ext_drift_mod/drift_smoke") {
+            found_drift_bind = true;
+            break;
+        }
+        ui.nav_down();
+    }
+    CHECK(found_drift_bind);
+    if (found_drift_bind) {
+        std::array<bool, 256> keys{};
+        auto down = [&](int vk) { return vk > 0 && vk < 256 && keys[static_cast<std::size_t>(vk)]; };
+        keys[kRowBindVkControl] = true;
+        keys['K'] = true;
+        (void)ui.poll_row_binding_keys(down);
+        CHECK(ui.is_key_capture_active());
+        keys = {};
+        (void)ui.poll_row_binding_keys(down); // Armed
+        keys[kRowBindVkControl] = true;
+        keys[0x7B] = true; // Ctrl+F12
+        const KeyCaptureResult cap = ui.poll_row_binding_keys(down);
+        CHECK(cap.event == KeyCaptureEvent::Bound);
+        CHECK(cap.row_id == "ext_drift_mod/drift_smoke");
+        CHECK(cap.chord == *parse_key_chord("Ctrl+F12"));
+        CHECK(trainer.bind_row_key(cap.row_id, cap.label, cap.chord).verdict == RowBindVerdict::Ok);
+        keys = {};
+        (void)ui.poll_row_binding_keys(down); // Drain
+        CHECK(!ui.is_key_capture_active());
+    }
+
+    // Restore normal builder & close menu; fire both bound extension rows while menu is closed.
+    ui.set_page_builder([&](const std::string& pid) { return trainer.build_page(pid); });
+    ui.reset_to_root();
+    ui.set_open(false);
+    {
+        const RowKeyBindingSet active_binds = trainer.row_key_bindings();
+        RowBindingPoller poller{};
+        RowBindingFireContext fctx{};
+        fctx.enabled = active_binds.enabled;
+        fctx.foreground = true;
+        fctx.menu_open = false;
+        fctx.text_prompt_open = false;
+        fctx.natives_ready = true;
+        std::array<bool, 256> keys{};
+        auto down = [&](int vk) { return vk > 0 && vk < 256 && keys[static_cast<std::size_t>(vk)]; };
+
+        keys[kRowBindVkControl] = true;
+        keys[0x7B] = true; // Ctrl+F12 -> ext_drift_mod/drift_smoke
+        const auto res1 = poller.poll(active_binds.items, fctx, down);
+        CHECK(res1.fired.size() == 1u);
+        if (res1.fired.size() == 1u) {
+            const auto out = ui.run_row_by_id(active_binds.items[res1.fired[0]].row_id);
+            CHECK(out.status == RowRunOutcome::Status::Ran && out.toggle_state && cpp_toggle_state);
+        }
+
+        keys = {};
+        (void)poller.poll(active_binds.items, fctx, down);
+        keys[kRowBindVkMenu] = true;
+        keys[0x7A] = true; // Alt+F11 -> ext_luau_chaos/meteor_rain
+        const auto res2 = poller.poll(active_binds.items, fctx, down);
+        CHECK(res2.fired.size() == 1u);
+        if (res2.fired.size() == 1u) {
+            const auto out = ui.run_row_by_id(active_binds.items[res2.fired[0]].row_id);
+            CHECK(out.status == RowRunOutcome::Status::Ran);
+            CHECK(std::filesystem::exists(cmd_json, ec));
+        }
+    }
+
+    // Verify Trainer::get_row_toggle_state (menu_ext 1.3 helper).
+    bool tog_val = false;
+    CHECK(trainer.get_row_toggle_state("ext_drift_mod/drift_smoke", tog_val) == VISE_OK && tog_val);
+    CHECK(trainer.get_row_toggle_state("self/god_mode", tog_val) == VISE_OK && !tog_val);
+    CHECK(trainer.get_row_toggle_state("ext_drift_mod/kick_tail", tog_val) == VISE_ERR_NOT_FOUND);
+    CHECK(trainer.get_row_toggle_state("nonexistent/row", tog_val) == VISE_ERR_NOT_FOUND);
+
+    // 2. Win32 Local Control Pipe DACL security & fail-closed checks.
+    {
+        LocalPipeSecurityDescriptor failed_sd{};
+        std::string fail_err;
+        CHECK(!build_local_user_pipe_sd(failed_sd, &fail_err, /*simulate_advapi_failure=*/true));
+        CHECK(failed_sd.sd == nullptr && !fail_err.empty());
+
+        LocalPipeSecurityDescriptor live_sd{};
+        std::string ok_err;
+        CHECK(build_local_user_pipe_sd(live_sd, &ok_err, false));
+        CHECK(live_sd.sd != nullptr && ok_err.empty());
+        if (live_sd.sd != nullptr) {
+            HMODULE advapi = ::LoadLibraryW(L"advapi32.dll");
+            CHECK(advapi != nullptr);
+            if (advapi != nullptr) {
+                using GetSdControlFn = BOOL(WINAPI*)(PSECURITY_DESCRIPTOR, PSECURITY_DESCRIPTOR_CONTROL, LPDWORD);
+                using GetSdDaclFn = BOOL(WINAPI*)(PSECURITY_DESCRIPTOR, LPBOOL, PACL*, LPBOOL);
+                using GetAclInfoFn = BOOL(WINAPI*)(PACL, LPVOID, DWORD, ACL_INFORMATION_CLASS);
+                using GetAceFn = BOOL(WINAPI*)(PACL, DWORD, LPVOID*);
+                using OpenProcTokFn = BOOL(WINAPI*)(HANDLE, DWORD, PHANDLE);
+                using GetTokInfoFn = BOOL(WINAPI*)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+                using EqualSidFn = BOOL(WINAPI*)(PSID, PSID);
+                const auto pGetCtrl = reinterpret_cast<GetSdControlFn>(::GetProcAddress(advapi, "GetSecurityDescriptorControl"));
+                const auto pGetDacl = reinterpret_cast<GetSdDaclFn>(::GetProcAddress(advapi, "GetSecurityDescriptorDacl"));
+                const auto pGetAclInfo = reinterpret_cast<GetAclInfoFn>(::GetProcAddress(advapi, "GetAclInformation"));
+                const auto pGetAce = reinterpret_cast<GetAceFn>(::GetProcAddress(advapi, "GetAce"));
+                const auto pOpenTok = reinterpret_cast<OpenProcTokFn>(::GetProcAddress(advapi, "OpenProcessToken"));
+                const auto pGetTok = reinterpret_cast<GetTokInfoFn>(::GetProcAddress(advapi, "GetTokenInformation"));
+                const auto pEqualSid = reinterpret_cast<EqualSidFn>(::GetProcAddress(advapi, "EqualSid"));
+                CHECK(pGetCtrl && pGetDacl && pGetAclInfo && pGetAce && pOpenTok && pGetTok && pEqualSid);
+                if (pGetCtrl && pGetDacl && pGetAclInfo && pGetAce && pOpenTok && pGetTok && pEqualSid) {
+                    SECURITY_DESCRIPTOR_CONTROL ctrl = 0u;
+                    DWORD rev = 0u;
+                    CHECK(pGetCtrl(live_sd.sd, &ctrl, &rev) != 0);
+                    CHECK((ctrl & SE_DACL_PROTECTED) != 0);
+
+                    BOOL dacl_present = FALSE;
+                    BOOL dacl_defaulted = TRUE;
+                    PACL dacl = nullptr;
+                    CHECK(pGetDacl(live_sd.sd, &dacl_present, &dacl, &dacl_defaulted) != 0);
+                    CHECK(dacl_present && !dacl_defaulted && dacl != nullptr);
+
+                    ACL_SIZE_INFORMATION acl_info{};
+                    CHECK(pGetAclInfo(dacl, &acl_info, sizeof(acl_info), AclSizeInformation) != 0);
+                    CHECK(acl_info.AceCount == 1u);
+
+                    LPVOID raw_ace = nullptr;
+                    CHECK(pGetAce(dacl, 0u, &raw_ace) != 0 && raw_ace != nullptr);
+                    const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
+                    CHECK(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE);
+
+                    HANDLE tok = nullptr;
+                    CHECK(pOpenTok(::GetCurrentProcess(), TOKEN_QUERY, &tok) != 0 && tok != nullptr);
+                    DWORD sz = 0u;
+                    (void)pGetTok(tok, TokenUser, nullptr, 0u, &sz);
+                    std::vector<std::uint8_t> tbuf(sz, 0u);
+                    CHECK(pGetTok(tok, TokenUser, tbuf.data(), sz, &sz) != 0);
+                    const auto* user = reinterpret_cast<const TOKEN_USER*>(tbuf.data());
+                    CHECK(pEqualSid(const_cast<DWORD*>(&ace->SidStart), user->User.Sid) != 0);
+                    ::CloseHandle(tok);
+                }
+                ::FreeLibrary(advapi);
+            }
+        }
+    }
+
+    // 3. Real Win32 Named Pipe end-to-end round-trip + negative regressions + anti-squatting + teardown.
+    {
+        MenuControlPipeServer server{};
+        CHECK(!server.is_running());
+        CHECK(!server.start(L"C:\\temp\\bad"));
+        CHECK(!server.start(L"\\\\other-host\\pipe\\VISE-Menu-Control"));
+
+        const std::wstring test_pipe =
+            L"\\\\.\\pipe\\VISE-Menu-Control-Test-" + std::to_wstring(::GetCurrentProcessId());
+        CHECK(server.start(test_pipe));
+        CHECK(server.is_running());
+
+        MenuControlPipeServer squatter{};
+        CHECK(!squatter.start(test_pipe));
+        CHECK(!squatter.is_running());
+
+        std::atomic<bool> pump_stop{false};
+        HudState hud{};
+        hud.natives_ready = true;
+        hud.script_tick_status = ScriptTickStatus::Live;
+        std::thread tick_pump([&]() {
+            while (!pump_stop.load(std::memory_order_acquire)) {
+                (void)server.dispatcher().drain_pending([&](const ControlPipeRequest& r) {
+                    return execute_control_pipe_request(r, ui, trainer, hud, true, server.pipe_name_utf8());
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+
+        auto send_line = [](HANDLE h, std::string_view line, std::string& out_reply) -> bool {
+            out_reply.clear();
+            DWORD written = 0u;
+            if (!::WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) ||
+                written != line.size()) {
+                return false;
+            }
+            char ch = '\0';
+            DWORD got = 0u;
+            while (out_reply.size() < kMaxPipeResponseBytes) {
+                if (!::ReadFile(h, &ch, 1u, &got, nullptr) || got == 0u) {
+                    return !out_reply.empty();
+                }
+                if (ch == '\n') {
+                    return true;
+                }
+                if (ch != '\r') {
+                    out_reply.push_back(ch);
+                }
+            }
+            return false;
+        };
+
+        auto open_client = [&]() -> HANDLE {
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                HANDLE h = ::CreateFileW(test_pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0u,
+                                         nullptr, OPEN_EXISTING, 0u, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    return h;
+                }
+                ::Sleep(10u);
+            }
+            return INVALID_HANDLE_VALUE;
+        };
+
+        HANDLE client = open_client();
+        CHECK(client != INVALID_HANDLE_VALUE);
+        if (client != INVALID_HANDLE_VALUE) {
+            std::string reply;
+            CHECK(send_line(client, "{\"cmd\":\"ping\"}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos &&
+                  reply.find("\"cmd\":\"ping\"") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"status\"}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos &&
+                  reply.find("\"binds_enabled\":true") != std::string::npos &&
+                  reply.find("\"god_mode\":false") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"list_binds\"}\n", reply));
+            CHECK(reply.find("ext_drift_mod/drift_smoke") != std::string::npos &&
+                  reply.find("Ctrl+F12") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"list_rows\",\"page\":\"ext_drift_mod\"}\n", reply));
+            CHECK(reply.find("ext_drift_mod/kick_tail") != std::string::npos &&
+                  reply.find("ext_drift_mod/drift_smoke") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"list_rows\",\"page\":\"ext_luau_chaos\"}\n", reply));
+            CHECK(reply.find("ext_luau_chaos/meteor_rain") != std::string::npos &&
+                  reply.find("ext_luau_chaos/rainbow_sky") != std::string::npos);
+
+            const int before_runs = cpp_action_runs;
+            CHECK(send_line(client, "{\"cmd\":\"invoke\",\"row_id\":\"ext_drift_mod/kick_tail\"}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos && cpp_action_runs == before_runs + 1);
+
+            CHECK(send_line(client, "{\"cmd\":\"toggle\",\"row_id\":\"ext_drift_mod/drift_smoke\",\"value\":true}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos &&
+                  reply.find("\"value\":true") != std::string::npos &&
+                  reply.find("\"changed\":false") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"toggle\",\"row_id\":\"ext_drift_mod/drift_smoke\",\"value\":false}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos &&
+                  reply.find("\"value\":false") != std::string::npos &&
+                  reply.find("\"changed\":true") != std::string::npos && !cpp_toggle_state);
+
+            CHECK(!ui.is_open());
+            CHECK(send_line(client, "{\"cmd\":\"toggle\"}\n", reply));
+            CHECK(reply.find("\"menu_open\":true") != std::string::npos && ui.is_open());
+            CHECK(send_line(client, "{\"cmd\":\"toggle\",\"value\":false}\n", reply));
+            CHECK(reply.find("\"menu_open\":false") != std::string::npos && !ui.is_open());
+
+            CHECK(send_line(client, "{malformed json\n", reply));
+            CHECK(reply.find("\"ok\":false") != std::string::npos &&
+                  reply.find("\"error\":\"malformed_json\"") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"exec\",\"row_id\":\"self/god_mode\"}\n", reply));
+            CHECK(reply.find("\"error\":\"unknown_command\"") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"invoke\",\"row_id\":\"main/vehicle_menu\"}\n", reply));
+            CHECK(reply.find("\"error\":\"not_bindable\"") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"toggle\",\"row_id\":\"ext_drift_mod/kick_tail\"}\n", reply));
+            CHECK(reply.find("\"error\":\"not_a_toggle\"") != std::string::npos);
+
+            CHECK(send_line(client, "{\"cmd\":\"list_rows\",\"page\":\"no_such_page\"}\n", reply));
+            CHECK(reply.find("\"error\":\"page_not_found\"") != std::string::npos);
+
+            // page == "all" builds every discovered page at most once and stays bounded.
+            CHECK(send_line(client, "{\"cmd\":\"list_rows\",\"page\":\"all\",\"limit\":50}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos &&
+                  reply.size() <= kMaxPipeResponseBytes);
+
+            // Oversized request (> 6000 bytes with trailing '\n') emits ONE request_too_large and disconnects.
+            const std::string huge_nl = "{\"cmd\":\"ping\",\"junk\":\"" +
+                                        std::string(6400u, 'X') + "\"}\n";
+            CHECK(send_line(client, huge_nl, reply));
+            CHECK(reply.find("\"ok\":false") != std::string::npos &&
+                  reply.find("\"error\":\"request_too_large\"") != std::string::npos);
+            char eof_ch = '\0';
+            DWORD eof_got = 0u;
+            CHECK(!::ReadFile(client, &eof_ch, 1u, &eof_got, nullptr) || eof_got == 0u);
+            ::CloseHandle(client);
+        }
+
+        // Oversized request (> 4096 bytes with NO '\n') must emit ONE request_too_large and disconnect immediately.
+        HANDLE client_no_nl = open_client();
+        CHECK(client_no_nl != INVALID_HANDLE_VALUE);
+        if (client_no_nl != INVALID_HANDLE_VALUE) {
+            const std::string huge_no_nl(kMaxPipeRequestBytes + 1024u, 'A');
+            std::string reply;
+            CHECK(send_line(client_no_nl, huge_no_nl, reply));
+            CHECK(reply.find("\"ok\":false") != std::string::npos &&
+                  reply.find("\"error\":\"request_too_large\"") != std::string::npos);
+            char eof_ch = '\0';
+            DWORD eof_got = 0u;
+            CHECK(!::ReadFile(client_no_nl, &eof_ch, 1u, &eof_got, nullptr) || eof_got == 0u);
+            ::CloseHandle(client_no_nl);
+        }
+
+        HANDLE client2 = open_client();
+        CHECK(client2 != INVALID_HANDLE_VALUE);
+        if (client2 != INVALID_HANDLE_VALUE) {
+            std::string reply;
+            CHECK(send_line(client2, "{\"cmd\":\"ping\"}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos);
+            ::CloseHandle(client2);
+        }
+
+        server.stop();
+        CHECK(!server.is_running());
+
+        HANDLE after_stop = ::CreateFileW(test_pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0u,
+                                          nullptr, OPEN_EXISTING, 0u, nullptr);
+        CHECK(after_stop == INVALID_HANDLE_VALUE);
+        if (after_stop != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(after_stop);
+        }
+
+        // Verify clean OFF -> ON restart on the same pipe name and graceful final stop.
+        CHECK(server.start(test_pipe));
+        CHECK(server.is_running());
+        HANDLE client3 = open_client();
+        CHECK(client3 != INVALID_HANDLE_VALUE);
+        if (client3 != INVALID_HANDLE_VALUE) {
+            std::string reply;
+            CHECK(send_line(client3, "{\"cmd\":\"ping\"}\n", reply));
+            CHECK(reply.find("\"ok\":true") != std::string::npos);
+            ::CloseHandle(client3);
+        }
+        server.stop();
+        pump_stop.store(true, std::memory_order_release);
+        tick_pump.join();
+        CHECK(!server.is_running());
+    }
+
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
 int main() {
     // No PE at this address. The runtime must use Core's patched image directly.
     constexpr uintptr_t host_base = 0x170000000ull;
@@ -17239,6 +17657,7 @@ int main() {
     test_world_chaos_menu();
     test_npc_spawner_lifecycle_and_safety();
     test_vehicle_standout_and_live_presets_454();
+    test_dynamic_ext_binds_and_control_pipe_e2e();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

@@ -17,6 +17,7 @@
 #include <functional>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -30,7 +31,7 @@ extern "C" {
 #endif
 
 #define VISE_MENU_EXT_ABI_MAJOR 1
-#define VISE_MENU_EXT_ABI_MINOR 2
+#define VISE_MENU_EXT_ABI_MINOR 3
 
 typedef uint64_t vise_menu_ext_handle_t;
 
@@ -161,6 +162,25 @@ typedef struct vise_menu_ext_v1 {
     /* visible 0 hides the row and any other value shows it. A hidden row keeps
        its value and handle and still counts towards the item limit. */
     vise_status_t (VISE_CALL *set_visible)(vise_menu_ext_handle_t handle, int32_t visible);
+
+    /* --- Appended in menu extension ABI 1.3 ---
+     * Check ext->size covers a field before calling it on an older vise-menu. */
+
+    /* Queues a stable row id (e.g. "self/god_mode") to run on the overlay/menu
+     * tick through the exact same path as a key binding. Safe to call from any
+     * thread. Returns VISE_OK when accepted, VISE_ERR_INVALID_ARG on an invalid
+     * row_id, VISE_ERR_OUT_OF_MEMORY if the queue is full, or
+     * VISE_ERR_UNAVAILABLE when the menu runtime is not active. */
+    vise_status_t (VISE_CALL *run_row)(const char* row_id);
+
+    /* Reads the current boolean state of a Toggle row by stable row_id without
+     * duplicating trainer internals. Writes 0 or 1 to *out_enabled. Returns
+     * VISE_OK on success, VISE_ERR_INVALID_ARG on bad arguments,
+     * VISE_ERR_NOT_FOUND if no toggle row with that id exists, or
+     * VISE_ERR_UNAVAILABLE when the menu runtime is not active. */
+    vise_status_t (VISE_CALL *get_row_toggle_state)(
+        const char* row_id,
+        int32_t* out_enabled);
 } vise_menu_ext_v1;
 
 static inline int vise_menu_ext_compatible(const vise_menu_ext_v1* ext)
@@ -1026,13 +1046,55 @@ public:
         return menu_open_.load(std::memory_order_acquire);
     }
 
+    using RunRowHook = std::function<vise_status_t(std::string_view row_id)>;
+    using GetRowToggleStateHook = std::function<vise_status_t(std::string_view row_id, bool& out_enabled)>;
+
+    void set_row_control_hooks(RunRowHook run_hook, GetRowToggleStateHook toggle_hook) {
+        std::unique_lock<std::shared_mutex> lk(row_control_mutex_);
+        run_row_hook_ = std::move(run_hook);
+        get_row_toggle_state_hook_ = std::move(toggle_hook);
+    }
+
+    void clear_row_control_hooks() {
+        std::unique_lock<std::shared_mutex> lk(row_control_mutex_);
+        run_row_hook_ = {};
+        get_row_toggle_state_hook_ = {};
+    }
+
+    [[nodiscard]] vise_status_t run_row(std::string_view row_id) const {
+        if (!is_valid_row_id(row_id)) {
+            return VISE_ERR_INVALID_ARG;
+        }
+        // Hold shared_lock across invocation so clear_row_control_hooks() during
+        // plugin shutdown strictly waits for every in-flight call to complete.
+        std::shared_lock<std::shared_mutex> lk(row_control_mutex_);
+        if (!run_row_hook_) {
+            return VISE_ERR_UNAVAILABLE;
+        }
+        return run_row_hook_(row_id);
+    }
+
+    [[nodiscard]] vise_status_t get_row_toggle_state(std::string_view row_id, bool& out_enabled) const {
+        if (!is_valid_row_id(row_id)) {
+            return VISE_ERR_INVALID_ARG;
+        }
+        std::shared_lock<std::shared_mutex> lk(row_control_mutex_);
+        if (!get_row_toggle_state_hook_) {
+            return VISE_ERR_UNAVAILABLE;
+        }
+        return get_row_toggle_state_hook_(row_id, out_enabled);
+    }
+
     void clear() {
-        std::lock_guard<std::mutex> lk(mutex_);
-        submenus_.clear();
-        items_.clear();
-        has_json_fingerprint_ = false;
-        last_json_mtime_ = {};
-        last_json_size_ = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            submenus_.clear();
+            items_.clear();
+            has_json_fingerprint_ = false;
+            last_json_mtime_ = {};
+            last_json_size_ = 0u;
+        }
+        clear_row_control_hooks();
     }
 
     // Polls `%LOCALAPPDATA%\VISE\custom_menu.json` (or configured test path) and
@@ -1413,7 +1475,10 @@ private:
     }
 
     mutable std::mutex mutex_;
+    mutable std::shared_mutex row_control_mutex_;
     std::atomic<bool> menu_open_{false};
+    RunRowHook run_row_hook_{};
+    GetRowToggleStateHook get_row_toggle_state_hook_{};
     vise_menu_ext_handle_t next_handle_ = 1u;
     std::vector<SubmenuEntry> submenus_;
     std::vector<ItemEntry> items_;
@@ -1677,6 +1742,29 @@ inline vise_status_t VISE_CALL ext_set_visible(vise_menu_ext_handle_t handle, in
     return guarded([&] { return global_plugin_menu_registry().set_visible(handle, visible != 0); });
 }
 
+inline vise_status_t VISE_CALL ext_run_row(const char* row_id) {
+    if (!row_id || row_id[0] == '\0') {
+        return VISE_ERR_INVALID_ARG;
+    }
+    return guarded([&] { return global_plugin_menu_registry().run_row(std::string_view(row_id)); });
+}
+
+inline vise_status_t VISE_CALL ext_get_row_toggle_state(const char* row_id, int32_t* out_enabled) {
+    if (!row_id || row_id[0] == '\0' || !out_enabled) {
+        return VISE_ERR_INVALID_ARG;
+    }
+    *out_enabled = 0;
+    return guarded([&] {
+        bool enabled = false;
+        const vise_status_t st =
+            global_plugin_menu_registry().get_row_toggle_state(std::string_view(row_id), enabled);
+        if (st == VISE_OK) {
+            *out_enabled = enabled ? 1 : 0;
+        }
+        return st;
+    });
+}
+
 } // namespace plugin_menu_abi_trampolines
 
 [[nodiscard]] inline const vise_menu_ext_v1* global_plugin_menu_ext_v1() noexcept {
@@ -1703,6 +1791,8 @@ inline vise_status_t VISE_CALL ext_set_visible(vise_menu_ext_handle_t handle, in
         &plugin_menu_abi_trampolines::ext_set_label,
         &plugin_menu_abi_trampolines::ext_set_description,
         &plugin_menu_abi_trampolines::ext_set_visible,
+        &plugin_menu_abi_trampolines::ext_run_row,
+        &plugin_menu_abi_trampolines::ext_get_row_toggle_state,
     };
     return &kTable;
 }

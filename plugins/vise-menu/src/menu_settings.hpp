@@ -1272,6 +1272,7 @@ public:
                       "    \"sound_haptics\": %s,\n"
                       "    \"live_hover_previews\": %s,\n"
                       "    \"pause_quit_row\": %s,\n"
+                      "    \"control_pipe_enabled\": %s,\n"
                       "    \"save_warning_mode\": \"%s\",\n"
                       "    \"language\": \"%s\"\n"
                       "  },\n",
@@ -1291,6 +1292,7 @@ public:
                       ui.sound_haptics ? "true" : "false",
                       ui.live_hover_previews ? "true" : "false",
                       ui.pause_quit_row ? "true" : "false",
+                      ui.control_pipe_enabled ? "true" : "false",
                       warning_mode,
                       esc_lang.c_str());
 
@@ -1476,6 +1478,10 @@ public:
             }
             if (menu_settings_detail::find_json_bool(obj, "pause_quit_row", bval)) {
                 parsed.ui.pause_quit_row = bval;
+                recognized = true;
+            }
+            if (menu_settings_detail::find_json_bool(obj, "control_pipe_enabled", bval)) {
+                parsed.ui.control_pipe_enabled = bval;
                 recognized = true;
             }
             std::string sval;

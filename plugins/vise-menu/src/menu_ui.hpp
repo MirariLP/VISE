@@ -169,6 +169,9 @@ struct MenuSettings {
     // Adds a "Quit Game" row (with a confirm press) to the game's pause menu. Off by
     // default so it never doubles up with another mod that already adds one.
     bool pause_quit_row = false;
+    // Opt-in local Windows Named Pipe (\\.\pipe\VISE-Menu-Control) for Stream Deck / macro pads.
+    // Strictly disabled by default; local current-user DACL only, zero network/TCP sockets.
+    bool control_pipe_enabled = false;
     // Story-save banner only. Does not turn save protection on or off.
     SaveWarningMode save_warning_mode = SaveWarningMode::Temporary;
     std::string language = "en";     // UI locale code ("en", "zh-CN", or plugins/locales/<lang>.json)
@@ -215,6 +218,10 @@ struct MenuRow {
     // empty: MenuUi derives it from the English label before translating (see
     // row_key_bindings.hpp). Set it explicitly when a label changes with state.
     std::string id;
+    // Optional target row id for management rows (e.g. Settings -> Key Bindings)
+    // so pressing Ctrl+K rebinds the underlying row while keeping `id` unique on the page.
+    std::string bind_target_row_id;
+    std::string bind_target_label;
     std::string label;
     std::string description;
     std::string target_menu;
@@ -559,6 +566,11 @@ public:
     // Builds the row's page fresh (English, ids assigned) and returns that row.
     // OVERLAY THREAD ONLY (same as run_row_by_id).
     [[nodiscard]] std::optional<MenuRow> find_row_by_id(std::string_view row_id);
+    // Builds a single untranslated page snapshot with stable row ids assigned.
+    // Returns std::nullopt when no builder is installed or `page_id` falls back
+    // to another page (e.g. unknown page falling back to "main").
+    // OVERLAY THREAD ONLY.
+    [[nodiscard]] std::optional<MenuPage> build_page_snapshot(std::string_view page_id) const;
     // Runs a row by id exactly like Enter would, without opening the menu.
     // OVERLAY THREAD ONLY: it calls the page builder and touches MenuUi state
     // (page_builder_, action_observer_, page_dirty_ consumers) without a lock,
@@ -566,6 +578,12 @@ public:
     // menu-ext call from another plugin) must queue the row id and let the
     // overlay thread call this, never call it directly.
     RowRunOutcome run_row_by_id(std::string_view row_id);
+    // Flips or idempotently sets a Toggle row by stable row_id without opening the menu.
+    // Returns NotBindable if the row exists but is not a bindable Toggle.
+    // OVERLAY THREAD ONLY.
+    RowRunOutcome set_toggle_row_by_id(std::string_view row_id,
+                                       std::optional<bool> desired_state = std::nullopt,
+                                       bool* out_changed = nullptr);
 
     // Rebuilds the current page rows from the trainer builder before drawing.
     void set_action_observer(std::function<void()> observer) { action_observer_ = std::move(observer); }

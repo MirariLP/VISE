@@ -1545,9 +1545,14 @@ std::string zh_menu_fields(std::string_view key) {
         replace(v, "When: Always", "生效条件：始终生效");
         replace(v, "When: On foot only", "生效条件：仅步行");
         replace(v, "When: In a vehicle only", "生效条件：仅在载具中");
+        replace(v, ". Enter cycles Always / On foot only / In a vehicle only. Ctrl+K rebinds. Secondary (F7, X / Square) removes this binding. Row id: ",
+                "。回车切换 始终生效 / 仅步行 / 仅在载具中；Ctrl+K 重新绑定；副键（F7、X / 方块）移除此绑定。选项 ID：");
         replace(v, ". Enter cycles Always / On foot only / In a vehicle only. Secondary (F7, X / Square) removes this binding. Row id: ",
                 "。回车切换 始终生效 / 仅步行 / 仅在载具中；副键（F7、X / 方块）移除此绑定。选项 ID：");
         return v;
+    }
+    if (auto x = between("Local Control Pipe could not start: ", ""); !x.empty()) {
+        return "本地控制管道启动失败：" + std::string(x);
     }
     if (key.ends_with(" | Foot")) {
         return std::string(key.substr(0, key.size() - 7)) + " · 步行";

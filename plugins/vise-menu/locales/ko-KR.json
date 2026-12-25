@@ -4380,5 +4380,15 @@
   "Rescans": "스크립트 폴더 다시 검색",
   "so open-world intro scenes & launchers stream in cleanly.": "도입 장면과 임무가 정상적으로 로드되도록 시작 지점 근처로 순간이동합니다.",
   "Jason": "제이슨",
-  "Lucia": "루시아"
+  "Lucia": "루시아",
+  "LOCAL CONTROL PIPE": "로컬 제어 파이프",
+  "Local Control Pipe (Stream Deck)": "로컬 제어 파이프 (Stream Deck)",
+  "Opt-in local Windows Named Pipe (\\\\.\\pipe\\VISE-Menu-Control) for Stream Deck, macro pads, and local scripts. Disabled by default. Uses a current-user-only DACL with zero open TCP ports.": "Stream Deck, 매크로 패드, 로컬 스크립트용 선택형 Windows 명명 파이프(\\\\.\\pipe\\VISE-Menu-Control)입니다. 기본값은 꺼짐이며 현재 사용자 전용 DACL만 사용하고 TCP 포트를 열지 않습니다.",
+  "Local Control Pipe ON": "로컬 제어 파이프 켜짐",
+  "Local Control Pipe OFF": "로컬 제어 파이프 꺼짐",
+  "Control Pipe Status": "제어 파이프 상태",
+  "Line-delimited JSON commands (ping, status, list_rows, list_binds, invoke, toggle) on \\\\.\\pipe\\VISE-Menu-Control.": "\\\\.\\pipe\\VISE-Menu-Control에서 줄바꿈 구분 JSON 명령(ping, status, list_rows, list_binds, invoke, toggle)을 처리합니다.",
+  "Active": "활성",
+  "Standby": "대기",
+  "Error": "오류"
 }
