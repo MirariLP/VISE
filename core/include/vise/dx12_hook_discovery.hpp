@@ -97,6 +97,10 @@ void start_frame_gen_release_watch() noexcept;
 bool frame_gen_install_skipped() noexcept;
 void note_frame_gen_install_skipped() noexcept;
 
+// True after the frame-generation release watch restored previously patched
+// shared dxgi.dll / d3d12.dll slots so a late-loaded interposer can run.
+bool frame_gen_shared_slots_restored() noexcept;
+
 } // namespace vise::core
 
 #endif // _WIN32

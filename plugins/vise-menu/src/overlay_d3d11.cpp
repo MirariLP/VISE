@@ -28,6 +28,7 @@
 
 #include "overlay_boot_wait.hpp"
 #include "overlay_glyph_ranges.hpp"
+#include "external_hud_render.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2177,6 +2178,7 @@ void OverlayD3D11::thread_main() {
 
     // Captured once. Without vise_core.dll (unit tests) settled() is immediate.
     OverlayBootWait boot_wait = OverlayBootWait::capture();
+    ExternalHudClient external_hud{};
     HudState cached_hud{};
     Clock::time_point last_hud_poll{};
     bool prev_menu_open = false;
@@ -2257,6 +2259,7 @@ void OverlayD3D11::thread_main() {
                 ShowWindow(hwnd, SW_HIDE);
                 overlay_visible = false;
             }
+            external_hud.clear();
             input.reset_all();
             host_key_guard.update(false, false);
             xinput.set_suppress_mask(0u);
@@ -2287,6 +2290,7 @@ void OverlayD3D11::thread_main() {
                 ShowWindow(hwnd, SW_HIDE);
                 overlay_visible = false;
             }
+            external_hud.clear();
             input.reset_all();
             host_key_guard.update(false, false);
             xinput.set_suppress_mask(0u);
@@ -2323,9 +2327,20 @@ void OverlayD3D11::thread_main() {
         prev_menu_open = menu_open_now;
         const HudState& hud = cached_hud;
 
-        const bool any_content = ui_->has_visible_content(hud);
-        last_any_content = any_content;
+        const bool menu_any_content = ui_->has_visible_content(hud);
+        last_any_content = menu_any_content;
         const bool hwnd_fallback = wine_runtime || d3d.mode == RenderMode::HwndFallback;
+        if (!hwnd_fallback && !popup_suppressed) {
+            (void)run_guarded_phase("frame.external_hud_poll", [&]() {
+                external_hud.poll(static_cast<float>(target_w),
+                                  static_cast<float>(target_h),
+                                  ctx ? body_font : nullptr,
+                                  ctx ? bold_font : nullptr);
+            });
+        } else {
+            external_hud.clear();
+        }
+        const bool any_content = menu_any_content || external_hud.has_commands();
         const bool ready_for_passive =
             graphics_ready || (now - first_target_ready_time) >= std::chrono::milliseconds(1500);
         const bool should_show = overlay_hwnd_should_show(
@@ -2517,6 +2532,13 @@ void OverlayD3D11::thread_main() {
             in_imgui_frame = true;
 
             ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            if (d3d.mode != RenderMode::HwndFallback && external_hud.has_commands()) {
+                (void)external_hud.render(dl,
+                                          static_cast<float>(target_w),
+                                          static_cast<float>(target_h),
+                                          body_font,
+                                          bold_font);
+            }
             ui_->render(
                 dl,
                 static_cast<float>(target_w),

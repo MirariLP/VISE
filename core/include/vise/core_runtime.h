@@ -120,6 +120,86 @@ VISE_CORE_API vise_status_t VISE_CALL vise_world_map_variant_v1(
 /* Reports whether a VISE overlay/menu is currently open and capturing input. */
 VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open);
 
+/* External HUD command stream used by vise-menu's D3D11 overlay when VISE's
+ * in-process DX12 Present hook is skipped or inactive (e.g. frame_gen_compat =
+ * safe or auto under DLSS-G / Streamline / FSR3 Frame Generation).
+ * Resolved dynamically via GetProcAddress from vise_core.dll so plugin load-
+ * time import tables remain minimal. */
+typedef enum vise_external_hud_cmd_kind {
+    VISE_EXT_HUD_CMD_NONE = 0,
+    VISE_EXT_HUD_CMD_RECT = 1,
+    VISE_EXT_HUD_CMD_RECT_OUTLINE = 2,
+    VISE_EXT_HUD_CMD_RECT_GRADIENT = 3,
+    VISE_EXT_HUD_CMD_LINE = 4,
+    VISE_EXT_HUD_CMD_TEXT = 5,
+    VISE_EXT_HUD_CMD_PUSH_CLIP = 6,
+    VISE_EXT_HUD_CMD_POP_CLIP = 7
+} vise_external_hud_cmd_kind_t;
+
+enum {
+    VISE_EXT_HUD_POLL_CAPTURE = 0u,
+    VISE_EXT_HUD_POLL_READ_ONLY = 1u << 0u
+};
+
+typedef struct vise_external_hud_cmd_v1 {
+    uint32_t kind;        /* vise_external_hud_cmd_kind_t */
+    int32_t flags;        /* gradient direction or VISE_TEXT_ALIGN_* */
+    int32_t weight;       /* VISE_TEXT_WEIGHT_* for TEXT */
+    uint32_t text_offset; /* byte offset in snapshot text pool (TEXT) */
+    uint32_t text_len;    /* byte length in snapshot text pool (TEXT) */
+    uint32_t reserved;
+    float x;              /* x or x1 */
+    float y;              /* y or y1 */
+    float w;              /* w or x2 */
+    float h;              /* h or y2 */
+    float r;
+    float g;
+    float b;
+    float a;
+    float r1;             /* gradient end color */
+    float g1;
+    float b1;
+    float a1;
+    float param0;         /* rounding (RECT/OUTLINE), size_px (TEXT), thickness (LINE) */
+    float param1;         /* thickness (OUTLINE), font_scale (TEXT) */
+} vise_external_hud_cmd_v1_t;
+
+typedef void (VISE_CALL *vise_external_hud_measure_text_fn)(
+    void* ctx,
+    const char* text,
+    uint32_t text_len,
+    float size_px,
+    int32_t weight,
+    float* out_width,
+    float* out_height);
+
+typedef struct vise_external_hud_poll_v1 {
+    uint32_t size;           /* sizeof(vise_external_hud_poll_v1_t) */
+    uint32_t flags;          /* VISE_EXT_HUD_POLL_* */
+    float viewport_width;
+    float viewport_height;
+    vise_external_hud_measure_text_fn measure_text;
+    void* measure_ctx;
+    vise_external_hud_cmd_v1_t* out_cmds;
+    uint32_t cmd_capacity;
+    uint32_t out_cmd_count;
+    char* out_text;
+    uint32_t text_capacity;
+    uint32_t out_text_bytes;
+    float out_viewport_width;
+    float out_viewport_height;
+    uint64_t out_generation;
+    int32_t out_active;      /* 1 when external HUD fallback owns rendering */
+    int32_t out_truncated;   /* 1 if caller buffer was smaller than the full frame */
+} vise_external_hud_poll_v1_t;
+
+typedef int (VISE_CALL *vise_core_poll_external_hud_v1_fn)(vise_external_hud_poll_v1_t* io_poll);
+
+/* Polls and captures one HUD frame from active vise.ui / native HUD consumers
+ * when the in-process DX12 overlay is inactive or skipped.
+ * Returns 1 on valid call (inspect out_active / out_cmd_count), 0 on invalid arg. */
+VISE_CORE_API int VISE_CALL vise_core_poll_external_hud_v1(vise_external_hud_poll_v1_t* io_poll);
+
 #ifdef __cplusplus
 }
 #endif

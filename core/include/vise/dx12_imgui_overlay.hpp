@@ -1003,6 +1003,10 @@ private:
 // Builds a public ABI 1.4 2D overlay drawing vtable backed by the active DX12 ImGui overlay.
 vise_draw_api_v1 make_public_overlay_draw_api(const Dx12ImGuiOverlay* overlay) noexcept;
 
+// Builds a public ABI 1.4 2D overlay drawing vtable targeting the thread-local
+// external HUD capture context when the in-process DX12 overlay is inactive.
+vise_draw_api_v1 make_external_overlay_draw_api(float viewport_w, float viewport_h) noexcept;
+
 } // namespace vise::core
 
 #endif // _WIN32

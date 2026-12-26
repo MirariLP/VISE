@@ -481,6 +481,7 @@ FrameGenWatch& frame_gen_watch()
 }
 
 std::atomic<bool> g_frame_gen_install_skipped{false};
+std::atomic<bool> g_frame_gen_shared_slots_restored{false};
 
 bool append_wide_path(wchar_t* dst,
                       std::size_t capacity,
@@ -757,6 +758,7 @@ void start_frame_gen_release_watch() noexcept
                     if (!frame_gen_module_arrived())
                         continue;
                     restore_frame_gen_shared_slots();
+                    g_frame_gen_shared_slots_restored.store(true, std::memory_order_release);
                     OutputDebugStringA(
                         "VISE: restored shared dxgi.dll Present/Present1/ResizeBuffers and "
                         "d3d12.dll ExecuteCommandLists after a frame-generation module loaded\n");
@@ -778,6 +780,11 @@ bool frame_gen_install_skipped() noexcept
 void note_frame_gen_install_skipped() noexcept
 {
     g_frame_gen_install_skipped.store(true, std::memory_order_release);
+}
+
+bool frame_gen_shared_slots_restored() noexcept
+{
+    return g_frame_gen_shared_slots_restored.load(std::memory_order_acquire);
 }
 
 } // namespace vise::core

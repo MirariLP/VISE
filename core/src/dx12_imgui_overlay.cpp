@@ -1,5 +1,6 @@
 #include <vise/dx12_imgui_overlay.hpp>
 #include <vise/dev_bridge.hpp>
+#include <vise/external_hud.hpp>
 #include <vise/overlay_asset_validation.hpp>
 #include <vise/overlay_hdr.hpp>
 #include "pause_button_icons.hpp"
@@ -768,6 +769,10 @@ void VISE_CALL bridge_pop_style_color(void*, int count)
 void VISE_CALL bridge_draw_rect(void*, float x, float y, float w, float h,
                                 float r, float g, float b, float a, float rounding)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_rect(x, y, w, h, r, g, b, a, rounding);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr)
         return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -780,6 +785,11 @@ void VISE_CALL bridge_draw_rect(void*, float x, float y, float w, float h,
 void VISE_CALL bridge_draw_text(void*, float x, float y, const char* text,
                                 float r, float g, float b, float a)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_text(x, y, text, 0.0f, 1.0f, VISE_TEXT_WEIGHT_REGULAR,
+                         r, g, b, a, VISE_TEXT_ALIGN_LEFT);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr || text == nullptr)
         return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -792,6 +802,10 @@ void VISE_CALL bridge_draw_text(void*, float x, float y, const char* text,
 void VISE_CALL bridge_draw_line(void*, float x1, float y1, float x2, float y2,
                                 float r, float g, float b, float a, float thickness)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_line(x1, y1, x2, y2, r, g, b, a, thickness);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr)
         return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -833,6 +847,10 @@ void VISE_CALL bridge_pop_font(void*)
 void VISE_CALL bridge_measure_text(void*, const char* text, uint32_t font_id,
                                    float* out_w, float* out_h)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->measure_text(text, 0.0f, 1.0f, VISE_TEXT_WEIGHT_REGULAR, out_w, out_h);
+        return;
+    }
     if (g_active_overlay == nullptr) {
         if (out_w != nullptr)
             *out_w = 0.0f;
@@ -846,6 +864,11 @@ void VISE_CALL bridge_measure_text(void*, const char* text, uint32_t font_id,
 void VISE_CALL bridge_draw_text_ex(void*, float x, float y, const char* text,
                                    float r, float g, float b, float a, uint32_t font_id)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_text(x, y, text, 0.0f, 1.0f, VISE_TEXT_WEIGHT_REGULAR,
+                         r, g, b, a, VISE_TEXT_ALIGN_LEFT);
+        return;
+    }
     if (g_active_overlay != nullptr)
         g_active_overlay->draw_text_ex(x, y, text, r, g, b, a, font_id);
 }
@@ -899,7 +922,18 @@ void VISE_CALL bridge_destroy_canvas(void*, uint32_t canvas_id)
 
 void VISE_CALL bridge_get_viewport_size(void*, float* out_w, float* out_h)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        if (out_w != nullptr)
+            *out_w = ext->viewport_w();
+        if (out_h != nullptr)
+            *out_h = ext->viewport_h();
+        return;
+    }
     if (g_active_overlay == nullptr) {
+        if (external_hud_buffer().is_external_active(frame_gen_shared_slots_restored())) {
+            external_hud_buffer().get_viewport_size(out_w, out_h);
+            return;
+        }
         if (out_w != nullptr)
             *out_w = 0.0f;
         if (out_h != nullptr)
@@ -911,12 +945,20 @@ void VISE_CALL bridge_get_viewport_size(void*, float* out_w, float* out_h)
 
 void VISE_CALL bridge_push_clip_rect(void*, float x, float y, float w, float h)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_push_clip_rect(x, y, w, h);
+        return;
+    }
     if (g_active_overlay != nullptr)
         g_active_overlay->push_clip_rect(x, y, w, h);
 }
 
 void VISE_CALL bridge_pop_clip_rect(void*)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_pop_clip_rect();
+        return;
+    }
     if (g_active_overlay != nullptr)
         g_active_overlay->pop_clip_rect();
 }
@@ -925,6 +967,10 @@ void VISE_CALL bridge_draw_rect_outline(void*, float x, float y, float w, float 
                                         float r, float g, float b, float a,
                                         float rounding, float thickness)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_rect_outline(x, y, w, h, r, g, b, a, rounding, thickness);
+        return;
+    }
     if (g_active_overlay != nullptr)
         g_active_overlay->draw_rect_outline(x, y, w, h, r, g, b, a, rounding, thickness);
 }
@@ -996,6 +1042,11 @@ void VISE_CALL public_draw_text(void*, float x, float y, vise_str_view_t text,
                                 float font_scale, float r, float g, float b, float a,
                                 int32_t align)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_text_view(x, y, text.data, text.len, 0.0f, font_scale,
+                              VISE_TEXT_WEIGHT_REGULAR, r, g, b, a, align);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr || !text.data || text.len == 0u)
         return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -1027,6 +1078,11 @@ void VISE_CALL public_draw_text(void*, float x, float y, vise_str_view_t text,
 void VISE_CALL public_measure_text(void*, vise_str_view_t text, float font_scale,
                                    float* out_width, float* out_height)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->measure_text_view(text.data, text.len, 0.0f, font_scale,
+                               VISE_TEXT_WEIGHT_REGULAR, out_width, out_height);
+        return;
+    }
     float w = 0.0f;
     float h = 0.0f;
     if (ImGui::GetCurrentContext() != nullptr && text.data && text.len > 0u) {
@@ -1051,6 +1107,13 @@ void VISE_CALL public_measure_text(void*, vise_str_view_t text, float font_scale
 void VISE_CALL public_draw_text_px(void*, float x, float y, vise_str_view_t text, float size_px,
                                    int32_t weight, float r, float g, float b, float a, int32_t align)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        if (!std::isfinite(size_px) || size_px <= 0.0f)
+            return;
+        ext->record_text_view(x, y, text.data, text.len, size_px, 1.0f,
+                              weight, r, g, b, a, align);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr || !text.data || text.len == 0u ||
         !std::isfinite(size_px) || size_px <= 0.0f)
         return;
@@ -1072,6 +1135,17 @@ void VISE_CALL public_draw_text_px(void*, float x, float y, vise_str_view_t text
 void VISE_CALL public_measure_text_px(void*, vise_str_view_t text, float size_px, int32_t weight,
                                       float* out_width, float* out_height)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        if (!std::isfinite(size_px) || size_px <= 0.0f) {
+            if (out_width != nullptr)
+                *out_width = 0.0f;
+            if (out_height != nullptr)
+                *out_height = 0.0f;
+            return;
+        }
+        ext->measure_text_view(text.data, text.len, size_px, 1.0f, weight, out_width, out_height);
+        return;
+    }
     float w = 0.0f;
     float h = 0.0f;
     if (ImGui::GetCurrentContext() != nullptr && text.data && text.len > 0u &&
@@ -1094,6 +1168,10 @@ void VISE_CALL public_draw_rect_gradient(void*, float x, float y, float w, float
                                          float r1, float g1, float b1, float a1,
                                          int32_t direction)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->record_rect_gradient(x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr ||
         !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
         w <= 0.0f || h <= 0.0f) {
@@ -1346,6 +1424,14 @@ vise_draw_api_v1 make_public_overlay_draw_api(const Dx12ImGuiOverlay* overlay) n
     api.update_canvas = &public_update_canvas;
     api.draw_canvas = &public_draw_canvas;
     api.destroy_canvas = &bridge_destroy_canvas;
+    return api;
+}
+
+vise_draw_api_v1 make_external_overlay_draw_api(float viewport_w, float viewport_h) noexcept
+{
+    vise_draw_api_v1 api = make_public_overlay_draw_api(nullptr);
+    api.viewport_width = (std::isfinite(viewport_w) && viewport_w > 0.0f) ? viewport_w : 0.0f;
+    api.viewport_height = (std::isfinite(viewport_h) && viewport_h > 0.0f) ? viewport_h : 0.0f;
     return api;
 }
 

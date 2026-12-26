@@ -6,6 +6,7 @@ add_library(vise_offline_core STATIC
     src/dev_bridge.cpp
     src/door_natives.cpp
     src/entity_pools.cpp
+    src/external_hud.cpp
     src/law_natives.cpp
     src/shop_catalog.cpp
     src/entry_hook.cpp

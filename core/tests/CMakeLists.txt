@@ -358,6 +358,19 @@ endif()
 add_test(NAME vise.core.frame_gen_compat COMMAND vise_frame_gen_compat_tests)
 set_tests_properties(vise.core.frame_gen_compat PROPERTIES TIMEOUT 15)
 
+add_executable(vise_external_hud_tests
+    external_hud_tests.cpp
+)
+target_link_libraries(vise_external_hud_tests PRIVATE vise::offline_core)
+target_compile_features(vise_external_hud_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_external_hud_tests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(vise_external_hud_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.external_hud COMMAND vise_external_hud_tests)
+set_tests_properties(vise.core.external_hud PROPERTIES TIMEOUT 15)
+
 add_executable(vise_weapon_register_tests
     weapon_register_tests.cpp
 )
@@ -514,6 +527,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_replaced_arrays_tests
     vise_overlay_boot_gate_tests
     vise_frame_gen_compat_tests
+    vise_external_hud_tests
     vise_item_catalog_tests
     vise_weapon_register_tests
     vise_vehicle_mod_shop_tests

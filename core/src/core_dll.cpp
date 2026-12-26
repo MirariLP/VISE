@@ -11,6 +11,7 @@
 #include <vicehook/main.h>
 #include <vise/code_locator.hpp>
 #include <vise/core_runtime.h>
+#include <vise/external_hud.hpp>
 #include <vise/fault_guard.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/game_watchdog.hpp>
@@ -262,6 +263,145 @@ vise::core::Dx12ImGuiOverlay* g_active_dx12_overlay = nullptr;
 // ViceHook draw calls read this before taking g_active_overlay_mutex.
 std::atomic<bool> g_vicehook_overlay_blocked{false};
 std::atomic<bool> g_vicehook_overlay_skip_logged{false};
+
+using LuauHasUiHandlersFn = int32_t (VISE_CALL*)(int32_t overlay_open) noexcept;
+
+// Coordinates external D3D11 HUD capture (from vise-menu.asi) when VISE's
+// in-process DX12 Present hook is skipped or inactive (e.g. frame_gen_compat
+// = safe / auto under Streamline / DLSS-G / FSR3 Frame Generation).
+class ExternalHudHost {
+public:
+    void attach(vise::offline::Core* core,
+                bool luau_ui_bound,
+                vise_luau_dispatch_ui_fn luau_dispatch_ui,
+                LuauHasUiHandlersFn luau_has_ui_handlers,
+                std::size_t vicehook_hud_callbacks) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        core_ = core;
+        luau_ui_bound_ = luau_ui_bound;
+        luau_dispatch_ui_ = luau_dispatch_ui;
+        luau_has_ui_handlers_ = luau_has_ui_handlers;
+        vicehook_hud_callbacks_ = vicehook_hud_callbacks;
+        attached_.store(true, std::memory_order_release);
+    }
+
+    void detach() noexcept
+    {
+        attached_.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mutex_);
+        core_ = nullptr;
+        luau_ui_bound_ = false;
+        luau_dispatch_ui_ = nullptr;
+        luau_has_ui_handlers_ = nullptr;
+        vicehook_hud_callbacks_ = 0u;
+        vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::disabled);
+    }
+
+    int poll(vise_external_hud_poll_v1_t* io_poll) noexcept
+    {
+        if (io_poll == nullptr || io_poll->size < sizeof(vise_external_hud_poll_v1_t))
+            return 0;
+
+        const bool slots_restored = vise::core::frame_gen_shared_slots_restored();
+        auto& buffer = vise::core::external_hud_buffer();
+        if (io_poll->viewport_width > 0.0f && io_poll->viewport_height > 0.0f)
+            buffer.set_viewport_size(io_poll->viewport_width, io_poll->viewport_height);
+
+        if (!attached_.load(std::memory_order_acquire) ||
+            !buffer.is_external_active(slots_restored)) {
+            return buffer.read_snapshot(io_poll, slots_restored);
+        }
+
+        if ((io_poll->flags & VISE_EXT_HUD_POLL_READ_ONLY) != 0u)
+            return buffer.read_snapshot(io_poll, slots_restored);
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!attached_.load(std::memory_order_acquire) ||
+            core_ == nullptr ||
+            !buffer.is_external_active(slots_restored)) {
+            return buffer.read_snapshot(io_poll, slots_restored);
+        }
+
+        const bool has_watermark = vise::core::update_reminder_state().watermark_visible();
+        const bool has_luau_hud =
+            luau_ui_bound_ && luau_dispatch_ui_ != nullptr &&
+            (luau_has_ui_handlers_ == nullptr || luau_has_ui_handlers_(0) != 0);
+        const bool has_native_hud = core_->hud_count() > vicehook_hud_callbacks_;
+
+        if (!has_watermark && !has_luau_hud && !has_native_hud) {
+            if (buffer.has_published_commands())
+                buffer.clear_published();
+            return buffer.read_snapshot(io_poll, slots_restored);
+        }
+
+        float vw = io_poll->viewport_width;
+        float vh = io_poll->viewport_height;
+        if (!(vw > 0.0f && vh > 0.0f))
+            buffer.get_viewport_size(&vw, &vh);
+
+        capture_.reset(vw, vh, io_poll->measure_text, io_poll->measure_ctx);
+        {
+            vise::core::ScopedExternalHudCapture scope(&capture_);
+            if (has_watermark) {
+                try {
+                    const std::string update_line =
+                        vise::core::update_reminder_state().watermark_update_line();
+                    if (!update_line.empty()) {
+                        vise::core::record_external_outdated_watermark(
+                            capture_,
+                            vise::core::kOutdatedWatermarkTitle.data(),
+                            vise::core::kOutdatedWatermarkTitle.size(),
+                            update_line.data(),
+                            update_line.size());
+                    }
+                } catch (...) {
+                }
+            }
+            if (has_luau_hud) {
+                const std::size_t clip_saved = capture_.save_clip_depth();
+                try {
+                    (void)luau_dispatch_ui_(0);
+                } catch (...) {
+                }
+                capture_.restore_clip_depth(clip_saved);
+            }
+            if (has_native_hud) {
+                const vise_draw_api_v1 draw_api =
+                    vise::core::make_external_overlay_draw_api(vw, vh);
+                vise::offline::Core::HudCallbackScope hud_scope{};
+                hud_scope.context = &capture_;
+                hud_scope.save = [](void* ctx) noexcept -> uint64_t {
+                    return static_cast<uint64_t>(
+                        static_cast<vise::core::ExternalHudCaptureContext*>(ctx)->save_clip_depth());
+                };
+                hud_scope.restore = [](void* ctx, uint64_t packed) noexcept {
+                    static_cast<vise::core::ExternalHudCaptureContext*>(ctx)->restore_clip_depth(
+                        static_cast<std::size_t>(packed));
+                };
+                (void)core_->dispatch_hud(&draw_api, &hud_scope);
+            }
+        }
+        buffer.publish(capture_, slots_restored);
+        return buffer.read_snapshot(io_poll, slots_restored);
+    }
+
+private:
+    std::atomic<bool> attached_{false};
+    std::mutex mutex_{};
+    vise::offline::Core* core_ = nullptr;
+    bool luau_ui_bound_ = false;
+    vise_luau_dispatch_ui_fn luau_dispatch_ui_ = nullptr;
+    LuauHasUiHandlersFn luau_has_ui_handlers_ = nullptr;
+    std::size_t vicehook_hud_callbacks_ = 0u;
+    vise::core::ExternalHudCaptureContext capture_{};
+};
+
+ExternalHudHost& external_hud_host() noexcept
+{
+    static ExternalHudHost* instance = new ExternalHudHost();
+    return *instance;
+}
 #endif
 
 struct ScriptReadableRegionEntry {
@@ -11969,7 +12109,6 @@ private:
             vise_luau_set_ui_bridge_fn luau_set_ui_bridge = nullptr;
             vise_luau_ui_bridge_v1 luau_ui_bridge{};
             bool luau_ui_bound = false;
-            using LuauHasUiHandlersFn = int32_t (VISE_CALL*)(int32_t overlay_open) noexcept;
             struct OverlayHudActiveCtx {
                 vise::core::Dx12ImGuiOverlay* overlay = nullptr;
                 vise::offline::Core* core = nullptr;
@@ -11989,6 +12128,7 @@ private:
                 ~OverlayTeardown() { reset(); }
 
                 void reset() {
+                    external_hud_host().detach();
                     if (overlay.installed()) {
                         {
                             std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
@@ -12128,6 +12268,10 @@ private:
                 overlay_hud_active_ctx.luau_has_ui_handlers =
                     manager.find_loaded_symbol<LuauHasUiHandlersFn>(
                         "vise_luau_has_ui_handlers", "vise-luau.asi");
+                vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::standby);
+                external_hud_host().attach(&core, luau_ui_bound, luau_dispatch_ui,
+                                           overlay_hud_active_ctx.luau_has_ui_handlers,
+                                           vicehook_hud_callbacks);
                 overlay.set_hud_active_fn(
                     [](void* raw) noexcept -> bool {
                         auto* const ctx = static_cast<OverlayHudActiveCtx*>(raw);
@@ -12220,6 +12364,8 @@ private:
                                         std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
                                         g_active_dx12_overlay = &overlay;
                                     }
+                                    vise::core::external_hud_buffer().set_mode(
+                                        vise::core::ExternalHudMode::dx12_active);
                                     log(VISE_LOG_INFO,
                                         vise_menu_loaded
                                             ? "DX12 ImGui overlay installed (Insert toggle yielded to vise-menu.asi)"
@@ -12229,11 +12375,17 @@ private:
 
                                 const auto hr_bits = static_cast<uint32_t>(overlay_hr);
                                 if (vise::core::is_frame_gen_safe_skip(hr_bits)) {
-                                    // The in-process DX12 hook stays off. vise-menu.asi
-                                    // keeps drawing on its external D3D11 overlay.
-                                    core.set_overlay_enabled(false);
-                                    overlay_teardown.reset();
+                                    // The in-process DX12 hook stays off so DLSS/FSR Frame Generation
+                                    // works cleanly. Keep core overlay/HUD enabled and Luau UI bridge
+                                    // bound so vise.ui and native HUD callbacks route to vise-menu's
+                                    // external D3D11 overlay.
+                                    overlay.set_hud_active_fn(nullptr, nullptr);
+                                    vise::core::external_hud_buffer().set_mode(
+                                        vise::core::ExternalHudMode::external_active);
                                     log(VISE_LOG_INFO, vise::core::frame_gen_safe_skip_message());
+                                    log(VISE_LOG_INFO,
+                                        "External HUD fallback active: vise.ui and native HUD callbacks "
+                                        "will render through VISE Menu's external D3D11 overlay");
                                     return;
                                 }
                                 if (vise::core::overlay_device_failure_is_transient(hr_bits)) {
@@ -12256,12 +12408,13 @@ private:
                                     continue;
                                 }
 
-                                core.set_overlay_enabled(false);
-                                overlay_teardown.reset();
+                                overlay.set_hud_active_fn(nullptr, nullptr);
+                                vise::core::external_hud_buffer().set_mode(
+                                    vise::core::ExternalHudMode::external_active);
                                 log(VISE_LOG_WARN,
                                     "DX12 ImGui overlay installation failed (hr=" +
                                         format_hex_u32(hr_bits) +
-                                        "); continuing without overlay");
+                                        "); routing HUD callbacks to external D3D11 overlay fallback");
                                 return;
                             }
                         } catch (...) {
@@ -12281,6 +12434,7 @@ private:
                     log(VISE_LOG_WARN, "failed to spawn DX12 ImGui overlay installer");
                 }
             } else {
+                vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::disabled);
                 log(VISE_LOG_INFO, "DX12 ImGui overlay disabled by config (enable_overlay=false)");
             }
 #endif
@@ -12936,6 +13090,25 @@ VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
     std::lock_guard<std::mutex> lk(g_active_core_mutex);
     if (g_active_core != nullptr)
         g_active_core->set_menu_open(is_open);
+}
+
+VISE_CORE_API int VISE_CALL vise_core_poll_external_hud_v1(vise_external_hud_poll_v1_t* io_poll)
+{
+    if (io_poll == nullptr || io_poll->size < sizeof(vise_external_hud_poll_v1_t))
+        return 0;
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    try {
+        return external_hud_host().poll(io_poll);
+    } catch (...) {
+        io_poll->out_active = 0;
+        io_poll->out_cmd_count = 0u;
+        io_poll->out_text_bytes = 0u;
+        io_poll->out_truncated = 0;
+        return 1;
+    }
+#else
+    return vise::core::external_hud_buffer().read_snapshot(io_poll, false);
+#endif
 }
 
 } // extern "C"
