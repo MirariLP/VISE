@@ -17,6 +17,7 @@
 #include "menu_chrome.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
+#include "overlay_glyph_ranges.hpp"
 #include "vise_version.h"
 #include "object_ped_catalog.hpp"
 #include "auto_drive_logic.hpp"
@@ -3661,6 +3662,17 @@ void test_menu_i18n_prefix_fallback() {
     CHECK(i18n.translate("BODYGUARDS (12)") == "保镖 (12)");
 }
 
+void test_upper_latin() {
+    using vise_menu::to_upper_latin;
+    CHECK(to_upper_latin("Settings 1.0") == "SETTINGS 1.0");
+    CHECK(to_upper_latin("àáâãèéêìíòóôõùúý ăđĩũơư") == "ÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝ ĂĐĨŨƠƯ");
+    CHECK(to_upper_latin("ạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ") ==
+          "ẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ");
+    CHECK(to_upper_latin("Configuración, Übersicht, Çok ı, źdźbło, ÿ") == "CONFIGURACIÓN, ÜBERSICHT, ÇOK I, ŹDŹBŁO, Ÿ");
+    CHECK(to_upper_latin("ß ÷ Меню 菜单 설정") == "ß ÷ Меню 菜单 설정");
+    CHECK(to_upper_latin("a\xFF" "b\xE1") == "A\xFF" "B\xE1");
+}
+
 void test_community_locale_packs() {
     using namespace vise_menu;
 
@@ -3678,13 +3690,14 @@ void test_community_locale_packs() {
         bool require_cyrillic;
         bool require_cjk;
     };
-    static constexpr std::array<PackExpect, 8> kPacks = {{
+    static constexpr std::array<PackExpect, 9> kPacks = {{
         {"es",    "es.json",    "Español",        false, false},
         {"pt-BR", "pt-BR.json", "Português (BR)", false, false},
         {"de",    "de.json",    "Deutsch",        false, false},
         {"fr",    "fr.json",    "Français",       false, false},
         {"ru",    "ru.json",    "Русский",        true,  false},
         {"tr",    "tr.json",    "Türkçe",         false, false},
+        {"vi",    "vi.json",    "Tiếng Việt",     false, false},
         {"ko-KR", "ko-KR.json", "한국어",         false, true},
         {"zh-TW", "zh-TW.json", "繁體中文",       false, true},
     }};
@@ -3746,6 +3759,10 @@ void test_community_locale_packs() {
                 if (is_cjk_codepoint(cp)) {
                     saw_cjk = true;
                 }
+                // The CJK fallback fonts lack letters such as U+1EBF.
+                if (std::string_view(pack.code) == "vi") {
+                    CHECK(in_overlay_primary_ranges(cp));
+                }
             }
         }
         CHECK(saw_non_ascii);
@@ -3761,10 +3778,10 @@ void test_community_locale_packs() {
         }
     }
 
-    // Load all 8 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
+    // Load all 9 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
     MenuI18n i18n(locales_dir);
     const auto avail = i18n.available_locales();
-    CHECK(avail.size() >= 10u); // en, zh-CN, de, es, fr, ko-KR, pt-BR, ru, tr, zh-TW
+    CHECK(avail.size() >= 11u); // en, zh-CN, de, es, fr, ko-KR, pt-BR, ru, tr, vi, zh-TW
     for (const auto& pack : kPacks) {
         CHECK(i18n.set_language(pack.code));
         CHECK(i18n.language() == pack.code);
@@ -3811,6 +3828,20 @@ void test_community_locale_packs() {
           "NPC로 변신 중입니다. 저장하기 전에 원래 주인공을 복원하세요.");
     CHECK(i18n.translate_builtin("Story save submitted while disguised. Restore your protagonist before saving again.") ==
           "NPC로 변신한 상태에서 저장을 요청했습니다. 다시 저장하기 전에 주인공을 복원하세요.");
+
+    CHECK(i18n.set_language("vi"));
+    CHECK(i18n.translate("MAIN MENU") == "MENU CHÍNH");
+    CHECK(i18n.translate("FILTER: Banshee") == "LỌC: Banshee");
+    CHECK(i18n.translate("Apply loadout 'Night | Plate: B' | Vehicle: Bravado Banshee (Right/F7/X: Delete)") ==
+          "Áp bộ trang bị 'Night | Plate: B' | Xe: Bravado Banshee (Phải/F7/X: Xóa)");
+    CHECK(i18n.translate("dog | Enter to spawn 'Dog' as bodyguard [0x01].") ==
+          "dog | Enter để tạo làm vệ sĩ: 'Dog' [0x01].");
+    CHECK(i18n.translate("Vice City \u2014 (1, 2, 3) [0x1234] via safe ground-sweep teleport.") ==
+          "Vice City (1, 2, 3) [0x1234] - dịch chuyển đến mặt đất an toàn.");
+    CHECK(i18n.translate_builtin("NPC disguise active. Restore your original protagonist before saving.") ==
+          "Đang cải trang thành NPC. Hãy khôi phục nhân vật chính gốc trước khi lưu.");
+    CHECK(i18n.translate_builtin("Story save submitted while disguised. Restore your protagonist before saving again.") ==
+          "Đã yêu cầu lưu cốt truyện khi đang cải trang. Hãy khôi phục nhân vật chính trước khi lưu lại.");
 
     // zh-TW ships Traditional forms, so it must not collide with the built-in
     // Simplified catalog even though both are Chinese.
@@ -6619,6 +6650,7 @@ int main() {
     test_menu_i18n_file_size_limit();
     test_menu_i18n_review_regressions();
     test_menu_i18n_prefix_fallback();
+    test_upper_latin();
     test_community_locale_packs();
     test_freecam_photo_math();
     test_perf_profiler_rolling_stats();

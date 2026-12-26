@@ -984,7 +984,12 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertTrue(self.exists("plugins/hello.asi"))
 
     def test_korean_locale_preserves_community_override(self) -> None:
-        rel = "plugins/locales/ko-KR.json"
+        self.check_locale_preserves_community_override("plugins/locales/ko-KR.json")
+
+    def test_vietnamese_locale_preserves_community_override(self) -> None:
+        self.check_locale_preserves_community_override("plugins/locales/vi.json")
+
+    def check_locale_preserves_community_override(self, rel: str) -> None:
         self.make_bundle("1")
         pack = self.bundle / rel
         pack.parent.mkdir()
@@ -997,7 +1002,12 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read(rel), '{"Settings":"custom"}')
 
     def test_korean_locale_upgrade_and_local_edits(self) -> None:
-        rel = "plugins/locales/ko-KR.json"
+        self.check_locale_upgrade_and_local_edits("plugins/locales/ko-KR.json")
+
+    def test_vietnamese_locale_upgrade_and_local_edits(self) -> None:
+        self.check_locale_upgrade_and_local_edits("plugins/locales/vi.json")
+
+    def check_locale_upgrade_and_local_edits(self, rel: str) -> None:
         self.make_bundle("1")
         pack = self.bundle / rel
         pack.parent.mkdir()
@@ -1013,7 +1023,12 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read(rel), "edited")
 
     def test_korean_locale_in_place_without_inventory(self) -> None:
-        rel = "plugins/locales/ko-KR.json"
+        self.check_locale_in_place_without_inventory("plugins/locales/ko-KR.json")
+
+    def test_vietnamese_locale_in_place_without_inventory(self) -> None:
+        self.check_locale_in_place_without_inventory("plugins/locales/vi.json")
+
+    def check_locale_in_place_without_inventory(self, rel: str) -> None:
         self.make_bundle("1")
         shutil.copytree(self.bundle, self.runner, dirs_exist_ok=True)
         self.bundle = self.runner

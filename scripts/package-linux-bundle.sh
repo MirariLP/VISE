@@ -446,7 +446,7 @@ copy_data "$LUAU_TYPES_FILE" "sdk/luau/vise.d.luau"
 
 # Official VISE Menu language packs. Custom JSON a user adds later is not in this list.
 LOCALE_DIR="${REPO_ROOT}/plugins/vise-menu/locales"
-for locale_name in de.json es.json fr.json ko-KR.json pt-BR.json ru.json tr.json zh-TW.json README.txt; do
+for locale_name in de.json es.json fr.json ko-KR.json pt-BR.json ru.json tr.json vi.json zh-TW.json README.txt; do
     if [ ! -f "${LOCALE_DIR}/${locale_name}" ]; then
         die "Required menu locale pack missing: '${LOCALE_DIR}/${locale_name}'."
     fi

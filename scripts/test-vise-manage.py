@@ -428,6 +428,7 @@ class ViseManageTests(unittest.TestCase):
             "plugins/locales/pt-BR.json",
             "plugins/locales/ru.json",
             "plugins/locales/tr.json",
+            "plugins/locales/vi.json",
             "plugins/locales/zh-TW.json",
             "plugins/locales/readme.txt",
             "plugins/locales/README.txt",
@@ -3907,8 +3908,12 @@ local api = require( --[[ shared API ]] "api")
                 {"xinput1_4.dll": b"FOREIGN", "game.exe": b"GAME", "scripts/lib/util.luau": b"-- my edit\n"},
             )
 
-    def test_korean_locale_install_preserves_active_overrides(self) -> None:
-        rel = "plugins/locales/ko-KR.json"
+    def test_former_community_locale_install_preserves_active_overrides(self) -> None:
+        for rel in ("plugins/locales/ko-KR.json", "plugins/locales/vi.json"):
+            with self.subTest(rel=rel):
+                self._check_locale_install_preserves_active_overrides(rel)
+
+    def _check_locale_install_preserves_active_overrides(self, rel: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bundle = root / "bundle.zip"

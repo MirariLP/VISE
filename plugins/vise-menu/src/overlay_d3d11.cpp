@@ -27,6 +27,7 @@
 #include <vise.hpp>
 
 #include "overlay_boot_wait.hpp"
+#include "overlay_glyph_ranges.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,7 @@
 #include <exception>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace vise_menu {
@@ -1189,15 +1191,7 @@ bool file_exists_ansi(const char* path) noexcept {
 }
 
 ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t count, float size_px) {
-    static constexpr ImWchar kOverlayGlyphRanges[] = {
-        0x0020, 0x00FF, // Basic Latin + Latin-1 Supplement (es, pt-BR, de, fr accents)
-        0x0100, 0x024F, // Latin Extended-A & B (œ, Œ, Ÿ, Central/Eastern European)
-        0x0400, 0x052F, // Cyrillic + Cyrillic Supplement (ru)
-        0x2010, 0x2027, // General Punctuation (en-dash, em-dash, quotes, bullet, ellipsis)
-        0x20AC, 0x20AC, // Euro sign
-        0x2190, 0x2199, // Arrows
-        0,
-    };
+    static_assert(std::is_same_v<ImWchar, std::uint16_t>);
 
     ImFontConfig cfg{};
     cfg.OversampleH = 2;
@@ -1206,7 +1200,7 @@ ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t 
 
     for (std::size_t i = 0; i < count; ++i) {
         if (file_exists_ansi(candidates[i])) {
-            if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, kOverlayGlyphRanges)) {
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, kOverlayPrimaryRanges)) {
                 return f;
             }
         }
@@ -1304,7 +1298,7 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
     };
 
     // Build exact fallback glyph range for codepoints not already covered by the primary
-    // Latin/Latin-Extended/Cyrillic font (so Segoe UI renders es/pt-BR/de/fr/ru natively,
+    // Latin/Latin-Extended/Cyrillic font (so Segoe UI renders es/pt-BR/de/fr/ru/vi natively,
     // while YaHei merges cleanly for CJK and other scripts).
     cjk_ranges.clear();
     ImFontGlyphRangesBuilder builder;
@@ -1314,13 +1308,7 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
         std::size_t cpos = 0u;
         std::uint32_t cp = 0u;
         while (decode_utf8_codepoint(corpus, cpos, cp)) {
-            const bool in_primary =
-                (cp >= 0x0020u && cp <= 0x024Fu) ||
-                (cp >= 0x0400u && cp <= 0x052Fu) ||
-                (cp >= 0x2010u && cp <= 0x2027u) ||
-                cp == 0x20ACu ||
-                (cp >= 0x2190u && cp <= 0x2199u);
-            if (!in_primary && cp > 0x007Fu && cp <= 0xFFFFu) {
+            if (!in_overlay_primary_ranges(cp) && cp > 0x007Fu && cp <= 0xFFFFu) {
                 builder.AddChar(static_cast<ImWchar>(cp));
                 if (cp >= 0xAC00u && cp <= 0xD7A3u) {
                     has_hangul = true;

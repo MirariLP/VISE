@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Vietnamese (`vi`) Menu Locale (`plugins/vise-menu/`, `core/`, `scripts/`):** adds `plugins/vise-menu/locales/vi.json` (4,391 entries, matching `ko-KR`) and loads Latin Extended Additional (`U+1E00–U+1EFF`) from the menu's main font in both the Direct3D 11 and Direct3D 12 overlays, so letters such as `ế` and `ộ` no longer fall through to the CJK fallback font. Both installers keep a `vi.json` that a player added by hand.
+
+### Fixed
+
+- **Accented Letters in VISE Menu Headings and Search (`plugins/vise-menu/`):** section headings and page titles now put accented Latin letters in upper case too (`CONFIGURACIÓN`, not `CONFIGURACIóN`), and search ignores case for Vietnamese letters.
+
 ## [1.0.0] - 2026-12-26
 
 [Full release notes](docs/releases/v1.0.0.md)

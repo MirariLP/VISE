@@ -114,6 +114,9 @@ std::uint32_t fold_codepoint(std::uint32_t cp) noexcept {
     if (cp >= 0x0100u && cp <= 0x017Eu && (cp % 2u) == 0u) {
         return cp + 1u;
     }
+    if (cp == 0x01A0u || cp == 0x01AFu || (cp >= 0x1EA0u && cp <= 0x1EFEu && (cp % 2u) == 0u)) {
+        return cp + 1u; // Vietnamese: Ơ, Ư and the letters with a dot, a hook or two marks
+    }
     return cp;
 }
 
@@ -1089,7 +1092,7 @@ std::string compact_crumb_label(const std::string& menu_id, const std::string& s
     if (paren != std::string::npos && paren > 2u && !s.empty() && s.back() == ')') {
         s.erase(paren);
     }
-    s = to_upper_ascii(s);
+    s = to_upper_latin(s);
     constexpr std::string_view kMenuSuffix = " MENU";
     if (s.size() > kMenuSuffix.size() &&
         s.compare(s.size() - kMenuSuffix.size(), kMenuSuffix.size(), kMenuSuffix) == 0) {
@@ -2899,7 +2902,7 @@ void MenuUi::rebuild_filtered_indices() {
 std::string MenuUi::breadcrumb_text() const {
     const std::string leaf = active_page_.subtitle.empty()
         ? (current_menu_id_ == "main" ? global_menu_i18n().translate("MAIN MENU") : to_upper_ascii(current_menu_id_))
-        : to_upper_ascii(active_page_.subtitle);
+        : to_upper_latin(active_page_.subtitle);
     if (nav_titles_.empty()) {
         return leaf;
     }
@@ -3587,7 +3590,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         if (nav_titles_.empty()) {
             const std::string subtitle = active_page_.subtitle.empty()
                 ? global_menu_i18n().translate("MAIN MENU")
-                : to_upper_ascii(active_page_.subtitle);
+                : to_upper_latin(active_page_.subtitle);
             const ImVec2 sub_sz = measure_utf8_text(f_bold, sub_size, subtitle.c_str(), 0.0f, fb);
             const float sub_text_y = snap_px(sub_y + (sub_h - sub_sz.y) * 0.5f);
             draw_utf8_text(dl, f_bold, sub_size, ImVec2(menu_x + pad_x, sub_text_y), pal.accent, subtitle.c_str(), 0.0f, fb);
@@ -3822,7 +3825,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     dl->AddRectFilled(
                         ImVec2(menu_x, ry0), ImVec2(menu_x + menu_w - scroll_reserve, ry1),
                         IM_COL32(0, 0, 0, 72));
-                    const std::string hdr = to_upper_ascii(row.label);
+                    const std::string hdr = to_upper_latin(row.label);
                     const float hdr_size = std::clamp(body_ref * 0.78f, 11.5f, 14.5f) * text_scale;
                     const ImVec2 hsz = measure_utf8_text(f_bold, hdr_size, hdr.c_str(), 0.0f, fb);
                     const float hy = snap_px(rcy - hsz.y * 0.5f);

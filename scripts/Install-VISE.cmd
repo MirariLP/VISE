@@ -2050,6 +2050,12 @@ function Wait-ForRunnerClosed {
     }
 }
 
+# Packs that players had already added by hand before VISE shipped them.
+function Test-FormerCommunityLocale {
+    param([Parameter(Mandatory = $true)][string]$Rel)
+    return $Rel -in @('plugins/locales/ko-KR.json', 'plugins/locales/vi.json')
+}
+
 # Old in-place installs could record unrelated runner files. Apply the same
 # payload boundaries on install and uninstall, even to a recorded path.
 function Test-ManagedPayload {
@@ -2130,7 +2136,7 @@ function Get-InPlaceFallbackFiles {
     foreach ($raw in $candidates) {
         $rel = ($raw -replace '\\', '/').Trim()
         # An in-place community translation is not proof of a bundled pack.
-        if ($rel -ieq 'plugins/locales/ko-KR.json') { continue }
+        if (Test-FormerCommunityLocale -Rel $rel) { continue }
         if ($found.ContainsKey($rel) -or -not (Test-ManagedPayload -Rel $rel)) { continue }
         $liveRel = Resolve-DisabledRel -Dir $Dir -Rel $rel
         $full = Join-Path $Dir ($liveRel -replace '/', '\')
@@ -2198,8 +2204,8 @@ function Copy-DirectoryRecursiveTracked {
             # Nothing is copied, so keep the earlier record: a differing file then counts as edited.
             $NewHashes[$trackKey] = $oldHash
         } else {
-            # Korean was previously a community override. Only replace our own unedited copy.
-            if ($trackKey -ieq 'plugins/locales/ko-KR.json' -and [System.IO.File]::Exists($destFile) -and
+            # The file may be the player's own pack. Only replace our own unedited copy.
+            if ((Test-FormerCommunityLocale -Rel $trackKey) -and [System.IO.File]::Exists($destFile) -and
                 (-not $oldHash -or (Get-FileSha256Lower -LiteralPath $destFile) -cne $oldHash)) {
                 Write-Info "Preserved existing $destRel"
                 continue
@@ -4011,7 +4017,7 @@ function Invoke-UninstallCore {
         if (-not [System.IO.File]::Exists($full) -or $existingTargets.Contains($liveRel)) { continue }
         $recorded = $record.Hashes[$normRel]
         if (($normRel -ieq 'vise.ini' -or $normRel -ieq 'ViceHook.ini' -or
-             $normRel -ieq 'plugins/locales/ko-KR.json' -or $normRel -like 'mods/*') -and
+             (Test-FormerCommunityLocale -Rel $normRel) -or $normRel -like 'mods/*') -and
             (-not $recorded -or (Get-FileSha256Lower -LiteralPath $full) -cne $recorded)) {
             $keptEdited.Add($liveRel)
             continue

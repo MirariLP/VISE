@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <span>
 #include <system_error>
 #include <utility>
 
@@ -244,6 +245,7 @@ std::string default_display_name_for_code(std::string_view code) {
     if (code == "it")    return "Italiano";
     if (code == "pl")    return "Polski";
     if (code == "tr")    return "Türkçe";
+    if (code == "vi")    return "Tiếng Việt";
     return std::string(code);
 }
 
@@ -2271,6 +2273,23 @@ constexpr std::pair<std::string_view, std::string_view> kKoreanSaveWarnings[] = 
     {"Story save submitted while disguised. Restore your protagonist before saving again.",
      "NPC로 변신한 상태에서 저장을 요청했습니다. 다시 저장하기 전에 주인공을 복원하세요."},
 };
+constexpr std::pair<std::string_view, std::string_view> kVietnameseSaveWarnings[] = {
+    {"NPC disguise active. Restore your original protagonist before saving.",
+     "Đang cải trang thành NPC. Hãy khôi phục nhân vật chính gốc trước khi lưu."},
+    {"Story save submitted while disguised. Restore your protagonist before saving again.",
+     "Đã yêu cầu lưu cốt truyện khi đang cải trang. Hãy khôi phục nhân vật chính trước khi lưu lại."},
+};
+
+std::span<const std::pair<std::string_view, std::string_view>> builtin_save_warnings(std::string_view code) noexcept {
+    if (code == "ko-KR") return kKoreanSaveWarnings;
+    if (code == "vi") return kVietnameseSaveWarnings;
+    return {};
+}
+
+// Packs that translate the reusable phrases of catalogue help, not only whole sentences.
+bool composes_catalogue_help(std::string_view code) noexcept {
+    return code == "ko-KR" || code == "vi";
+}
 
 constexpr std::string_view kPrefixBoundaries = ": ('\"";
 
@@ -2438,6 +2457,35 @@ void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
         out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
         out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
     }
+}
+
+std::string to_upper_latin(std::string_view text) {
+    const auto upper = [](std::uint32_t cp) noexcept -> std::uint32_t {
+        const auto in = [cp](std::uint32_t first, std::uint32_t last) { return cp >= first && cp <= last; };
+        if (in(0x0061u, 0x007Au) || (in(0x00E0u, 0x00FEu) && cp != 0x00F7u)) return cp - 0x20u;
+        if (cp == 0x00FFu) return 0x0178u; // ÿ
+        if (cp == 0x0131u) return 0x0049u; // ı
+        const bool odd = (cp % 2u) != 0u;
+        // Pairs of upper then lower. In two stretches of Latin Extended-A the lower one is even.
+        if ((in(0x0100u, 0x0137u) || in(0x014Au, 0x0177u) || in(0x01A0u, 0x01A5u) ||
+             in(0x1E00u, 0x1E95u) || in(0x1EA0u, 0x1EFFu)) && odd) return cp - 1u;
+        if ((in(0x0139u, 0x0148u) || in(0x0179u, 0x017Eu) || cp == 0x01B0u) && !odd) return cp - 1u;
+        return cp;
+    };
+    std::string out;
+    out.reserve(text.size());
+    std::size_t pos = 0u;
+    while (pos < text.size()) {
+        const std::size_t start = pos;
+        std::uint32_t cp = 0u;
+        if (decode_utf8_codepoint(text, pos, cp)) {
+            append_utf8_codepoint(out, upper(cp));
+        } else {
+            out.push_back(text[start]);
+            pos = start + 1u;
+        }
+    }
+    return out;
 }
 
 std::filesystem::path resolve_default_locales_dir() {
@@ -2760,7 +2808,7 @@ std::string MenuI18n::translate_locked(const std::string& code, std::string_view
         if (const auto exact = lookup_override(key); !exact.empty()) {
             return std::string(exact);
         }
-        if (code == "ko-KR") {
+        if (composes_catalogue_help(code)) {
             // Catalogue help combines reusable phrases with model IDs, hashes and coordinates.
             // Preserve the variable fields and never interpret a translation as a format string.
             using V = std::string_view;
@@ -2972,10 +3020,8 @@ std::string MenuI18n::translate(std::string_view key) const {
 std::string MenuI18n::translate_builtin(std::string_view key) const {
     std::lock_guard<std::mutex> lk(mutex_);
     // Save warnings must remain independent of user-editable locale files.
-    if (active_language_ == "ko-KR") {
-        for (const auto& [source, text] : kKoreanSaveWarnings) {
-            if (key == source) return std::string(text);
-        }
+    for (const auto& [source, text] : builtin_save_warnings(active_language_)) {
+        if (key == source) return std::string(text);
     }
     if (active_language_ == "zh-CN") {
         const auto& tbl = builtin_zh_cn_table();
@@ -3015,9 +3061,7 @@ std::string MenuI18n::collect_active_utf8_corpus() const {
         corpus += ov.display_name;
         corpus.push_back(' ');
     }
-    if (active_language_ == "ko-KR") {
-        for (const auto& warning : kKoreanSaveWarnings) corpus += warning.second;
-    }
+    for (const auto& warning : builtin_save_warnings(active_language_)) corpus += warning.second;
     if (active_language_ == "zh-CN") {
         for (const auto& [k, v] : builtin_zh_cn_table()) {
             (void)k;

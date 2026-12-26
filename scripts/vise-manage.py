@@ -2123,8 +2123,15 @@ _OFFICIAL_LOCALE_FILES = frozenset({
     "plugins/locales/pt-br.json",
     "plugins/locales/ru.json",
     "plugins/locales/tr.json",
+    "plugins/locales/vi.json",
     "plugins/locales/zh-tw.json",
     "plugins/locales/readme.txt",
+})
+
+# Packs that players had already added by hand before VISE shipped them.
+_FORMER_COMMUNITY_LOCALES = frozenset({
+    "plugins/locales/ko-kr.json",
+    "plugins/locales/vi.json",
 })
 
 
@@ -3248,11 +3255,11 @@ def cmd_install(args: argparse.Namespace) -> int:
             continue
         current = sha256_file(dest)
         previous = installed.get(rel.lower() if platform == "windows" else rel)
-        # A community Korean pack can predate official support. Even identical
+        # A community pack can predate official support. Even identical
         # bytes do not establish ownership for a later uninstall.
-        if rel.lower() == "plugins/locales/ko-kr.json" and current != previous:
+        if rel.lower() in _FORMER_COMMUNITY_LOCALES and current != previous:
             selected.pop(rel)
-            actions.append({"action": "keep", "path": rel, "detail": "preserved custom Korean translation"})
+            actions.append({"action": "keep", "path": rel, "detail": "preserved custom translation"})
             continue
         if current == sha256_bytes(payload):
             unchanged.add(rel)

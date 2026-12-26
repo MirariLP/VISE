@@ -14050,6 +14050,23 @@ void test_handling_submenu_and_i18n_ui_rendering() {
         search_ui.clear_filter();
         CHECK(search_ui.filtered_row_count() == 2);
 
+        MenuPage accent_page{};
+        accent_page.id = "accent_search_test";
+        accent_page.searchable = true;
+        for (const char* label : {"Điểm đến ưa thích", "Bảo vệ lượt chơi"}) {
+            MenuRow r{};
+            r.kind = RowKind::Action;
+            r.label = label;
+            accent_page.rows.push_back(std::move(r));
+        }
+        MenuUi accent_ui;
+        accent_ui.set_page_builder([accent_page](const std::string&) { return accent_page; });
+        accent_ui.set_open(true);
+        for (const char* query : {"ƯA THÍCH", "ĐIỂM ĐẾN", "BẢO VỆ", "CHƠI"}) {
+            accent_ui.set_filter_text(query);
+            CHECK(accent_ui.filtered_row_count() == 1);
+        }
+
         // Regression checks for review findings: exact wardrobe override priority,
         // scoped prop.model lookup vs bare-model expansion, and pinyin lookup with
         // model-ID suffixes while keeping full-label aliases first.

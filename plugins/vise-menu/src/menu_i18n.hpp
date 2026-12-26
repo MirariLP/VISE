@@ -83,6 +83,9 @@ struct LocaleDescriptor {
 [[nodiscard]] bool string_contains_cjk(std::string_view text) noexcept;
 void append_utf8_codepoint(std::string& out, std::uint32_t cp);
 
+// Upper case for headings: Latin letters with their accents. Other scripts stay as they are.
+[[nodiscard]] std::string to_upper_latin(std::string_view text);
+
 // Resolves default `<vise-menu.asi dir>/locales` directory.
 [[nodiscard]] std::filesystem::path resolve_default_locales_dir();
 

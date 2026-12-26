@@ -475,7 +475,7 @@ if ($includeMenuBool) {
         # extra plugins/locales/*.json the user created alone.
         $localeDir = Join-Path $RepoRoot 'plugins/vise-menu/locales'
         $localePacks = @(Get-ChildItem -LiteralPath $localeDir -Filter '*.json' -File | Sort-Object -Property Name)
-        foreach ($requiredLocale in @('de.json', 'es.json', 'fr.json', 'ko-KR.json', 'pt-BR.json', 'ru.json', 'tr.json', 'zh-TW.json')) {
+        foreach ($requiredLocale in @('de.json', 'es.json', 'fr.json', 'ko-KR.json', 'pt-BR.json', 'ru.json', 'tr.json', 'vi.json', 'zh-TW.json')) {
             if (@($localePacks | ForEach-Object { $_.Name }) -notcontains $requiredLocale) {
                 throw "Required menu locale pack missing: '$(Join-Path $localeDir $requiredLocale)'."
             }

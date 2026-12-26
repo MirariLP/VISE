@@ -3549,6 +3549,7 @@ void add_crisp_default_font(ImGuiIO& io, float ui_scale)
     static constexpr ImWchar kDefaultRanges[] = {
         0x0020, 0x024F, // Basic Latin + Latin Supplement + Latin Extended-A/B
         0x0400, 0x04FF, // Cyrillic
+        0x1E00, 0x1EFF, // Latin Extended Additional (Vietnamese)
         0x2000, 0x206F, // General Punctuation
         0,
     };
