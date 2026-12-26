@@ -68,7 +68,7 @@ if ($LASTEXITCODE -ne 0) { throw 'External SDK build failed' }
 
 $dumpbin = Get-ViseDumpbin
 $abiExports = @('vise_plugin_init', 'vise_plugin_shutdown')
-$luauExports = $abiExports + @('vise_luau_dev_eval', 'vise_luau_dev_list_scripts', 'vise_luau_dev_reload', 'vise_luau_dispatch_ui', 'vise_luau_flush_storage', 'vise_luau_queue_source', 'vise_luau_set_anim_pose_bridge', 'vise_luau_set_gameui_bridge', 'vise_luau_set_item_catalog_bridge', 'vise_luau_set_shop_bridge', 'vise_luau_set_spawn_bridge', 'vise_luau_set_test_key', 'vise_luau_set_test_pad', 'vise_luau_set_test_weapon_catalog', 'vise_luau_set_ui_bridge', 'vise_luau_set_weapon_bridge', 'vise_luau_test_arg', 'vise_luau_watch_directory')
+$luauExports = $abiExports + @('vise_luau_dev_eval', 'vise_luau_dev_list_scripts', 'vise_luau_dev_reload', 'vise_luau_dispatch_ui', 'vise_luau_flush_storage', 'vise_luau_has_ui_handlers', 'vise_luau_queue_source', 'vise_luau_set_anim_pose_bridge', 'vise_luau_set_gameui_bridge', 'vise_luau_set_item_catalog_bridge', 'vise_luau_set_shop_bridge', 'vise_luau_set_spawn_bridge', 'vise_luau_set_test_key', 'vise_luau_set_test_pad', 'vise_luau_set_test_weapon_catalog', 'vise_luau_set_ui_bridge', 'vise_luau_set_weapon_bridge', 'vise_luau_test_arg', 'vise_luau_watch_directory')
 Confirm-SdkExports -Dumpbin $dumpbin -Module (Join-Path $kit 'bin/vise-luau.asi') -Expected $luauExports
 
 $hostExe = Join-Path $kit 'bin/vise-sdk-host.exe'
