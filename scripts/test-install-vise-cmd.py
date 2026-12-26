@@ -1097,7 +1097,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.make_bundle("1")
         (self.bundle / "ViceHook.dll").write_bytes(b"bundled compatibility bridge")
         result = self.run_installer("/install")
-        self.assertIn("ViceHook 0.30.0 / Kerosene-compatible bridge", result)
+        self.assertIn("ViceHook 0.34.0 / Kerosene-compatible bridge", result)
         self.assertEqual(self.read("ViceHook.dll"), "bundled compatibility bridge")
         self.assertFalse(self.exists("plugins/ViceHook.dll"))
         self.assertEqual(self.read("plugins/ViceHook.dll.pre-vise.bak"), "standalone plugin bridge")

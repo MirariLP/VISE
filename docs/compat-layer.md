@@ -25,7 +25,7 @@ VISE includes an official, clean-room MIT compatibility layer so existing **Vice
 
 ## Offline bundled Kerosene
 
-Windows runner bundles install Kerosene with no GitHub download at runtime. [`packaging/kerosene.json`](../packaging/kerosene.json) pins the tested `ACDevkit/Kerosene` release (`v0.14.5-alpha`, MIT, ViceHook ABI `0.30.0`) and its SHA-256. The release build downloads that asset once, rejects a hash mismatch, strips `ViceHook.dll`, `xinput1_4.dll`, `SDL3.dll`, and the self-updater, and packs the rest as `optional/kerosene.zip` beside `licenses/Kerosene.txt`.
+Windows runner bundles install Kerosene with no GitHub download at runtime. [`packaging/kerosene.json`](../packaging/kerosene.json) pins the tested `ACDevkit/Kerosene` release (`v0.15.0-alpha`, MIT, ViceHook ABI `0.34.0`) and its SHA-256. The release build downloads that asset once, rejects a hash mismatch, strips `ViceHook.dll`, `xinput1_4.dll`, `SDL3.dll`, and the self-updater, and packs the rest as `optional/kerosene.zip` beside `licenses/Kerosene.txt`.
 
 `Install-VISE.cmd` reads only that zip (or a local `-KeroseneZip` path). An `http://` or `https://` Kerosene URL is refused. The trainer picker offers **VISE Menu**, **Kerosene + VISE Menu**, **Kerosene only**, and **None**. Kerosene choices extract `plugins/Kerosene.asi` and `plugins/Kerosene/`, then bind those plugins to VISE's `ViceHook.dll` bridge so the pinned Kerosene build cannot drift ahead of the bridge. The installer writes `ViceHook.ini` with `reload_key=145` (Scroll Lock): Kerosene keeps `F4`, and VISE Menu keeps `Insert` on a fresh install.
 

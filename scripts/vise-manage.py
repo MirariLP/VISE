@@ -3241,7 +3241,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             })
             actions.append({
                 "action": "remove", "path": "plugins/ViceHook.dll",
-                "detail": "using the bundled ViceHook 0.30.0 / Kerosene-compatible bridge at the runner root",
+                "detail": "using the bundled ViceHook 0.34.0 / Kerosene-compatible bridge at the runner root",
             })
 
     for rel, payload in sorted(selected.items()):
@@ -3287,7 +3287,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             backups.append((dest, backup, current))
             detail = f"existing {dest.name} -> {backup.name}"
             if rel == "ViceHook.dll" and not inspect_binary_file(dest).exports_vise_vicehook_bind:
-                detail = (f"replacing standalone ViceHook.dll with the bundled ViceHook 0.30.0 / "
+                detail = (f"replacing standalone ViceHook.dll with the bundled ViceHook 0.34.0 / "
                           f"Kerosene-compatible bridge; uninstall restores {backup.name}")
             actions.append({"action": "backup", "path": rel, "detail": detail})
         actions.append({"action": "update", "path": rel, "detail": f"{len(payload)} bytes{note}"})

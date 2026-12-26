@@ -3838,7 +3838,7 @@ function Invoke-InstallCore {
 
         $committed = $true
         foreach ($location in $retiredViceHooks) {
-            Write-Ok "Replaced standalone $location. VISE installed its ViceHook 0.30.0 / Kerosene-compatible bridge. Uninstall restores the backup."
+            Write-Ok "Replaced standalone $location. VISE installed its ViceHook 0.34.0 / Kerosene-compatible bridge. Uninstall restores the backup."
         }
 
         # 7. Summary banner.

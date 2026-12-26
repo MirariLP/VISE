@@ -748,7 +748,7 @@ $bundleManifestText = @(
     '  "platform": "windows-x64",'
     '  "target_build": "1.0.2.1",'
     '  "abi": "1.1",'
-    '  "vicehook_abi": "0.30.0",'
+    '  "vicehook_abi": "0.34.0",'
     "  `"features`": $featuresJson,"
     if ($Kelvaroq) {
         '  "entry_hook": "vise_kelvaroq_hook.dll",'
