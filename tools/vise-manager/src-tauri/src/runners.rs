@@ -408,19 +408,37 @@ fn clean_lexical(path: &Path) -> PathBuf {
 }
 
 fn resolve_path(path: &Path) -> PathBuf {
-    match fs::canonicalize(path) {
-        Ok(canon) => strip_verbatim_prefix(canon),
-        Err(_) => {
-            let stripped = strip_verbatim_prefix(path.to_path_buf());
-            if stripped.is_absolute() {
-                clean_lexical(&stripped)
-            } else if let Ok(cwd) = std::env::current_dir() {
-                clean_lexical(&strip_verbatim_prefix(cwd).join(stripped))
-            } else {
-                clean_lexical(&stripped)
-            }
-        }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return strip_verbatim_prefix(canon);
     }
+    let stripped = strip_verbatim_prefix(path.to_path_buf());
+    let abs = if stripped.is_absolute() {
+        clean_lexical(&stripped)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        clean_lexical(&strip_verbatim_prefix(cwd).join(stripped))
+    } else {
+        clean_lexical(&stripped)
+    };
+    // Canonicalize the deepest existing ancestor so Windows 8.3 short paths (e.g. RUNNER~1)
+    // expand consistently even for not-yet-created subdirectories like `<Coroq>\VISE-Hook`.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = strip_verbatim_prefix(canon_parent);
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return clean_lexical(&out);
+        }
+        cur = parent;
+    }
+    abs
 }
 
 /// Normalize a path into a deduplication key (case-insensitive on Windows).
