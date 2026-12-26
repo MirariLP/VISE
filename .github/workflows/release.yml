@@ -330,29 +330,61 @@ jobs:
 
   vise-manager-win:
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.13'
-      - name: Install VISE Manager build dependencies
+      - name: Ensure latest stable Rust toolchain
         shell: pwsh
-        run: python -m pip install --upgrade pip pywebview pyinstaller pytest
-      - name: Test, build, self-test, and zip VISE Manager
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Test, build, self-test, and zip native Rust VISE Manager
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
           $version = if ($tag -match '^v(.+)$') { $Matches[1] } else { $tag }
-          $outDir = Join-Path $env:RUNNER_TEMP 'vise-manager-build'
+          $manifest = 'tools/vise-manager/src-tauri/Cargo.toml'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'vise-manager-target'
+
+          node --check tools/vise-manager/web/app.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cargo test --manifest-path $manifest --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cargo build --release --manifest-path $manifest --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exePath = Join-Path $env:CARGO_TARGET_DIR 'release\VISE-Manager.exe'
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Missing built native VISE-Manager.exe at '$exePath'"
+          }
+
+          $verLog = Join-Path $env:RUNNER_TEMP 'vise-manager-version.txt'
+          $pVer = Start-Process -FilePath $exePath -ArgumentList '--version' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $verLog
+          if ($pVer.ExitCode -ne 0) { throw "VISE-Manager.exe --version exited with $($pVer.ExitCode)" }
+          $verOut = (Get-Content -LiteralPath $verLog -Raw).Trim()
+          Write-Host "VISE-Manager --version: $verOut"
+          if ($verOut -notlike 'VISE Manager*') { throw "Unexpected --version output: $verOut" }
+
+          $stLog = Join-Path $env:RUNNER_TEMP 'vise-manager-selftest.txt'
+          $pSt = Start-Process -FilePath $exePath -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stLog
+          if ($pSt.ExitCode -ne 0) { throw "VISE-Manager.exe --self-test exited with $($pSt.ExitCode)" }
+          $stOut = (Get-Content -LiteralPath $stLog -Raw).Trim()
+          Write-Host "VISE-Manager --self-test: $stOut"
+          if ($stOut -notlike '*self-test OK*') { throw "Unexpected --self-test output: $stOut" }
+
           $assetsDir = Join-Path (Get-Location).Path 'build/release-assets'
           New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
           $zipPath = Join-Path $assetsDir "VISE-Manager-$version-windows-x64.zip"
-          python tools/vise-manager/build.py --out-dir $outDir --zip $zipPath --allow-c-drive
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Compress-Archive -LiteralPath $exePath -DestinationPath $zipPath -CompressionLevel Optimal
           if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
             throw "Missing packaged VISE Manager archive at '$zipPath'"
           }
