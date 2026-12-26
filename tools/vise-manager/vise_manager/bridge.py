@@ -369,9 +369,13 @@ class ManagerBridge:
         self._startup_slug = startup_slug
         self._ui_ready = False
         self._hub_override = (env if env is not None else os.environ).get("VISE_HUB_URL")
-        self._settings_path = settings_path
+        self._settings_path = (
+            settings_path
+            if settings_path is not None
+            else (settings_mod.default_settings_path(env) if env is not None else None)
+        )
         self._work_dir = work_dir or settings_mod.updates_work_dir(env)
-        self._settings = settings if settings is not None else settings_mod.load_settings(settings_path)
+        self._settings = settings if settings is not None else settings_mod.load_settings(self._settings_path)
 
         # Injectable backend hooks for deterministic offline tests.
         self._detect_fn = detect_fn or runners_mod.detect_runners

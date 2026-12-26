@@ -837,7 +837,10 @@ def test_grouped_loose_asset_count_collapses_stream_addon_folder(tmp_path: Path)
     assert summary["grouped_loose_assets"] == 2
     assert summary["grouped_total"] == 5  # 1 plugin + 1 script + 1 package + 2 grouped loose
 
-    bridge = ManagerBridge(env={"LOCALAPPDATA": str(tmp_path / "local"), "APPDATA": str(tmp_path / "roaming")})
+    bridge = ManagerBridge(
+        env={"LOCALAPPDATA": str(tmp_path / "local"), "APPDATA": str(tmp_path / "roaming")},
+        settings_path=tmp_path / "local" / "VISE" / "manager-settings.json",
+    )
     added = bridge.add_custom_runner_path(str(runner))
     assert added["ok"] is True
     inst = next(i for i in added["state"]["installs"] if i["runner_dir"].lower() == str(runner.resolve()).lower())
