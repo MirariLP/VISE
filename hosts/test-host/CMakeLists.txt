@@ -135,6 +135,9 @@ if(BUILD_TESTING)
     target_link_libraries(vise_game_ui_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_game_ui_tests)
     add_test(NAME vise.offline.core.game_ui COMMAND vise_game_ui_tests)
+    # Filling the variant pool bakes 2,048 images, which is slow in Debug.
+    add_test(NAME vise.offline.core.map_sprite_variants COMMAND vise_game_ui_tests --map-sprite-variants)
+    set_tests_properties(vise.offline.core.map_sprite_variants PROPERTIES TIMEOUT 90)
 
     add_executable(vise_map_shapes_tests map_shapes_tests.cpp)
     target_link_libraries(vise_map_shapes_tests PRIVATE vise::offline_core)

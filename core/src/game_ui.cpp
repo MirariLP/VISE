@@ -822,6 +822,9 @@ constexpr uint32_t map_list_sprite_return_rva = 0x5A05D8Du + 5u;
 constexpr uint32_t map_sizing_return_rva = 0x13016FCu + 5u;
 constexpr std::size_t map_sprite_entry_size = 0x10u;
 constexpr uint32_t map_sprite_first = 0x4D535052u; // "MSPR"
+constexpr uint32_t map_variant_first = 0x4D534000u;
+static_assert(map_variant_first >= map_row_first + map_row_slot_count &&
+              map_variant_first + GameUiRuntime::map_variant_capacity <= map_sprite_first);
 constexpr auto map_sprite_slot_count =
     std::tuple_size_v<decltype(GameUiRuntime::map_sprite_active)>;
 constexpr auto map_sprite_pool_count =
@@ -15723,7 +15726,8 @@ bool is_our_map_sprite(uint32_t key) noexcept
 // One of VISE's sprite hashes: a slot or a made secondary record.
 bool is_vise_map_sprite_key(uint32_t key) noexcept
 {
-    return is_our_map_sprite(key) || key - map_sprite_second_first < map_sprite_pool_count;
+    return is_our_map_sprite(key) || key - map_sprite_second_first < map_sprite_pool_count ||
+           key - map_variant_first < GameUiRuntime::map_variant_capacity;
 }
 
 // Drops the swaps answering with `sprite` (under map_sprites_mutex).
@@ -16137,7 +16141,8 @@ void drain_one_pending_map_sprite_release(GameUiRuntime& runtime) noexcept
 vise_status_t map_sprite_add_impl(
     GameUiRuntime& runtime,
     const vise_gameui_map_sprite_v1* sprite,
-    uint32_t* out_sprite) noexcept
+    uint32_t* out_sprite,
+    const void** variant = nullptr) noexcept
 {
     const uint32_t requested_revision =
         (sprite && sprite->size >= sizeof(vise_gameui_map_sprite_v1)) ? sprite->restore_revision
@@ -16147,6 +16152,9 @@ vise_status_t map_sprite_add_impl(
     if (sprite && sprite->size >= sizeof(vise_gameui_map_sprite_v1) && sprite->out_revision)
         *sprite->out_revision = 0u;
     if (!sprite || !out_sprite || sprite->size < sizeof(vise_gameui_map_sprite_v1))
+        return VISE_ERR_INVALID_ARG;
+    if (variant && (sprite->flags || sprite->shape != VISE_GAMEUI_MAP_SPRITE_FRAME_NONE ||
+                    !sprite->rgba || !sprite->out_revision || sprite->image_path))
         return VISE_ERR_INVALID_ARG;
     if (!runtime.thread_ready || !runtime.thread_ready())
         return VISE_ERR_UNAVAILABLE;
@@ -16244,13 +16252,28 @@ vise_status_t map_sprite_add_impl(
     const std::size_t slot = map_sprite_slot(runtime, name);
     if (slot == runtime.map_sprites.size())
         return VISE_ERR_OUT_OF_MEMORY;
+    if (variant) {
+        const auto& base = runtime.map_sprites[slot];
+        if (!base.holds || base.name != name)
+            return VISE_ERR_NOT_FOUND;
+        if (!runtime.map_variants) {
+            try {
+                runtime.map_variants = std::make_unique<GameUiMapSprite[]>(GameUiRuntime::map_variant_capacity);
+            } catch (...) {
+                return VISE_ERR_OUT_OF_MEMORY;
+            }
+        }
+    }
 
     const bool make_list =
-        baked.list_image.valid() && runtime.map_list_sprites_ready.load(std::memory_order_acquire);
+        !variant && baked.list_image.valid() && runtime.map_list_sprites_ready.load(std::memory_order_acquire);
     const uint64_t fp = map_sprite_fingerprint(slot, baked, make_list);
+    auto* const records = variant ? runtime.map_variants.get() : runtime.map_sprites_made.data();
+    const std::size_t used = variant ? runtime.map_variants_published.load(std::memory_order_relaxed)
+                                     : runtime.map_sprites_made_count;
     const GameUiMapSprite* found = nullptr;
-    for (std::size_t i = 0u; i < runtime.map_sprites_made_count; ++i) {
-        const GameUiMapSprite& existing = runtime.map_sprites_made[i];
+    for (std::size_t i = 0u; i < used; ++i) {
+        const GameUiMapSprite& existing = records[i];
         if (existing.slot_index == static_cast<uint32_t>(slot) && existing.fingerprint == fp &&
             existing.uses_stock_frame == baked.uses_stock_frame &&
             existing.model_sprite == baked.model_sprite && existing.scale == baked.scale &&
@@ -16261,8 +16284,8 @@ vise_status_t map_sprite_add_impl(
     }
 
     if (!found) {
-        if (runtime.map_sprites_made_count + runtime.map_sprite_pending_release_count >=
-            runtime.map_sprites_made.size())
+        if (variant ? used >= GameUiRuntime::map_variant_capacity :
+                      used + runtime.map_sprite_pending_release_count >= runtime.map_sprites_made.size())
             return VISE_ERR_OUT_OF_MEMORY;
 
         MapSpriteModelCall model_call{};
@@ -16345,9 +16368,10 @@ vise_status_t map_sprite_add_impl(
         std::memcpy(&second_next, model_call.second.bytes.data() + map_sprite_second_offset,
                     sizeof(second_next));
 
-        const std::size_t made_index = runtime.map_sprites_made_count;
-        const uint32_t second_key = map_sprite_second_first + static_cast<uint32_t>(made_index);
-        GameUiMapSprite& made = runtime.map_sprites_made[made_index];
+        const std::size_t made_index = used;
+        const uint32_t second_key = (variant ? map_variant_first : map_sprite_second_first) +
+                                    static_cast<uint32_t>(made_index);
+        GameUiMapSprite& made = records[made_index];
         made = {};
         made.primary = model_call.primary;
         made.second = model_call.second;
@@ -16364,13 +16388,26 @@ vise_status_t map_sprite_add_impl(
         made.slot_index = static_cast<uint32_t>(slot);
         made.scale = baked.scale;
         made.fingerprint = fp;
-        runtime.map_sprites_made_count = made_index + 1u;
-        runtime.map_sprites_made_published.store(runtime.map_sprites_made_count,
-                                                 std::memory_order_release);
+        if (variant) {
+            runtime.map_variants_published.store(made_index + 1u, std::memory_order_release);
+        } else {
+            runtime.map_sprites_made_count = made_index + 1u;
+            runtime.map_sprites_made_published.store(runtime.map_sprites_made_count,
+                                                     std::memory_order_release);
+        }
         g_map_sprite_records_live.store(true, std::memory_order_release);
         found = &made;
     }
 
+    if (variant) {
+        // The base name remains bound to its original image. Do not change
+        // holds or return this revision through the public restore API.
+        const auto index = static_cast<uint32_t>(found - records);
+        *out_sprite = map_variant_first + index;
+        *sprite->out_revision = static_cast<uint32_t>(map_sprite_pool_count) + 1u + index;
+        *variant = &found->primary;
+        return VISE_OK;
+    }
     auto& entry = runtime.map_sprites[slot];
     if (entry.name.empty())
         entry.name = std::move(name);
@@ -21465,6 +21502,15 @@ void game_ui_map_set_return_addrs(uintptr_t list_ret, uintptr_t setter_ret) noex
     g_map_setter_return_addr.store(setter_ret, std::memory_order_release);
 }
 
+vise_status_t game_ui_map_variant(GameUiRuntime& runtime, const vise_gameui_map_sprite_v1* sprite,
+                                  uint32_t* key, const void** record) noexcept
+{
+    if (!record)
+        return VISE_ERR_INVALID_ARG;
+    *record = nullptr;
+    return map_sprite_add_impl(runtime, sprite, key, record);
+}
+
 const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) noexcept
 {
     const auto original = reinterpret_cast<const void* (VISE_CALL*)(uint32_t)>(
@@ -21473,6 +21519,14 @@ const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) n
         return original ? original(key) : nullptr;
 
     const uint32_t slot = key - map_sprite_first;
+    const uint32_t variant_idx = key - map_variant_first;
+    if (variant_idx < GameUiRuntime::map_variant_capacity) {
+        const MapSpriteDetourCall detour;
+        if (auto* const runtime = detour.runtime) {
+            if (variant_idx < runtime->map_variants_published.load(std::memory_order_acquire))
+                return &runtime->map_variants[variant_idx].second;
+        }
+    }
     const uint32_t made_idx = key - map_sprite_second_first;
     if (slot < map_sprite_slot_count || made_idx < map_sprite_pool_count) {
         const MapSpriteDetourCall detour;

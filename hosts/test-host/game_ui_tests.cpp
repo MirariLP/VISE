@@ -11017,6 +11017,120 @@ bool test_map_sprites_and_sizing()
     return true;
 }
 
+bool test_map_sprite_variants()
+{
+    reset_fake();
+    MapTitle title;
+    MapSpriteTitle sprites;
+    const FakeSpriteLookup lookup{sprites};
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    runtime.picture_ready.store(true, std::memory_order_release);
+    runtime.image_base = 0x140000000ull;
+    const uint64_t store_vtable = runtime.image_base + 0x61CF7C0ull;
+    std::memcpy(g_fake.store.data(), &store_vtable, sizeof(store_vtable));
+    runtime.map_sprites_symbols_ok = true;
+    runtime.game.map_sprite_table =
+        reinterpret_cast<const uint8_t* const*>(sprites.globals.data());
+    game_ui_set_map_sprites_ready(runtime, true, false, false);
+    const auto* api = make_game_ui_api(runtime);
+
+    std::array<uint8_t, 4u * 4u * 4u> rgba{};
+    rgba.fill(255u);
+    uint32_t revision = 0u, key = 0u;
+    const void* record = nullptr;
+    vise_gameui_map_sprite_v1 spec{};
+    spec.size = sizeof(spec);
+    spec.name = "variant_base";
+    spec.shape = VISE_GAMEUI_MAP_SPRITE_FRAME_NONE;
+    spec.width = spec.height = 4u;
+    spec.rgba = rgba.data();
+    spec.out_revision = &revision;
+    CHECK(game_ui_map_variant(runtime, &spec, &key, &record) == VISE_ERR_NOT_FOUND);
+    uint32_t base_key = 0u;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &base_key) == VISE_OK && revision == 1u);
+    const auto* base = game_ui_map_sprite_lookup(base_key);
+    CHECK(base != nullptr);
+
+    auto bad = spec;
+    bad.name = "other";
+    CHECK(game_ui_map_variant(runtime, &bad, &key, &record) == VISE_ERR_NOT_FOUND);
+    bad = spec;
+    bad.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_PIN;
+    CHECK(game_ui_map_variant(runtime, &bad, &key, &record) == VISE_ERR_INVALID_ARG);
+    bad = spec;
+    bad.flags = VISE_GAMEUI_MAP_SPRITE_RESTORE;
+    bad.restore_revision = 1u;
+    CHECK(game_ui_map_variant(runtime, &bad, &key, &record) == VISE_ERR_INVALID_ARG);
+    bad = spec;
+    bad.rgba = nullptr;
+    CHECK(game_ui_map_variant(runtime, &bad, &key, &record) == VISE_ERR_INVALID_ARG);
+    bad = spec;
+    bad.out_revision = nullptr;
+    CHECK(game_ui_map_variant(runtime, &bad, &key, &record) == VISE_ERR_INVALID_ARG);
+    CHECK(game_ui_map_variant(runtime, &spec, &key, nullptr) == VISE_ERR_INVALID_ARG);
+
+    for (std::size_t i = 3u; i < rgba.size(); i += 4u)
+        rgba[i] = 128u;
+    CHECK(game_ui_map_variant(runtime, &spec, &key, &record) == VISE_OK);
+    CHECK(key == 0x4D534000u && revision == 257u && record != nullptr && record != base);
+    // Neither a published variant nor a future one is a stock sprite to swap.
+    CHECK(api->map_sprite_swap(api->ctx, key, base_key) == VISE_ERR_INVALID_ARG);
+    CHECK(api->map_sprite_swap(api->ctx, key + 1u, base_key) == VISE_ERR_INVALID_ARG);
+    const auto* first = static_cast<const GameUiMapSpriteRecord*>(record);
+    const auto bytes = first->bytes;
+    CHECK(read_u32_test(bytes.data(), 0x5Cu) == key);
+    const auto* second = static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup(key));
+    CHECK(second != nullptr && second != first);
+    CHECK(read_u32_test(second->bytes.data(), 0x40u) == read_u32_test(bytes.data(), 0x40u));
+
+    // Reusing the same pixels must not allocate another texture or revision.
+    const auto created = g_fake.create_calls;
+    auto copy = rgba;
+    spec.rgba = copy.data();
+    CHECK(game_ui_map_variant(runtime, &spec, &key, &record) == VISE_OK);
+    CHECK(key == 0x4D534000u && revision == 257u && record == first);
+    CHECK(g_fake.create_calls == created);
+    for (std::size_t i = 0u; i < copy.size(); i += 4u)
+        copy[i] = 0u;
+    CHECK(game_ui_map_variant(runtime, &spec, &key, &record) == VISE_OK);
+    CHECK(key == 0x4D534001u && revision == 258u && record != nullptr && record != first);
+    CHECK(game_ui_map_sprite_lookup(key) != nullptr && game_ui_map_sprite_lookup(key) != second);
+    CHECK(first->bytes == bytes && game_ui_map_sprite_lookup(0x4D534000u) == second);
+    // Cross the original 256-image boundary and the full 1,316-image
+    // Leonida selection. The first entry must remain stable at capacity.
+    for (uint32_t i = 2; i < GameUiRuntime::map_variant_capacity; ++i) {
+        for (std::size_t p = 0; p < copy.size(); p += 4) {
+            copy[p] = static_cast<uint8_t>(i & 255u);
+            copy[p + 1] = static_cast<uint8_t>(i >> 8u);
+            copy[p + 3] = 255u;
+        }
+        CHECK(game_ui_map_variant(runtime, &spec, &key, &record) == VISE_OK);
+        CHECK(revision == 257u + i && key == 0x4D534000u + i);
+        CHECK(record != nullptr && read_u32_test(record, 0x5Cu) == key);
+        CHECK(game_ui_map_sprite_lookup(key) != nullptr);
+    }
+    copy.fill(14u);
+    CHECK(game_ui_map_variant(runtime, &spec, &key, &record) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(!key && !revision && !record);
+    CHECK(first->bytes == bytes && game_ui_map_sprite_lookup(0x4D534000u) == second);
+    // A hit on an existing variant still succeeds after the pool fills.
+    spec.rgba = rgba.data();
+    CHECK(game_ui_map_variant(runtime, &spec, &key, &record) == VISE_OK);
+    CHECK(key == 0x4D534000u && revision == 257u && record == first);
+    CHECK(game_ui_map_sprite_lookup(base_key) == base);
+    CHECK(game_ui_map_sprite_lookup(MapSpriteTitle::safehouse_key) == &sprites.safehouse_rec);
+    CHECK(runtime.map_sprites_made_count == 1u && runtime.map_sprites[0].holds == 1u);
+    CHECK(runtime.map_sprites[1].name.empty());
+    CHECK(api->map_sprite_remove(api->ctx, base_key) == VISE_OK);
+    CHECK(game_ui_map_sprite_lookup(base_key) == nullptr);
+    CHECK(game_ui_map_variant(runtime, &spec, &key, &record) == VISE_ERR_NOT_FOUND);
+    CHECK(key == 0u && revision == 0u && record == nullptr);
+    CHECK(game_ui_map_sprites_stop());
+    CHECK(game_ui_map_stop());
+    return true;
+}
+
 #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
 bool test_map_sprite_faults_and_picture_disable()
 {
@@ -12890,8 +13004,11 @@ bool test_phone_home_gc_relocation_and_tagged_headers()
     return true;
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--map-sprite-variants")
+        return test_map_sprite_variants() ? 0 : 1;
+
     if (!test_game_input_fallback_gate())
         return 1;
     if (!test_tip_notice() || !test_card_notice() || !test_banner_and_big() ||

@@ -107,6 +107,16 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
  * VISE_ERR_UNAVAILABLE. */
 VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api_size);
 
+#ifdef _WIN32
+/* Optional script-thread export for native map renderers. The caller must
+ * hold the base name through map_sprite_add. On success, record points to
+ * the immutable primary record and key identifies its secondary record.
+ * Neither output confers a hold. See docs/ui/map.md for lifetime and limits. */
+struct vise_gameui_map_sprite_v1;
+VISE_CORE_API vise_status_t VISE_CALL vise_world_map_variant_v1(
+    const struct vise_gameui_map_sprite_v1* sprite, uint32_t* key, const void** record);
+#endif
+
 /* Reports whether a VISE overlay/menu is currently open and capturing input. */
 VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open);
 

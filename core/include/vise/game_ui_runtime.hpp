@@ -15,6 +15,7 @@
 #include <atomic>
 #include <bitset>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -287,6 +288,9 @@ struct GameUiMapSprite {
 
 // Install the table's function pointers into runtime.api and return it.
 const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime);
+
+vise_status_t game_ui_map_variant(GameUiRuntime& runtime, const vise_gameui_map_sprite_v1* sprite,
+                                  uint32_t* key, const void** record) noexcept;
 
 // Serves `text` for `hash` on the title's LocalizedText path (same rules as
 // the gameui API's text_override: the hash may be a new one or replace title
@@ -878,6 +882,11 @@ struct GameUiRuntime {
     // map_sprites_mutex, read lock-free by the sprite lookup hook.
     std::array<std::atomic<uint64_t>, 32> map_sprite_swaps{};
     std::array<GameUiMapSprite, 256> map_sprites_made{};
+    // Optional, immutable display variants. Allocated once on first use and
+    // published separately so the standard name/revision API is unaffected.
+    static constexpr std::size_t map_variant_capacity = 2048u;
+    std::unique_ptr<GameUiMapSprite[]> map_variants;
+    std::atomic<std::size_t> map_variants_published{0u};
     std::size_t map_sprites_made_count = 0u;
     std::atomic<std::size_t> map_sprites_made_published{0u};
     std::array<PendingMapSpriteRelease, 256> map_sprite_pending_releases{};

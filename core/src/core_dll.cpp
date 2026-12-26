@@ -12923,6 +12923,12 @@ VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api
     return 1;
 }
 
+VISE_CORE_API vise_status_t VISE_CALL vise_world_map_variant_v1(
+    const vise_gameui_map_sprite_v1* sprite, uint32_t* key, const void** record)
+{
+    return vise::core::game_ui_map_variant(g_game_ui, sprite, key, record);
+}
+
 VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
 {
     const bool is_open = (open != 0);

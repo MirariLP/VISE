@@ -89,6 +89,38 @@ end
   only for the verified caller (`0x13016FC`). A sprite detour or picture store fault disables new
   sprites until the game restarts (`map_sprites=disabled`).
 
+### Native display variants (Windows)
+
+A map can show the same marker in several states at once, such as collected and
+uncollected. A native renderer can prepare these images on the script thread
+before the game pauses. Each variant keeps its own picture while other markers
+continue to use the base sprite.
+
+Resolve the optional `vise_world_map_variant_v1` export from `vise_core.dll`
+at runtime (declaration in `vise/core_runtime.h`). Older builds lack the export.
+The GameUI table and the Luau interface are unchanged.
+
+1. Hold a base sprite with `map_sprite_add`. Keep that hold while using its variants.
+2. Pass a zero-initialized `vise_gameui_map_sprite_v1` with `size`, the same `name`,
+   tight RGBA8888 pixels, `width`, `height`, `shape = VISE_GAMEUI_MAP_SPRITE_FRAME_NONE`
+   and a writable `out_revision`. Supply both output pointers. File paths, masks and
+   flags are unsupported.
+3. On `VISE_OK`, `record` points to the immutable primary sprite record. Its secondary
+   record is available through the returned `key`. These are a pair. The key is
+   reserved for secondary lookup and cannot be used as a stock sprite in
+   `map_sprite_swap`. The revision identifies the variant and cannot be passed to
+   `map_sprite_add` for restoration.
+
+The first request allocates storage for up to 2,048 variants shared across the
+runtime. Each distinct image for a base slot adds one texture. Repeated requests
+for the same baked image reuse its record, including at capacity. A new image
+beyond the limit returns `VISE_ERR_OUT_OF_MEMORY`. Variants consume no extra
+named slots or standard sprite revisions and never replace the base's active image.
+
+Records and textures are retained for the session. Prepare a finite set of states
+and reuse them. Do not generate a new image each frame, free or modify a record,
+or retain pointers across core shutdown. Release only the original sprite hold.
+
 ## Swapping a title sprite
 
 `map_sprite_swap` (Luau `vise.gameui.map.sprite_swap`, facade `GameUI.map.swap_sprite`, capability
