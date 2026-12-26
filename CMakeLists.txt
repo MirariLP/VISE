@@ -4,7 +4,7 @@ project(VISE VERSION 0.1.0 LANGUAGES C CXX)
 
 # Embedded in the runtime and compared with GitHub releases/latest.
 # Release builds pass -DVISE_RELEASE_VERSION=<tag without a leading v>.
-set(VISE_RELEASE_VERSION "1.0.0" CACHE STRING
+set(VISE_RELEASE_VERSION "1.0.1" CACHE STRING
     "Release version embedded in VISE and compared with GitHub releases/latest")
 if(NOT VISE_RELEASE_VERSION MATCHES "^[0-9A-Za-z.+-]+$")
     message(FATAL_ERROR "VISE_RELEASE_VERSION must be a semver-like token without spaces")

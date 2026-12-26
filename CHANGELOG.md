@@ -8,13 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-26
+
+[Full release notes](docs/releases/v1.0.1.md)
+
 ### Added
 
-- **Vietnamese (`vi`) Menu Locale (`plugins/vise-menu/`, `core/`, `scripts/`):** adds `plugins/vise-menu/locales/vi.json` (4,391 entries, matching `ko-KR`) and loads Latin Extended Additional (`U+1E00–U+1EFF`) from the menu's main font in both the Direct3D 11 and Direct3D 12 overlays, so letters such as `ế` and `ộ` no longer fall through to the CJK fallback font. Both installers keep a `vi.json` that a player added by hand.
+- **Native Rust + Tauri v2 VISE Manager (`tools/vise-manager/`, `.github/workflows/release.yml`):** rewrites VISE Manager as a single standalone ~6.2 MB native Windows executable (`VISE-Manager.exe`) with zero Python, zero `.NET`/`pythonnet` runtime, and zero `_internal/` directory. Uses Windows Schannel native TLS (resolving `SSL: CERTIFICATE_VERIFY_FAILED` errors on expired bundled OpenSSL CAs) and eliminates Windows Explorer Mark-of-the-Web (`Zone.Identifier`) `Python.Runtime.Loader.Initialize` launch crashes, while preserving full settings/Hub ledger compatibility, single-instance `vise://` deep links, and 1-click self-updates (including automatic cleanup of legacy `1.0.0` `_internal/` folders).
+- **1-Click Coroq & Kelvaroq Install & Update in VISE Manager (`tools/vise-manager/`):** auto-detects Coroq and Kelvaroq installs, downloads and SHA-256 verifies `VISE-Kelvaroq-<version>-windows-x64.zip` into a dedicated `<host>\VISE-Hook\` folder (never dropping `xinput1_4.dll` into the Coroq/Kelvaroq root), adds a **Reveal Hook DLL** action, and launches Coroq/Kelvaroq directly from the Play button.
+- **ViceHook `0.34.0` Compatibility Bridge (+32 Exports) & Bundled Kerosene `v0.15.0-alpha` (`compat/vicehook/`, `sdk/compat/vicehook/`, `packaging/kerosene.json`, #507):** bumps `getHookVersion()` to `0x002200` (`0.34.0-compat`) and appends 32 new exports (`@284`–`@315`, preserving `@1`–`@283` unchanged; 310/351 upstream `0.34.0` SDK exports), including `captureScreen` / `captureScreenState` (WIC PNG capture with optional overlay compositing, fixing Kerosene 0.15 screenshots), `getTextHeight`, `keyIsDown`, `holdGamePad`, `worldToScreen`, `worldGetNear`, `raycast`, `pedBonesSet` (raising bone override capacity to 512), `gameState`, per-plugin `config*` / `modLog*` INI and rotating log helpers, `phoneAppBadge`, `getModAside` / `turnPluginOn`, `holdPauseSave` / `pauseSavesRefused`, and `saves*` backup/restore helpers; updates the offline bundled optional Kerosene payload to `v0.15.0-alpha`.
+- **Vietnamese (`vi`) Menu Locale (`plugins/vise-menu/`, `core/`, `scripts/`, #505):** adds `plugins/vise-menu/locales/vi.json` (4,391 entries, matching `ko-KR`) and loads Latin Extended Additional (`U+1E00–U+1EFF`) from the menu's main font in both the Direct3D 11 and Direct3D 12 overlays, so letters such as `ế` and `ộ` no longer fall through to the CJK fallback font. Both installers keep a `vi.json` that a player added by hand.
 
 ### Fixed
 
-- **Accented Letters in VISE Menu Headings and Search (`plugins/vise-menu/`):** section headings and page titles now put accented Latin letters in upper case too (`CONFIGURACIÓN`, not `CONFIGURACIóN`), and search ignores case for Vietnamese letters.
+- **External D3D11 HUD Fallback Under Frame Generation (`core/`, `plugins/vise-menu/`, #504):** routes `vise.ui` Luau HUD primitives (`vi_emotes` wheel, custom HUDs), native `register_hud` callbacks, and the outdated watermark through a double-buffered `vise_core_poll_external_hud_v1` command stream onto `vise-menu`'s external Direct3D 11 overlay whenever in-process DX12 Present hooking is disabled or skipped (`frame_gen_compat = safe` or `auto` under NVIDIA Streamline / DLSS-G / FSR3 Frame Generation), with zero double-rendering when DX12 hooking is active and keeping `KERNEL32.dll`-only static imports on `vise-menu.asi` and ABI 1.10 unchanged.
+- **VISE Manager Mod Hub Scroll Position (`tools/vise-manager/web/app.js`):** preserves scroll position and updates Hub card status badges in place when installing or uninstalling mods instead of jumping back to the top of the catalog.
+- **Accented Letters in VISE Menu Headings and Search (`plugins/vise-menu/`, #505):** section headings and page titles now put accented Latin letters in upper case too (`CONFIGURACIÓN`, not `CONFIGURACIóN`), and search ignores case for Vietnamese letters.
 
 ## [1.0.0] - 2026-12-26
 
