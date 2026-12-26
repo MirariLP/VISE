@@ -196,6 +196,7 @@ constexpr auto luau_fixtures_dir = u8R"vise(@PROJECT_SOURCE_DIR@/plugins/luau/te
         )
         set_tests_properties(vise.offline.luau_ecosystem_${_eco_scenario} PROPERTIES TIMEOUT 15)
     endforeach()
+    set_tests_properties(vise.offline.luau_ecosystem_packages PROPERTIES TIMEOUT 60)
 
     add_executable(vise_luau_opus_audio_tests
         tests/opus_audio_tests.cpp

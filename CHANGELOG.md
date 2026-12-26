@@ -8,7 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-26
+
+[Full release notes](docs/releases/v1.0.0.md)
+
 ### Added
+
+- **Unified One-Folder Mod Packages (`core/`, `plugins/luau/`, `plugins/vise-vfs/`, `plugins/vise-textures/`, `tools/vise-manager/`):** discovers `packages/<id>/vise.mod.json` consistently across Core, Luau, VFS, and Textures so multi-file mods (scripts, `.asi` plugins, models, textures, and patches) install, expand, and toggle as a single collapsible package in VISE Manager (`packages/.disabled/<id>/`) with zero-copy installs and loose-folder grouping.
+- **Per-Marker Native Map Sprite Variants (`core/`, `docs/ui/map.md`, #496):** adds the optional `vise_world_map_variant_v1` Windows export in `vise_core.dll` (up to 2,048 session-cached display variants per runtime) so native map renderers can display distinct per-marker icon states while holding a single base sprite.
+- **Universal GTA VI Runner Detection & Smart Mod Installer in VISE Manager (`tools/vise-manager/`, `scripts/Install-VISE.cmd`):** expands detection and 1-click launching across 60+ Windows GTA VI runners and forks (including nested `bin/`, `Larp\bin`, `runtime\bin`, `native/`, `amd/`, and `PLAY.cmd`/`START.cmd` with `game_dir` seeding and exit checks), overhauls Hub and local mod installation with smart multi-layout archive routing and a 512 MiB uncompressed ceiling aligned with `vise.website`, adds full-topbar window dragging and a redesigned hollow `V` icon, counts grouped logical asset items in the Mods badge, and isolates `ManagerBridge` settings paths to injected environments.
 
 - **Coroq `1.5.1` Script-Hook Support (`adapters/kelvaroq/`, `tools/vise-manager/`, `.github/workflows/release.yml`, `docs/runner-integration.md`):** exports `coroq_on_title_mapped` alongside `kelvaroq_on_title_mapped` in `vise_kelvaroq_hook.dll` (shared one-shot bootstrap, image-hint forwarding, entry-point logging, and CTest coverage), recognizes Coroq installs (`Coroq.exe`, `coroq-cli.exe`, `coroq_simd.dll`, `%LOCALAPPDATA%\Coroq`) in VISE Manager as a non-proxy script-hook host with Mods-tab guidance instead of dropping `xinput1_4.dll`, and verifies both hook exports in release packaging.
 - **Per-Row Menu Key Bindings & Opt-In Local Control Pipe (`plugins/vise-menu/`, `docs/menu-keybinds-and-control-pipe.md`, #219):** anchors dynamic C++ (`vise_menu_ext_v1`) and Luau (`custom_menu.json`) extension rows to stable command IDs for persistent per-row hotkeys, supports in-place `Ctrl+K` rebinding inside `Settings -> Key Bindings`, appends `run_row` and `get_row_toggle_state` to `vise_menu_ext_v1` (ABI 1.3), and adds an opt-in local Windows Named Pipe (`\\.\pipe\VISE-Menu-Control`, disabled by default with `PIPE_REJECT_REMOTE_CLIENTS` and a current-user-only DACL) for Stream Deck, macro pads, and local tools with full locale parity across all shipped packs.
@@ -31,9 +39,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Core Callback & Plugin Slot Capacity (`core/include/vise/offline_core.hpp`, #498):** raises `tick_capacity`, `ui_capacity`, `event_capacity`, `hud_capacity`, `key_capacity`, and `pause_capacity` to **64** slots (`hook_capacity` to **128**) so large 25–30+ `.asi` plugin setups no longer exhaust tick slots on `vise-vfs.asi`.
 - **Texture Budget Raised to 2 GiB (`plugins/vise-textures/`, #461, #475):** raises the total size of all `.dgtex` files from 1 GiB to 2 GiB (a single file stays at 1 GiB) and logs one summary line with the number of skipped files and the sizes when the budget is full.
 
 ### Fixed
+
+- **Hot-Path Performance & Latency Overhaul (`core/`, `compat/vicehook/`, `plugins/vise-vfs/`, `plugins/luau/`, `plugins/vise-menu/`, `plugins/vise-mnk/`):** eliminates hot-path locks, idle DX12 `Present` work, DWM hitches, per-frame disk polling, script-thread hitches, and standby CPU drain, and offloads `GameInput` controller polling to a lazy background worker thread.
+- **VISE Menu Combat, Chaos & Reversing Fixes (`plugins/vise-menu/`):** fixes Long-Arm Bypass firing blank bullets, restores chaos ped ammo and weapon drops, fixes top-speed vehicle overrides breaking reversing, and extends the multi-page local control pipe timeout while pruning timed-out queue slots.
 
 - **Kerosene fast menu scrolling under VISE (`compat/vicehook/`, `adapters/xinput1_4/`, `plugins/vise-mnk/`):** holds `VH_BLOCK_PAD_NAV` continuously across consecutive blocked ticks instead of dropping and re-arming the XInput mask each frame (stopping Kerosene's 4 ms tap thread from emitting synthetic repeat taps), gates `vise-mnk`'s virtual controller when compat nav suppression is active via `vise_xinput_get_compat_suppress_mask`, and isolates `ViceHook.dll`'s pad reader from `vise-mnk`'s virtual XInput/SDL3 controller.
 - **Startup save-load `save_blob` race & boot-time social blob registration (`core/src/save_blob.cpp`, `core/src/core_dll.cpp`, `core/src/social_feed.cpp`, `plugins/vise-vfs/`):** snapshots and reads registered mod blobs before dispatching the title's `read_async` call (skipping container reads when zero mod blobs are registered and handling failed reads cleanly), defers `vise.social.player` persistence registration until the first keyed social post instead of every boot, and initializes `FiDeviceHook::original_body` before patching the detour.
