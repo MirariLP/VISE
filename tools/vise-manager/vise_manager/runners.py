@@ -177,6 +177,7 @@ _OBVIOUS_RUNNER_SUBDIRS: tuple[tuple[str, ...], ...] = (
     ("Larp", "bin"),
     ("runtime", "bin"),
     ("native",),
+    ("amd",),
     ("engine",),
     ("runtime",),
     ("target", "release"),
@@ -223,7 +224,7 @@ _CURATED_GUI_EXES: tuple[str, ...] = (
     "leonida larp city.exe",
 )
 _CLI_RUN_EXES: frozenset[str] = frozenset({"larp.exe", "off-record.exe", "vcrr.exe"})
-_NESTED_HOST_DIR_NAMES: frozenset[str] = frozenset({"bin", "engine", "runtime", "native"})
+_NESTED_HOST_DIR_NAMES: frozenset[str] = frozenset({"bin", "engine", "runtime", "native", "amd"})
 
 _NATIVE_MODE_DLLS: tuple[str, ...] = ("hustler_game.dll", "darner_native.dll", "render.pack")
 _NATIVE_MODE_LAUNCHERS: tuple[str, ...] = ("PLAY.cmd", "START.cmd", "MAKE.cmd")

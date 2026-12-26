@@ -39,6 +39,7 @@ __all__ = [
     "list_scripts",
     "toggle_script",
     "list_assets",
+    "count_grouped_loose_assets",
     "inspect_package_contents",
     "toggle_asset",
     "toggle_asset_group",
@@ -1318,6 +1319,42 @@ def toggle_asset_group(
     return results
 
 
+def _loose_asset_bucket_key(asset: AssetItem) -> str | None:
+    """Return the logical folder-group key for a loose asset, matching app.js looseFolderMeta."""
+    rel = str(asset.relative or "").replace("\\", "/")
+    parts = [p for p in rel.split("/") if p]
+    if asset.category == "override":
+        if len(parts) < 3:
+            return None
+        return f"override:{parts[0].lower()}/{parts[1].lower()}"
+    if asset.detail == "mods/stream":
+        if len(parts) < 2:
+            return None
+        if parts[0].lower() == "addon" and len(parts) >= 3:
+            return f"mods/stream/addon/{parts[1].lower()}"
+        return f"mods/stream/{parts[0].lower()}"
+    if asset.detail == "mods/textures":
+        if len(parts) < 2:
+            return None
+        return f"mods/textures/{parts[0].lower()}"
+    return None
+
+
+def count_grouped_loose_assets(assets: Sequence[AssetItem]) -> int:
+    """Count logical loose-asset items (folder groups collapsed to 1, excluding packages)."""
+    buckets: set[str] = set()
+    standalone = 0
+    for asset in assets:
+        if asset.category == "package":
+            continue
+        key = _loose_asset_bucket_key(asset)
+        if key is None:
+            standalone += 1
+        else:
+            buckets.add(key)
+    return len(buckets) + standalone
+
+
 def summarize_existing_mods(runner_dir: Path) -> dict[str, int]:
     """Return read-only counts of all existing user mods, scripts, models, and assets."""
     root = Path(runner_dir)
@@ -1330,9 +1367,11 @@ def summarize_existing_mods(runner_dir: Path) -> dict[str, int]:
         "stream": 0,
         "packages": 0,
         "overrides": 0,
+        "grouped_loose_assets": 0,
         "patches": 0,
         "legacy_mods_asi": 0,
         "total": 0,
+        "grouped_total": 0,
     }
     if not root.is_dir():
         return counts
@@ -1341,7 +1380,8 @@ def summarize_existing_mods(runner_dir: Path) -> dict[str, int]:
     counts["user_plugins"] = sum(1 for p in plugins if p.name.lower() not in _CORE_PLUGIN_NAMES)
     counts["scripts"] = len(list_scripts(root))
 
-    for asset in list_assets(root):
+    assets = list_assets(root)
+    for asset in assets:
         if asset.category == "model":
             counts["models"] += 1
         elif asset.category == "texture":
@@ -1354,6 +1394,7 @@ def summarize_existing_mods(runner_dir: Path) -> dict[str, int]:
             counts["packages"] += 1
         elif asset.category == "override":
             counts["overrides"] += 1
+    counts["grouped_loose_assets"] = count_grouped_loose_assets(assets)
 
     patches_dir = root / "mods" / "patches"
     if patches_dir.is_dir() and not _is_reparse(patches_dir):
@@ -1377,6 +1418,14 @@ def summarize_existing_mods(runner_dir: Path) -> dict[str, int]:
         + counts["stream"]
         + counts["packages"]
         + counts["overrides"]
+        + counts["patches"]
+        + counts["legacy_mods_asi"]
+    )
+    counts["grouped_total"] = (
+        counts["user_plugins"]
+        + counts["scripts"]
+        + counts["packages"]
+        + counts["grouped_loose_assets"]
         + counts["patches"]
         + counts["legacy_mods_asi"]
     )

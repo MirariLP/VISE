@@ -849,8 +849,8 @@
     updAll.disabled = data.busy;
     $("#btn-update-all-label").textContent = `Update All Installations (${data.update_count})`;
 
-    const userMods = (active.user_plugin_count || 0) + (active.script_count || 0);
-    const assets = active.asset_count || 0;
+    const userMods = (active.user_plugin_count || 0) + (active.script_count || 0) + (active.package_count || 0);
+    const assets = active.loose_asset_count != null ? active.loose_asset_count : (active.asset_count || 0);
     const conflicts = data.conflict_count || 0;
     $("#quick-stats").innerHTML = `
       <button type="button" class="qstat" data-jump="mods" data-mod-filter="all">

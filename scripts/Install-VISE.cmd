@@ -1615,7 +1615,7 @@ function Get-RunnerLocations {
         }
         foreach ($nested in $packages) {
             $folders = @($nested)
-            foreach ($sub in @('bin', 'Larp\bin', 'runtime\bin', 'native', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
+            foreach ($sub in @('bin', 'Larp\bin', 'runtime\bin', 'native', 'amd', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
                 $folders += [System.IO.Path]::Combine($nested, $sub)
             }
             foreach ($target in @('target', 'target\x86_64-pc-windows-msvc', 'runtime\target')) {

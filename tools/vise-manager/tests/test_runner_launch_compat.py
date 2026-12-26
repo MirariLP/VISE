@@ -424,3 +424,23 @@ def test_detect_skips_outer_gui_and_labels_rodrion(tmp_path: Path) -> None:
     found = detect_runners({"LOCALAPPDATA": str(local), "APPDATA": str(tmp_path / "roaming")})
     dilih_dirs = {item.runner_dir for item in found if item.launcher == "DILIH"}
     assert dilih_dirs == {(dilih / "bin" / "vise").resolve()}
+
+
+def test_macko_hustler_amd_subdir_resolves_and_launches_parent_play_cmd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {"LOCALAPPDATA": str(tmp_path / "local"), "APPDATA": str(tmp_path / "roaming")}
+    root = tmp_path / "Hustler-AMD-Macko"
+    amd_dir = root / "amd"
+    _touch(root / "PLAY.cmd", "@echo off\r\n")
+    _touch(amd_dir / "hustler-amd.exe")
+    _touch(amd_dir / "hustler_game.dll")
+
+    install = add_custom_runner(root)
+    assert install.runner_dir == amd_dir.resolve()
+    target = find_launch_target(install.runner_dir, install.runner_exe, launcher_dir=install.launcher_dir, env=env)
+    assert target is not None
+    assert target.path == (root / "PLAY.cmd").resolve()
+    assert target.cwd == root.resolve()
+    result, _spawned = _launch(install, env, tmp_path, monkeypatch)
+    assert result["exe"] == "PLAY.cmd"

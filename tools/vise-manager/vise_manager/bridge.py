@@ -636,12 +636,13 @@ class ManagerBridge:
         user_plugin_count = sum(1 for p in plugins_all if p.name.lower() not in _CORE_PLUGIN_NAMES)
         core_plugin_count = len(plugins_all) - user_plugin_count
         existing_counts = mods_mod.summarize_existing_mods(install.runner_dir)
-        asset_count = (
+        loose_asset_count = existing_counts["grouped_loose_assets"]
+        asset_count = existing_counts["packages"] + loose_asset_count
+        raw_asset_file_count = (
             existing_counts["models"]
             + existing_counts["textures"]
             + existing_counts["anims"]
             + existing_counts["stream"]
-            + existing_counts["packages"]
             + existing_counts["overrides"]
         )
         is_native_mode = runners_mod.is_native_mode_dir(install.runner_dir)
@@ -693,12 +694,14 @@ class ManagerBridge:
             "script_count": bundle.script_count,
             "disabled_script_count": bundle.disabled_script_count,
             "asset_count": asset_count,
+            "loose_asset_count": loose_asset_count,
+            "raw_asset_file_count": raw_asset_file_count,
             "model_count": existing_counts["models"],
             "texture_count": existing_counts["textures"],
             "package_count": existing_counts["packages"],
             "override_count": existing_counts["overrides"],
             "legacy_mods_asi_count": existing_counts["legacy_mods_asi"],
-            "existing_mod_count": existing_counts["total"],
+            "existing_mod_count": existing_counts["grouped_total"],
             "manifest_error": bundle.error or "",
             "needs_update": needs_update,
             "update_reason": update_reason,

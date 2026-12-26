@@ -800,3 +800,48 @@ def test_install_mod_file_real_world_layouts_and_security_parity(tmp_path) -> No
         f.write_bytes(b"BAD")
         with pytest.raises(ModToggleError):
             install_mod_file(runner, f)
+
+
+def test_grouped_loose_asset_count_collapses_stream_addon_folder(tmp_path: Path) -> None:
+    from vise_manager.bridge import ManagerBridge
+    from vise_manager.mods import count_grouped_loose_assets, list_assets, summarize_existing_mods
+
+    runner = tmp_path / "runner_grouped"
+    addon = runner / "mods" / "stream" / "addon"
+    addon.mkdir(parents=True)
+    for i in range(60):
+        (addon / f"prop_{i:03d}.zdr").write_bytes(b"RSC8")
+    (addon / "meta.zmap").write_bytes(b"ZMAP")
+    (runner / "mods" / "stream" / "addon" / "car_pack").mkdir()
+    for i in range(5):
+        (runner / "mods" / "stream" / "addon" / "car_pack" / f"car_{i}.zdr").write_bytes(b"RSC8")
+    (runner / "packages" / "parq").mkdir(parents=True)
+    (runner / "packages" / "parq" / "vise.mod.json").write_text(
+        '{"schema":"vise.mod.v1","id":"parq","name":"Parq","version":"0.4.4","entry":"scripts/main.luau"}',
+        encoding="utf-8",
+    )
+    (runner / "plugins").mkdir(parents=True)
+    (runner / "plugins" / "Custom.asi").write_bytes(b"MZ")
+    (runner / "scripts").mkdir(parents=True)
+    (runner / "scripts" / "hud.luau").write_text("return true\n", encoding="utf-8")
+    (runner / "larp.exe").write_bytes(b"MZ")
+
+    assets = list_assets(runner)
+    # 2 loose buckets (mods/stream/addon + mods/stream/addon/car_pack), not 66 raw files.
+    assert count_grouped_loose_assets(assets) == 2
+
+    summary = summarize_existing_mods(runner)
+    assert summary["models"] == 65
+    assert summary["stream"] == 1
+    assert summary["packages"] == 1
+    assert summary["grouped_loose_assets"] == 2
+    assert summary["grouped_total"] == 5  # 1 plugin + 1 script + 1 package + 2 grouped loose
+
+    bridge = ManagerBridge(env={"LOCALAPPDATA": str(tmp_path / "local"), "APPDATA": str(tmp_path / "roaming")})
+    added = bridge.add_custom_runner_path(str(runner))
+    assert added["ok"] is True
+    inst = next(i for i in added["state"]["installs"] if i["runner_dir"].lower() == str(runner.resolve()).lower())
+    assert inst["loose_asset_count"] == 2
+    assert inst["asset_count"] == 3  # 1 package + 2 grouped loose items
+    assert inst["raw_asset_file_count"] == 66
+    assert inst["existing_mod_count"] == 5
