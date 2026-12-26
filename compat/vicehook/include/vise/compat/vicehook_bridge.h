@@ -122,6 +122,11 @@ typedef struct vise_vh_compat_services_v1 {
     int (VISE_CALL *item_price_remove)(void* ctx, uint32_t item);
     int (VISE_CALL *item_price_has)(void* ctx, uint32_t item);
     int (VISE_CALL *wardrobe_items)(void* ctx, uint32_t* out, int cap);
+    /* Optional v0.34.0 frame capture provider (BGRA8 top-down pixels for captureScreen).
+     * When out_bgra is NULL, fills out_width/out_height with required dimensions.
+     * Returns nonzero on success. */
+    int (VISE_CALL *capture_frame)(void* ctx, uint32_t* out_width, uint32_t* out_height,
+                                   uint8_t* out_bgra, uint32_t bgra_capacity);
 } vise_vh_compat_services_v1;
 
 typedef void (VISE_CALL *vise_vh_on_load_fn)(void);

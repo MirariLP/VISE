@@ -680,7 +680,7 @@ int main()
     const auto dll = GetModuleHandleW(L"ViceHook.dll");
     wchar_t dll_path[32768]{};
     CHECK(dll && GetModuleFileNameW(dll, dll_path, static_cast<DWORD>(std::size(dll_path))));
-    CHECK(getHookVersion() == 0x001E00u);
+    CHECK(getHookVersion() == 0x002200u);
 
     // 1. Verify exact ordinals 213..262 and GetProcAddress resolution for all 50 new exports.
     constexpr const char* kNewExports[] = {

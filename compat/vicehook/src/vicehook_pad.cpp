@@ -259,13 +259,18 @@ int vicehook_pad_kind() noexcept
     return g_pad_kind.load(std::memory_order_relaxed);
 }
 
-void block_vicehook_pad_navigation(bool block) noexcept
+void set_vicehook_pad_suppress_mask(uint16_t mask) noexcept
 {
     using SetMask = void (WINAPI*)(WORD);
     const auto set_mask = symbol<SetMask>(GetModuleHandleW(L"xinput1_4.dll"),
                                          "vise_xinput_set_compat_suppress_mask");
     if (set_mask)
-        set_mask(block ? kPadNavigation : 0);
+        set_mask(static_cast<WORD>(mask));
+}
+
+void block_vicehook_pad_navigation(bool block) noexcept
+{
+    set_vicehook_pad_suppress_mask(block ? kPadNavigation : 0u);
 }
 
 } // namespace vise::compat

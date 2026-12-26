@@ -1,19 +1,25 @@
 # ViceHook compatibility ABI
 
-The bridge reports `getHookVersion() == 0x001E00` (`0.30.0-compat`) and exports
-283 names. Five are VISE host bindings. The remaining 278 cover all 196 SDK
-functions through 0.20.0, 72 bridged functions from 0.21.0 through 0.29.2
-(`vehicleModFits`, overlay layers/styled text/game-font text/gradients/clips,
-vehicle plates, nearest palette paints, plugin manifest needs & support bundles,
-entity pool capacity & per-script spawn counts, per-vehicle handling overrides,
-on-foot camera view mode, driver pedal inputs, input/entity ownership, radio
-stations, phone home/screen/messages, ped bone transforms, pause rows, alerts,
-Settings rows, item info/price cloning, wardrobe listing, and weapon wheel
-items), and the nine `animScene*` functions and `phoneReminders` from 0.30.0.
+The bridge reports `getHookVersion() == 0x002200` (`0.34.0-compat`) and exports
+315 names. Five are VISE host bindings. The remaining 310 cover all 196 SDK
+functions through 0.20.0, 74 bridged functions from 0.21.0 through 0.29.2
+(including `captureScreen` / `captureScreenState`, `vehicleModFits`, overlay
+layers/styled text/game-font text/gradients/clips, vehicle plates, nearest
+palette paints, plugin manifest needs & support bundles, entity pool capacity &
+per-script spawn counts, per-vehicle handling overrides, on-foot camera view
+mode, driver pedal inputs, input/entity ownership, radio stations, phone
+home/screen/messages, ped bone transforms, pause rows, alerts, Settings rows,
+item info/price cloning, wardrobe listing, and weapon wheel items), all 10
+functions from 0.30.0 (`animScene*` and `phoneReminders`), and 30 bridged
+functions from 0.31.0 through 0.34.0 (`holdGamePad`, `getTextHeight`,
+`keyIsDown`, `worldToScreen`, `worldGetNear`, `raycast`, `pedBonesSet`,
+`gameState`, `configGet*`/`configSet*`/`configVersion*`/`modLog*`,
+`phoneAppBadge`, `getModAside`, `turnPluginOn`, `holdPauseSave`,
+`pauseSavesRefused`, and `saves*`).
 The version alone cannot tell a plugin whether every function it imports is
 available.
 
-[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 283. The
+[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 315. The
 [0.17.0 list](exports0170.inc) contains 152 names and the
 [0.20.0 list](exports0200.inc) adds 44. The later declarations live in
 [`sdk/compat/vicehook/main.h`](../../sdk/compat/vicehook/main.h).
@@ -32,23 +38,25 @@ Use named imports for portability. For example, ordinal 20 is `scriptRegister`
 in this bridge and `audioPlayAt` in upstream 0.30.0. VISE rejects ordinal
 imports when delegating because the intended function cannot be verified.
 
-## Missing SDK functions through 0.30.0
+## Missing SDK functions through 0.34.0
 
-The [upstream ABI manifest](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/abi/exports.txt)
-lists 316 functions, of which **38** are absent from this bridge. The
-[release DLL](https://github.com/0x000NULL/vicehook/releases/tag/v0.30.0)
+The [upstream ABI manifest](https://github.com/0x000NULL/vicehook/blob/v0.34.0/sdk/abi/exports.txt)
+lists 351 functions, of which **41** are absent from this bridge. The
+[release DLL](https://github.com/0x000NULL/vicehook/releases/tag/v0.34.0)
 also exports `vise_menu_get_ext_v1`, a VISE menu integration outside the
-ViceHook SDK. Use the [versioned header](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/inc/main.h)
+ViceHook SDK. Use the [versioned header](https://github.com/0x000NULL/vicehook/blob/v0.34.0/sdk/inc/main.h)
 for signatures, data layouts and thread requirements.
 
 | First release | Missing | Functions |
 | --- | ---: | --- |
-| 0.21.0 | 11 | `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList`, `captureScreen`, `captureScreenState` |
+| 0.21.0 | 9 | `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList` |
 | 0.22.0 | 2 | `thumbGet`, `thumbGetError` |
 | 0.23.0 | 1 | `pedsDressed` |
 | 0.25.0 | 4 | `textureSwapAdd`, `textureSwapRemove`, `textureReplace`, `textureSwapReads` |
 | 0.28.1 | 5 | `pedWorn`, `pedWornRemove`, `pedWornRemoveCategories`, `pedBody`, `pedBodySet` |
 | 0.29.2 | 15 | `vehicleSirenTraffic`, `weaponStatGet`, `weaponStatSet`, `weaponStatClear`, `pedAmmo`, `pedAmmoSet`, `awardAdd`, `awardRemove`, `awardHas`, `vehicleWheels`, `pedWornKeys`, `pedWornEquip`, `phoneContacts`, `phoneSims`, `phoneSimThreads` |
+| 0.32.0 | 1 | `phoneCall` |
+| 0.33.0 | 4 | `hudTextCard`, `hudTextCardStatus`, `hudTextCardOpened`, `hudTextCardClear` |
 
 ## Bridge behavior
 
@@ -164,14 +172,38 @@ manifest requirements (`getPluginNeeds`, `VH_PLUGIN_NEEDS`) parse
 writes a standard PKZIP archive beside `ViceHook.dll` with `%USERPROFILE%`
 redaction, `info.txt`, `mods.txt`, bounded log tails, and settings files.
 
-Remaining 0.29.2 gaps stay honestly unbridged until verified 1.0.2.1 core
-backends exist: `vehicleSirenTraffic` (`SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON` is
-absent on 1.0.2.1 and `SET_VEHICLE_SIREN` would violate the silent/unlit
-contract), `pedAmmo`/`pedAmmoSet` (requires live per-ped weapon-object ammo
-records that 1.0.2.1 ammo natives do not update synchronously), `vehicleWheels`
-(requires verified `CWheel` `rotationSpeed`/`load`/`driveShare`/`driven`
-offsets), and `awardAdd`/`awardRemove`/`awardHas` (requires an award-table
-copy/swap backend and verified award-lookup ABI).
+Screenshot capture (`captureScreen`, `captureScreenState`, Issue #507) validates
+`.png` paths relative to ViceHook's folder, enforces an existing parent
+directory and the 8-request pending queue cap, captures the target game window
+(`PrintWindow` with `PW_RENDERFULLCONTENT` and `BitBlt` fallback, or an optional
+host capture provider for offline tests), alpha-composites the latest ViceHook
+overlay frame when `overlay != FALSE`, encodes PNG via Windows WIC, and replaces
+the destination file atomically (`0` -> `1`, or `-1` on failure / 10 s timeout).
+
+Text, input, and world additions from 0.31.0–0.34.0 bridge natively into VISE:
+`getTextHeight` measures multi-line DirectWrite layout height matching
+`getTextWidthFont`; `keyIsDown` exposes the per-frame keyboard/mouse/gamepad
+snapshot respecting foreground focus, `inputOwnerPush`, blocked keys, and 500 ms
+tick staleness; `holdGamePad` composes per-frame owner masks (stripping `START`
+and refusing unknown bits) into VISE's XInput suppression mask with automatic
+unload cleanup; `worldToScreen`, `worldGetNear`, `raycast`, and `gameState`
+bridge verified 1.0.2.1 natives (`GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD`,
+`ENTITY::GET_ENTITY_COORDS`, `SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE`,
+`SHAPETEST::GET_SHAPE_TEST_RESULT`, loading/fade/switch/cutscene/dead checks,
+phone/menu state, and 250 ms staleness); `pedBonesSet` batches rotations,
+transforms, and clears over VISE's pose FK override service (with the 512-bone
+cap); `configGet*`/`configSet*`/`configVersion*`/`modLog*` manage per-plugin
+comment-preserving UTF-8 `.ini` files and async 1 MB-rotating `.log` files while
+refusing protected host/manifest files; `phoneAppBadge` bridges into
+`vise_gameui_api_v1::phone_app_dot`; `getModAside`/`turnPluginOn` track
+set-aside and held plugins; `holdPauseSave`/`pauseSavesRefused` coordinate
+script-time pause-save holds; and `saves*` implement a filesystem backup and
+next-start restore queue under `%LOCALAPPDATA%\VISE\saves-backups`.
+
+Remaining 0.29.2–0.33.0 gaps (`phoneCall`, `hudTextCard*`, `vehicleSirenTraffic`,
+`pedAmmo*`, `vehicleWheels`, `award*`, `pedWorn*`/`pedBody*`, `textureSwap*`,
+`catalogGet*`, `thumbGet*`, `updates*`, `drawBlur`) stay honestly unbridged
+until verified 1.0.2.1 core backends exist.
 
 Audio uses Media Foundation and XAudio2, with camera-distance attenuation updated
 on the game thread. Mapped PE images are checked before the optional core handoff.

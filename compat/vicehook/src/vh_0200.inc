@@ -4,7 +4,7 @@ namespace {
 
 constexpr uint32_t kStashPathset = 0xA1768710u;
 constexpr int64_t kMaxBuckMeDeposit = 16777216;
-constexpr size_t kMaxBoneOverrides = 64u;
+constexpr size_t kMaxBoneOverrides = 512u;
 constexpr size_t kMaxInputClaims = 1024u;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 

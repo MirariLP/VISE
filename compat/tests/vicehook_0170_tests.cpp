@@ -118,9 +118,9 @@ int main()
 #define VH_EXPORT(symbol, since) CHECK(GetProcAddress(module, #symbol) != nullptr); CHECK(getHookFeature(#symbol) >= 0);
 #include "../vicehook/exports0170.inc"
 #undef VH_EXPORT
-    CHECK(getHookVersion() == 0x001E00u);
+    CHECK(getHookVersion() == 0x002200u);
     char build[128]{};
-    CHECK(getHookBuild(build, sizeof(build)) > 0 && std::string(build).starts_with("0.30.0 dev "));
+    CHECK(getHookBuild(build, sizeof(build)) > 0 && std::string(build).starts_with("0.34.0 dev "));
     CHECK(getHookFeature("audioNotAnExport") == -1 && getHookFeature("hudNotAnExport") == -1);
     CHECK(getHookFeature(nullptr) == -1 && getHookFeature("") == -1);
     CHECK(!textLabelSet(1, nullptr) && !textLabelSet(1, ""));

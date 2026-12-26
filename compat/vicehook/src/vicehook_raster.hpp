@@ -63,6 +63,10 @@ bool vicehook_get_text_style(int id, ViceHookTextStyle& out) noexcept;
 bool vicehook_image_info(const std::string& utf8_path, int& width, int& height, int& frames,
                          int& duration_ms) noexcept;
 
+// Encodes tight 32-bit BGRA8 pixels to a PNG file via Windows Imaging Component (WIC).
+bool vicehook_write_png_bgra(const std::wstring& path, uint32_t width, uint32_t height,
+                             const uint8_t* bgra) noexcept;
+
 class ViceHookRaster {
 public:
     using Command = CompatOverlayState::DrawCommand;
@@ -98,6 +102,10 @@ public:
     // Lets a texture's decoded pixels go (decoded again if drawn later).
     void release(std::string utf8_path) noexcept;
 
+    // Copies the most recently painted straight-alpha RGBA8 overlay picture, if any.
+    bool copy_latest_rgba(std::vector<uint8_t>& out_rgba, uint32_t& out_width,
+                          uint32_t& out_height) const noexcept;
+
     // Paints commands synchronously into a w x h straight-alpha RGBA8 picture (tests).
     static bool paint_once(const std::vector<Command>& commands, uint32_t width, uint32_t height,
                            std::vector<uint8_t>& out_rgba);
@@ -105,6 +113,9 @@ public:
     // font 0 is drawText. Built-ins are 0..5. Custom ids start at 64. Any other id measures as font 0.
     static float measure_text_width(std::string_view utf8, float size,
                                     float viewport_w, float viewport_h, int font = 0) noexcept;
+    // Height as a fraction of viewport_h, multi-line '\n' aware, including line leading/descent.
+    static float measure_text_height(std::string_view utf8, float size,
+                                     float viewport_w, float viewport_h, int font = 0) noexcept;
 
     struct Impl;
 
@@ -131,6 +142,11 @@ private:
     std::vector<std::string> releases_;
     SinkFn sink_ = nullptr;
     void* sink_ctx_ = nullptr;
+
+    mutable std::mutex latest_mutex_;
+    std::vector<uint8_t> latest_rgba_;
+    uint32_t latest_width_ = 0u;
+    uint32_t latest_height_ = 0u;
 };
 
 } // namespace vise::compat

@@ -283,3 +283,35 @@ EXPORTS
     cameraViewMode @281
     cameraViewModeSet @282
     vehiclePedal @283
+    captureScreen @284
+    captureScreenState @285
+    getTextHeight @286
+    keyIsDown @287
+    holdGamePad @288
+    worldToScreen @289
+    worldGetNear @290
+    raycast @291
+    pedBonesSet @292
+    gameState @293
+    configGetInt @294
+    configGetFloat @295
+    configGetBool @296
+    configGetString @297
+    configSet @298
+    configVersion @299
+    modLog @300
+    configGetStringIn @301
+    configSetIn @302
+    configVersionIn @303
+    modLogIn @304
+    phoneAppBadge @305
+    getModAside @306
+    turnPluginOn @307
+    holdPauseSave @308
+    pauseSavesRefused @309
+    savesState @310
+    savesInfo @311
+    savesList @312
+    savesBackup @313
+    savesRestore @314
+    savesCancel @315

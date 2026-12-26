@@ -57,12 +57,15 @@ typedef struct Vector3 {
 
 #pragma pack(pop)
 
-#ifdef __cplusplus
-static_assert(sizeof(Entity) == 16, "ViceHook Entity must span two 8-byte VM cells");
-static_assert(sizeof(Vector3) == 16, "ViceHook Vector3 must span two 8-byte VM cells");
-#else
-_Static_assert(sizeof(Entity) == 16, "ViceHook Entity must span two 8-byte VM cells");
-_Static_assert(sizeof(Vector3) == 16, "ViceHook Vector3 must span two 8-byte VM cells");
+#ifndef VH_STATIC_ASSERT
+#  ifdef __cplusplus
+#    define VH_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#  else
+#    define VH_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#  endif
 #endif
+
+VH_STATIC_ASSERT(sizeof(Entity) == 16, "ViceHook Entity must span two 8-byte VM cells");
+VH_STATIC_ASSERT(sizeof(Vector3) == 16, "ViceHook Vector3 must span two 8-byte VM cells");
 
 #endif /* VISE_COMPAT_VICEHOOK_TYPES_H */

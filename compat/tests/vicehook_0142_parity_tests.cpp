@@ -163,7 +163,7 @@ int test_vicehook_0142_parity()
     }
 
     // The current version covers all appended ABI additions.
-    CHECK(getHookVersion() == 0x001E00u);
+    CHECK(getHookVersion() == 0x002200u);
 #ifdef VH_BLOCK_MOUSE_POINTER
 #error VH_BLOCK_MOUSE_POINTER is a ViceHook 0.15 flag and is not part of the 0.14.2 surface
 #endif

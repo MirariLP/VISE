@@ -120,7 +120,7 @@ int test_vicehook_p0()
         const auto by_ord = GetProcAddress(dll, MAKEINTRESOURCEA(ordinal));
         CHECK(by_name != nullptr && by_name == by_ord);
     }
-    CHECK(getHookVersion() == 0x001E00u);
+    CHECK(getHookVersion() == 0x002200u);
 
     // 2. Verify vh_pad_kind_observe state transitions.
     {

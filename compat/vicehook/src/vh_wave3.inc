@@ -1635,16 +1635,29 @@ VH_API void drawGameText(const char* font, const char* utf8,
 VH_API int getPluginNeeds(int index, char* out, int cap)
 {
     std::string plugin_name;
+    uint32_t err_code = 0u;
     std::filesystem::path self_dir;
     {
         auto& rt = runtime();
         std::scoped_lock lock(rt.mutex);
-        if (index < 0 || static_cast<size_t>(index) >= rt.plugins.size() ||
-            rt.plugins[static_cast<size_t>(index)].second != VH_PLUGIN_NEEDS) {
+        if (index < 0 || static_cast<size_t>(index) >= rt.plugins.size()) {
+            return copy_utf8("", out, cap);
+        }
+        err_code = rt.plugins[static_cast<size_t>(index)].second;
+        if (err_code != VH_PLUGIN_NEEDS && err_code != VH_PLUGIN_SET_ASIDE && err_code != VH_PLUGIN_HELD) {
             return copy_utf8("", out, cap);
         }
         plugin_name = rt.plugins[static_cast<size_t>(index)].first;
         self_dir = rt.self_dir;
+    }
+    if (err_code == VH_PLUGIN_SET_ASIDE || err_code == VH_PLUGIN_HELD) {
+        char why[512]{};
+        if (getModAside(plugin_name.c_str(), why, static_cast<int>(sizeof(why))) != 0 && why[0] != '\0')
+            return copy_utf8(why, out, cap);
+        return copy_utf8(err_code == VH_PLUGIN_SET_ASIDE
+                             ? "set aside after a fault in an earlier run"
+                             : "held out for this start only (safe mode or culprit search)",
+                         out, cap);
     }
     if (self_dir.empty())
         self_dir = wave3_resolve_self_dir();

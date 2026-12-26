@@ -814,7 +814,7 @@ int test_vicehook_asi_integration()
             return fail("ViceHookOnLoad did not run once with native calls refused");
         if (st->primary_iterations != 2 || st->aux_iterations != 3)
             return fail("ViceHook fiber scheduling counts mismatch");
-        if (st->game_version != 1794606036u || st->hook_version != 0x001E00u ||
+        if (st->game_version != 1794606036u || st->hook_version != 0x002200u ||
             st->game_base_nonnull != 1) {
             return fail("ViceHook metadata getters mismatch");
         }

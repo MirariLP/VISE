@@ -2347,6 +2347,12 @@ void ViceHookRaster::stop() noexcept
     next_.clear();
     releases_.clear();
     frame_ready_ = false;
+    {
+        std::scoped_lock latest_lock(latest_mutex_);
+        latest_rgba_.clear();
+        latest_width_ = 0u;
+        latest_height_ = 0u;
+    }
 }
 
 void ViceHookRaster::set_viewport(uint32_t width, uint32_t height) noexcept
@@ -2493,6 +2499,12 @@ void ViceHookRaster::thread_main(ForegroundFn foreground) noexcept
                 painted.clear();
                 impl.memory_bitmaps.clear();
                 painted_valid = false; // nothing to show; the next frame is painted afresh
+                {
+                    std::scoped_lock latest_lock(latest_mutex_);
+                    latest_rgba_.clear();
+                    latest_width_ = 0u;
+                    latest_height_ = 0u;
+                }
                 wait_ms = -1;
                 continue;
             }
@@ -2536,12 +2548,25 @@ void ViceHookRaster::thread_main(ForegroundFn foreground) noexcept
                 }
                 painted_valid = window.present(target, impl.picture.Get());
                 window_owner_.store(painted_valid ? target.owner : nullptr, std::memory_order_release);
-                if (painted_valid)
+                if (painted_valid) {
                     painted = std::move(frame);
+                    if (impl.read_back()) {
+                        std::scoped_lock latest_lock(latest_mutex_);
+                        latest_rgba_ = impl.rgba;
+                        latest_width_ = impl.width;
+                        latest_height_ = impl.height;
+                    }
+                }
                 wait_ms = window_wait(impl.anim_wait_);
             } else if (sink(sink_ctx, impl.rgba.data(), impl.width, impl.height) != 0) {
                 refused_.store(false, std::memory_order_release);
                 delivered_.store(true, std::memory_order_release);
+                {
+                    std::scoped_lock latest_lock(latest_mutex_);
+                    latest_rgba_ = impl.rgba;
+                    latest_width_ = impl.width;
+                    latest_height_ = impl.height;
+                }
                 painted = frame;
                 painted_valid = true;
                 wait_ms = impl.anim_wait_;
@@ -2573,6 +2598,92 @@ bool ViceHookRaster::paint_once(const std::vector<Command>& commands, uint32_t w
             if (impl.rt && impl.read_back()) {
                 out_rgba = std::move(impl.rgba);
                 ok = true;
+            }
+        }
+    }
+    if (SUCCEEDED(co))
+        CoUninitialize();
+    return ok;
+}
+
+bool ViceHookRaster::copy_latest_rgba(std::vector<uint8_t>& out_rgba, uint32_t& out_width,
+                                      uint32_t& out_height) const noexcept
+{
+    try {
+        std::scoped_lock lock(latest_mutex_);
+        if (latest_width_ == 0u || latest_height_ == 0u || latest_rgba_.empty()) {
+            out_rgba.clear();
+            out_width = 0u;
+            out_height = 0u;
+            return false;
+        }
+        out_rgba = latest_rgba_;
+        out_width = latest_width_;
+        out_height = latest_height_;
+        return true;
+    } catch (...) {
+        out_rgba.clear();
+        out_width = 0u;
+        out_height = 0u;
+        return false;
+    }
+}
+
+bool vicehook_write_png_bgra(const std::wstring& path, uint32_t width, uint32_t height,
+                             const uint8_t* bgra) noexcept
+{
+    if (path.empty() || !bgra || width == 0u || height == 0u ||
+        width > kMaxPictureDim || height > kMaxPictureDim) {
+        return false;
+    }
+    const uint64_t total_bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ull;
+    if (total_bytes > 256ull * 1024ull * 1024ull)
+        return false;
+
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ok = false;
+    {
+        ComPtr<IWICImagingFactory> wic;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(wic.ReleaseAndGetAddressOf()))) &&
+            SUCCEEDED(wic->CreateStream(stream.ReleaseAndGetAddressOf())) &&
+            SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+            SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr,
+                                         encoder.ReleaseAndGetAddressOf())) &&
+            SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+            SUCCEEDED(encoder->CreateNewFrame(frame.ReleaseAndGetAddressOf(), nullptr)) &&
+            SUCCEEDED(frame->Initialize(nullptr)) &&
+            SUCCEEDED(frame->SetSize(width, height))) {
+            WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+            if (SUCCEEDED(frame->SetPixelFormat(&format))) {
+                const UINT stride = width * 4u;
+                if (IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA)) {
+                    if (SUCCEEDED(frame->WritePixels(height, stride, static_cast<UINT>(total_bytes),
+                                                     const_cast<BYTE*>(bgra))) &&
+                        SUCCEEDED(frame->Commit()) &&
+                        SUCCEEDED(encoder->Commit())) {
+                        ok = true;
+                    }
+                } else {
+                    ComPtr<IWICBitmap> src_bmp;
+                    ComPtr<IWICFormatConverter> converter;
+                    if (SUCCEEDED(wic->CreateBitmapFromMemory(
+                            width, height, GUID_WICPixelFormat32bppBGRA, stride,
+                            static_cast<UINT>(total_bytes), const_cast<BYTE*>(bgra),
+                            src_bmp.ReleaseAndGetAddressOf())) &&
+                        SUCCEEDED(wic->CreateFormatConverter(converter.ReleaseAndGetAddressOf())) &&
+                        SUCCEEDED(converter->Initialize(src_bmp.Get(), format,
+                                                        WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                        WICBitmapPaletteTypeCustom)) &&
+                        SUCCEEDED(frame->WriteSource(converter.Get(), nullptr)) &&
+                        SUCCEEDED(frame->Commit()) &&
+                        SUCCEEDED(encoder->Commit())) {
+                        ok = true;
+                    }
+                }
             }
         }
     }
@@ -2619,6 +2730,49 @@ float ViceHookRaster::measure_text_width(std::string_view utf8, float size,
             return 0.0f;
         const float width = metrics.widthIncludingTrailingWhitespace / viewport_w;
         return std::isfinite(width) && width > 0.0f ? width : 0.0f;
+    } catch (...) {
+        return 0.0f;
+    }
+}
+
+float ViceHookRaster::measure_text_height(std::string_view utf8, float size,
+                                          float viewport_w, float viewport_h, int font) noexcept
+{
+    if (utf8.empty() || !std::isfinite(size) || size <= 0.0f || size > 1.0e6f ||
+        !std::isfinite(viewport_w) || !std::isfinite(viewport_h) ||
+        viewport_w < 1.0f || viewport_h < 1.0f) {
+        return 0.0f;
+    }
+    try {
+        const int n = MultiByteToWideChar(
+            CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (n <= 0)
+            return 0.0f;
+        std::wstring wide(static_cast<std::size_t>(n), L'\0');
+        MultiByteToWideChar(
+            CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), n);
+
+        const ComPtr<IDWriteFactory> dw = shared_dwrite();
+        if (!dw)
+            return 0.0f;
+        const float px = std::max(6.0f, size * viewport_h);
+        const ResolvedFont face = resolve_font(font);
+        ComPtr<IDWriteTextFormat> fmt;
+        if (FAILED(dw->CreateTextFormat(face.family.c_str(), face.collection.Get(), face.weight, face.style,
+                                        face.stretch, px, L"en-us", &fmt))) {
+            return 0.0f;
+        }
+        (void)fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        ComPtr<IDWriteTextLayout> layout;
+        if (FAILED(dw->CreateTextLayout(wide.c_str(), static_cast<UINT32>(wide.size()), fmt.Get(),
+                                        1.0e6f, 1.0e6f, &layout))) {
+            return 0.0f;
+        }
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(layout->GetMetrics(&metrics)))
+            return 0.0f;
+        const float height = metrics.height / viewport_h;
+        return std::isfinite(height) && height > 0.0f ? height : 0.0f;
     } catch (...) {
         return 0.0f;
     }

@@ -30,14 +30,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -56,7 +59,7 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x001E00u;
+constexpr uint32_t kCompatHookVersion = 0x002200u;
 constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
@@ -72,6 +75,13 @@ int extended030_feature(const char* name) noexcept;
 int wave3_feature(const char* name) noexcept;
 void wave3_tick() noexcept;
 void wave3_cleanup(HMODULE owner) noexcept;
+int vh0340_feature(const char* name) noexcept;
+void vh0340_tick(double dt_seconds) noexcept;
+void vh0340_dispatch_captures_on_tick() noexcept;
+void vh0340_cleanup(HMODULE owner) noexcept;
+void vh0340_shutdown() noexcept;
+void vh0340_sync_pad_suppress_mask(bool nav_active) noexcept;
+void vh0340_rotate_pad_holds(bool nav_active) noexcept;
 bool input_owner_blocks_module(HMODULE mod) noexcept;
 uint32_t input_owner_top_block() noexcept;
 bool layer_recording_active() noexcept;
@@ -131,6 +141,8 @@ struct PhoneAppRecord {
     uint64_t last_fill_gen = 0u;
     bool last_open = false;
     HMODULE owner = nullptr;
+    bool badge = false;
+    bool badge_dirty = false;
 };
 
 struct MapMarkerRecord {
@@ -176,6 +188,11 @@ struct ViceHookRuntime {
     size_t key_event_count = 0;
     std::vector<std::string> queued_notifications;
     std::array<bool, 256> key_down_state{};
+    std::array<std::atomic<bool>, 256> live_key_snapshot{};
+    std::atomic<uint64_t> last_tick_ms{0u};
+    std::atomic<bool> fg_in_front{false};
+    std::atomic<bool> in_view_snapshot{false};
+    std::atomic<bool> pad_holds_enabled{true};
     std::shared_future<vise::compat::PartCatalog> parts;
     WORD pad_keys = 0;
     std::atomic<uint32_t> input_block_flags{0u};
@@ -592,17 +609,20 @@ void format_module_basename(HMODULE module, char* out, int cap) noexcept
         std::snprintf(out, static_cast<std::size_t>(cap), "unknown");
 }
 
-void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
+void VISE_CALL bridge_tick(void* /*user*/, double dt_seconds) noexcept
 {
     auto& rt = runtime();
     rt.script_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
+    rt.last_tick_ms.store(GetTickCount64(), std::memory_order_release);
     const auto started = std::chrono::steady_clock::now();
     extended_tick();
     wave3_tick();
+    vh0340_tick(dt_seconds);
     phone_screen_render_tick();
     const auto extended_done = std::chrono::steady_clock::now();
     rt.overlay.commit_frame();
     submit_raster_frame(rt);
+    vh0340_dispatch_captures_on_tick();
     const auto raster_done = std::chrono::steady_clock::now();
     const uint32_t prev_block = rt.input_block_flags.exchange(0u, std::memory_order_acq_rel);
     for (auto& key : rt.blocked_keys)
@@ -610,13 +630,13 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     const uint32_t owner_block = input_owner_top_block();
     if (owner_block != 0u)
         blockGameInput(owner_block);
-    // Keep xinput pad-nav suppression continuous while a script or input owner
-    // re-arms VH_BLOCK_PAD_NAV each frame; dropping it before fibers run would
+    // Keep xinput pad suppression continuous while a script, input owner, or
+    // holdGamePad re-arms each frame; dropping it before fibers run would
     // flicker XInputGetStateEx every frame and trigger false button edges.
-    if (((prev_block | owner_block) & VH_BLOCK_PAD_NAV) == 0u &&
-        rt.pad_nav_suppressed.exchange(false, std::memory_order_acq_rel)) {
-        vise::compat::block_vicehook_pad_navigation(false);
-    }
+    const bool nav_still_active = ((prev_block | owner_block) & VH_BLOCK_PAD_NAV) != 0u;
+    if (!nav_still_active)
+        rt.pad_nav_suppressed.store(false, std::memory_order_release);
+    vh0340_rotate_pad_holds(nav_still_active);
 
     const vise_host_api_v1* host = nullptr;
     vise_vh_compat_services_v1 services{};
@@ -631,6 +651,15 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     // Query window focus outside rt.mutex so Win32 calls never stall other threads.
     const bool live_hint = rt.live_game.load(std::memory_order_acquire);
     const bool in_view = !live_hint || (gameInView() != FALSE);
+    bool fg_in_front = true;
+    if (live_hint) {
+        const HWND fg = GetForegroundWindow();
+        DWORD fg_pid = 0u;
+        fg_in_front = (fg != nullptr && GetWindowThreadProcessId(fg, &fg_pid) &&
+                       fg_pid == GetCurrentProcessId());
+    }
+    rt.fg_in_front.store(fg_in_front, std::memory_order_release);
+    rt.in_view_snapshot.store(in_view, std::memory_order_release);
     {
         std::scoped_lock lock(rt.mutex);
         host = rt.host;
@@ -742,6 +771,43 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     const auto keyboard_done = std::chrono::steady_clock::now();
     if (poll_pad)
         poll_pad_keys(rt);
+    // Refresh live per-frame keyIsDown snapshot (keyboard + mouse + gamepad).
+    if (live_hint) {
+        for (int vk = 1; vk <= 254; ++vk) {
+            if (vk >= VK_GAMEPAD_A && vk <= VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT)
+                continue;
+            const bool down = fg_in_front && ((GetAsyncKeyState(vk) & 0x8000) != 0);
+            rt.live_key_snapshot[static_cast<size_t>(vk)].store(down, std::memory_order_relaxed);
+        }
+        VhPad pad{};
+        const bool has_pad = in_view && vise::compat::read_vicehook_pad(pad);
+        const WORD pkeys = has_pad ? static_cast<WORD>((pad.buttons & 0xF3FFu) |
+                                                       (pad.leftTrigger > 30 ? 0x0400u : 0u) |
+                                                       (pad.rightTrigger > 30 ? 0x0800u : 0u))
+                                   : 0u;
+        struct PadSnap { WORD bit; int vk; };
+        constexpr PadSnap pad_map[]{
+            {0x0001u, VK_GAMEPAD_DPAD_UP}, {0x0002u, VK_GAMEPAD_DPAD_DOWN},
+            {0x0004u, VK_GAMEPAD_DPAD_LEFT}, {0x0008u, VK_GAMEPAD_DPAD_RIGHT},
+            {0x0010u, VK_GAMEPAD_MENU}, {0x0020u, VK_GAMEPAD_VIEW},
+            {0x0040u, VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON}, {0x0080u, VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON},
+            {0x0100u, VK_GAMEPAD_LEFT_SHOULDER}, {0x0200u, VK_GAMEPAD_RIGHT_SHOULDER},
+            {0x0400u, VK_GAMEPAD_LEFT_TRIGGER}, {0x0800u, VK_GAMEPAD_RIGHT_TRIGGER},
+            {0x1000u, VK_GAMEPAD_A}, {0x2000u, VK_GAMEPAD_B},
+            {0x4000u, VK_GAMEPAD_X}, {0x8000u, VK_GAMEPAD_Y},
+        };
+        for (const auto& [bit, pvk] : pad_map) {
+            rt.live_key_snapshot[static_cast<size_t>(pvk)].store((pkeys & bit) != 0u, std::memory_order_relaxed);
+        }
+    } else {
+        std::array<bool, 256> kcopy{};
+        {
+            std::scoped_lock lock(rt.mutex);
+            kcopy = rt.key_down_state;
+        }
+        for (size_t vk = 1u; vk <= 254u; ++vk)
+            rt.live_key_snapshot[vk].store(kcopy[vk], std::memory_order_relaxed);
+    }
     const auto pad_done = std::chrono::steady_clock::now();
     for (const auto& notification : notifications)
         rt.overlay.push_notification(notification);
@@ -876,6 +942,7 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
             if (down != 0 && was_down && (live || (modifiers & VISE_KEY_MOD_REPEAT) == 0u))
                 return;
             rt.key_down_state[vk_code] = (down != 0);
+            rt.live_key_snapshot[vk_code].store(down != 0, std::memory_order_release);
         }
         if (live && !in_view)
             return;
@@ -1139,6 +1206,7 @@ void VISE_CALL before_unload(void* module)
     run_unload_handlers(to_run);
     extended_cleanup(mod);
     wave3_cleanup(mod);
+    vh0340_cleanup(mod);
 
     unbind_owned_native_watches(rt, mod, false);
     wait_watch_calls_idle();
@@ -1201,6 +1269,8 @@ void read_hook_settings(ViceHookRuntime& rt)
         GetPrivateProfileIntW(L"keys", kHookKeyNames[VH_KEY_RELOAD], VK_SCROLL, path.c_str()));
     rt.hook_keys = {0, (valid_hook_key(reload) && reload != VK_OEM_3) ? reload : VK_SCROLL};
     rt.perf_log = GetPrivateProfileIntW(L"debug", L"perf_log", 0, path.c_str()) != 0;
+    rt.pad_holds_enabled.store(GetPrivateProfileIntW(L"input", L"pad_holds", 1, path.c_str()) != 0,
+                               std::memory_order_release);
     rt.perf_since = std::chrono::steady_clock::now();
 }
 
@@ -1437,6 +1507,8 @@ int probe_hook_feature(const char* name) noexcept
         return runtime().canonical_name ? ext030 : 0;
     if (const int w3 = wave3_feature(name); w3 != -2)
         return runtime().canonical_name ? w3 : 0;
+    if (const int ext034 = vh0340_feature(name); ext034 != -2)
+        return runtime().canonical_name ? ext034 : 0;
     static constexpr const char* exports[] = {
 #define VH_EXPORT(symbol, since) #symbol,
 #include "../exports0200.inc"
@@ -1531,7 +1603,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         return VISE_ERR_ABI_MISMATCH;
 
     static constexpr char kName[] = "vise-compat-vicehook";
-    static constexpr char kVersion[] = "0.30.0-compat";
+    static constexpr char kVersion[] = "0.34.0-compat";
     static constexpr char kAuthor[] = "VISE";
 
     info->size = sizeof(vise_plugin_info_v1);
@@ -1636,6 +1708,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     wait_watch_calls_idle();
     cleanup_module_resources(rt, nullptr, true, true);
     wave3_cleanup(nullptr);
+    vh0340_shutdown();
 
     std::scoped_lock lock(rt.mutex);
     if (rt.host)
@@ -1672,9 +1745,15 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     rt.keyboard_block_armed_ms.store(0u, std::memory_order_relaxed);
     rt.input_block_flags.store(0u, std::memory_order_release);
     if (rt.pad_nav_suppressed.exchange(false, std::memory_order_acq_rel))
-        vise::compat::block_vicehook_pad_navigation(false);
+        vise::compat::set_vicehook_pad_suppress_mask(0u);
     rt.overlay.clear_all();
     rt.key_down_state.fill(false);
+    for (auto& k : rt.live_key_snapshot)
+        k.store(false, std::memory_order_relaxed);
+    rt.last_tick_ms.store(0u, std::memory_order_release);
+    rt.fg_in_front.store(false, std::memory_order_release);
+    rt.in_view_snapshot.store(false, std::memory_order_release);
+    rt.pad_holds_enabled.store(true, std::memory_order_release);
     rt.key_event_count = 0;
     rt.pad_keys = 0;
     rt.queued_notifications.clear();
@@ -1697,6 +1776,7 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
         vise::compat::drop_scenes(nullptr);
         extended_cleanup(nullptr);
         wave3_cleanup(nullptr);
+        vh0340_shutdown();
     }
     rt.raster.stop(); // restarted on the next tick if the new services can show its pictures
     std::scoped_lock lock(rt.mutex);
@@ -1788,6 +1868,8 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
     }
     if (services->size < offsetof(vise_vh_compat_services_v1, wardrobe_items) + sizeof(rt.services.wardrobe_items))
         rt.services.wardrobe_items = nullptr;
+    if (services->size < offsetof(vise_vh_compat_services_v1, capture_frame) + sizeof(rt.services.capture_frame))
+        rt.services.capture_frame = nullptr;
     rt.services.layer = {};
     rt.services.log_path = {};
     rt.services.patterns = {};
@@ -2027,9 +2109,9 @@ VH_API void blockGameInput(uint32_t what)
     rt.input_block_flags.fetch_or(masked, std::memory_order_acq_rel);
     if ((masked & VH_BLOCK_KEYBOARD) != 0u)
         rt.keyboard_block_armed_ms.store(GetTickCount64(), std::memory_order_release);
-    if ((masked & VH_BLOCK_PAD_NAV) != 0u &&
-        !rt.pad_nav_suppressed.exchange(true, std::memory_order_acq_rel)) {
-        vise::compat::block_vicehook_pad_navigation(true);
+    if ((masked & VH_BLOCK_PAD_NAV) != 0u) {
+        rt.pad_nav_suppressed.store(true, std::memory_order_release);
+        vh0340_sync_pad_suppress_mask(true);
     }
 }
 
@@ -2956,7 +3038,7 @@ VH_API int getPatterns(char* out, int cap)
 
 VH_API int getHookBuild(char* out, int cap)
 {
-    return copy_text("0.30.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
+    return copy_text("0.34.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
 }
 
 VH_API void pluginsReload(void)
@@ -3463,6 +3545,32 @@ void refresh_phone_apps_shown(ViceHookRuntime& rt) noexcept
     vise_gameui_api_v1 api{};
     if (!fetch_gameui_api(services, api))
         return;
+
+    // Flush any pending phoneAppBadge updates on the script thread.
+    constexpr uint32_t kDotEnd =
+        static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_app_dot) +
+                              sizeof(api.phone_app_dot));
+    if (api.size >= kDotEnd && api.phone_app_dot) {
+        std::vector<std::pair<uint32_t, bool>> dirty_badges;
+        {
+            std::scoped_lock lock(rt.mutex);
+            for (const auto& app : rt.phone_apps) {
+                if (app.vise_id != 0u && app.badge_dirty)
+                    dirty_badges.emplace_back(app.vise_id, app.badge);
+            }
+        }
+        for (const auto& [vid, on] : dirty_badges) {
+            if (api.phone_app_dot(api.ctx, vid, on ? 1 : 0) == VISE_OK) {
+                std::scoped_lock lock(rt.mutex);
+                for (auto& app : rt.phone_apps) {
+                    if (app.vise_id == vid && app.badge == on) {
+                        app.badge_dirty = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     constexpr uint32_t kScreenStateEnd =
         static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_screen_state) +
@@ -4735,3 +4843,4 @@ VH_API int getFlowActiveNodes(uint32_t* out, int cap)
 
 #include "vh_0170.inc"
 #include "vh_wave3.inc"
+#include "vh_0340.inc"

@@ -331,7 +331,7 @@ int test_vicehook_091()
     CHECK(getLayerName(text, 4) == 15 && std::string_view(text) == "Off");
     CHECK(getLogPath(text, sizeof(text)) == 16 && std::string_view(text) == "fixture/vise.log");
     CHECK(getPatterns(text, sizeof(text)) == 16 && std::string_view(text) == "Offline patterns");
-    CHECK(getHookBuild(text, sizeof(text)) > 5 && std::string_view(text).starts_with("0.30.0"));
+    CHECK(getHookBuild(text, sizeof(text)) > 5 && std::string_view(text).starts_with("0.34.0"));
 
     control.record_plugin({"a.asi", 5}, 0);
     control.record_plugin({"b.asi", 5}, ERROR_MOD_NOT_FOUND);

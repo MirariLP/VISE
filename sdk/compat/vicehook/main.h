@@ -360,6 +360,106 @@ VH_API BOOL setHookKey(int which, int vk);
 VH_API void setPerfLog(BOOL on);
 VH_API BOOL gameInView(void);
 
+/* Screenshot capture (0.21.0): saves the game frame as a PNG at utf8Path
+ * (relative to ViceHook's folder unless absolute). Returns a positive request id
+ * or 0 on refusal; captureScreenState reports 0 waiting, 1 written, -1 error/timeout. */
+VH_API int captureScreen(const char* utf8Path, BOOL overlay);
+VH_API int captureScreenState(int id);
+
+/* Multi-line text height measurement, live key state, and per-frame gamepad holds (0.31.0 - 0.32.0) */
+VH_API float getTextHeight(const char* utf8, float size, int font);
+VH_API BOOL keyIsDown(int vk);
+
+#define VH_PADMASK_LT          0x10000u
+#define VH_PADMASK_RT          0x20000u
+#define VH_PADMASK_LEFT_STICK  0x40000u
+#define VH_PADMASK_RIGHT_STICK 0x80000u
+VH_API BOOL holdGamePad(HMODULE module, const char* owner, uint32_t mask);
+
+/* World projection, nearby entity query, synchronous raycast, batch ped bones and game state (0.32.0) */
+VH_API BOOL worldToScreen(const Vector3* at, float* x, float* y);
+VH_API int worldGetNear(int kind, const Vector3* pos, float radius, Entity* out, int cap);
+
+#define VH_RAY_ALL           (-1)
+#define VH_RAY_GLASS_STOPS   4
+#define VH_RAY_THROUGH_GLASS 7
+typedef struct VhRayHit {
+    Vector3 pos;
+    Vector3 normal;
+    Entity entity;
+} VhRayHit;
+VH_STATIC_ASSERT(sizeof(VhRayHit) == 48, "VhRayHit keeps its size for good");
+VH_API int raycast(const Vector3* from, const Vector3* to, int flags, Entity ignore, int options, VhRayHit* hit);
+
+#define VH_BONE_ROTATION  1
+#define VH_BONE_TRANSFORM 2
+#define VH_BONE_CLEAR     4
+typedef struct VhBonePose {
+    int tag;
+    int flags;       /* VH_BONE_* */
+    float rot[3];    /* X, Y, Z in degrees */
+    float pos[3];    /* metres, at most 1 each way */
+    float scale[3];  /* 0.1 to 4; 1 is the bone's own size */
+    int result;      /* written by the call */
+} VhBonePose;
+VH_STATIC_ASSERT(sizeof(VhBonePose) == 48, "VhBonePose keeps its size for good");
+VH_API int pedBonesSet(Ped ped, VhBonePose* bones, int n, int stride);
+
+#define VH_STATE_LOADING    1u
+#define VH_STATE_FADED_OUT  2u
+#define VH_STATE_FADING     4u
+#define VH_STATE_MAP        8u
+#define VH_STATE_PAUSE_MENU 16u
+#define VH_STATE_PAUSED     32u
+#define VH_STATE_SWITCHING  64u
+#define VH_STATE_CUTSCENE   128u
+#define VH_STATE_DEAD       256u
+#define VH_STATE_SHOP_MENU  512u
+#define VH_STATE_PHONE      1024u
+#define VH_STATE_MENU       2048u
+#define VH_STATE_NOT_READY  0x80000000u
+VH_API uint32_t gameState(uint32_t* known);
+
+/* Per-plugin INI config and rolling log helpers (0.32.0) */
+VH_API int configGetInt(const char* section, const char* key, int def);
+VH_API float configGetFloat(const char* section, const char* key, float def);
+VH_API BOOL configGetBool(const char* section, const char* key, BOOL def);
+VH_API int configGetString(const char* section, const char* key, const char* def, char* out, int cap);
+VH_API BOOL configSet(const char* section, const char* key, const char* value);
+VH_API int configVersion(void);
+VH_API BOOL modLog(const char* utf8);
+VH_API int configGetStringIn(const char* iniPath, const char* section, const char* key,
+                             const char* def, char* out, int cap);
+VH_API BOOL configSetIn(const char* iniPath, const char* section, const char* key, const char* value);
+VH_API int configVersionIn(const char* iniPath);
+VH_API BOOL modLogIn(const char* logPath, const char* utf8);
+
+/* Phone tile notification dot (0.33.0) */
+VH_API BOOL phoneAppBadge(uint32_t id, BOOL on);
+
+/* Fault-isolated / held plugin tracking (0.32.0) */
+#define VH_PLUGIN_SET_ASIDE 0x20564803u
+#define VH_PLUGIN_HELD      0x20564804u
+VH_API int turnPluginOn(const char* file);
+VH_API int getModAside(const char* id, char* why, int cap);
+
+/* Pause-menu save holds and save backup/restore queue (0.32.0) */
+VH_API BOOL holdPauseSave(DWORD ms, const char* why);
+VH_API int pauseSavesRefused(void);
+
+#define VH_SAVES_OFF       (-1)
+#define VH_SAVES_IDLE      0
+#define VH_SAVES_BUSY      1
+#define VH_SAVES_PENDING   2
+#define VH_SAVES_FINISHING 3
+#define VH_SAVES_ASKING    4
+VH_API int savesState(void);
+VH_API int savesInfo(char* out, int cap);
+VH_API int savesList(char* out, int cap);
+VH_API int savesBackup(void);
+VH_API int savesRestore(const char* id);
+VH_API int savesCancel(void);
+
 /* Optional plugin export: extern "C" __declspec(dllexport) void ViceHookOnLoad(void);
  * Called outside the loader lock. Register a script fiber for native calls. */
 

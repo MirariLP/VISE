@@ -147,7 +147,7 @@ int main()
     const auto dll = GetModuleHandleW(L"ViceHook.dll");
     wchar_t path[32768]{};
     CHECK(dll && GetModuleFileNameW(dll, path, static_cast<DWORD>(std::size(path))));
-    CHECK(getHookVersion() == 0x001E00u);
+    CHECK(getHookVersion() == 0x002200u);
     const char* exports[]{"animSceneMake", "animSceneRelease", "animSceneBind", "animSceneStart",
                           "animSceneEnter", "animSceneState", "animSceneSet", "animSceneGet",
                           "animSceneList", "phoneReminders"};

@@ -66,6 +66,7 @@ add_executable(vise_compat_layer_tests
     vicehook_0170_c11_check.c
     vicehook_0200_c11_check.c
     vicehook_0300_c11_check.c
+    vicehook_0340_c11_check.c
 )
 target_include_directories(vise_compat_layer_tests PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
@@ -212,4 +213,13 @@ if(WIN32 AND TARGET vise_compat_vicehook)
         "$<TARGET_FILE:vise_compat_vicehook>" "$<TARGET_FILE_DIR:vise_vicehook_0200_tests>")
     add_test(NAME vise.compat.vicehook_0200 COMMAND vise_vicehook_0200_tests)
     set_tests_properties(vise.compat.vicehook_0200 PROPERTIES TIMEOUT 30)
+
+    add_executable(vise_vicehook_0340_tests vicehook_0340_tests.cpp)
+    target_link_libraries(vise_vicehook_0340_tests PRIVATE vise::offline_core vise::compat_vicehook)
+    vise_compat_warnings(vise_vicehook_0340_tests)
+    add_custom_command(TARGET vise_vicehook_0340_tests POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE:vise_compat_vicehook>" "$<TARGET_FILE_DIR:vise_vicehook_0340_tests>")
+    add_test(NAME vise.compat.vicehook_0340 COMMAND vise_vicehook_0340_tests)
+    set_tests_properties(vise.compat.vicehook_0340 PROPERTIES TIMEOUT 30)
 endif()
